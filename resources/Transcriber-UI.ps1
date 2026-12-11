@@ -1233,6 +1233,167 @@ namespace AudioEngine
             return d0[m];
         }
     }
+
+    public enum SegmentKind { Start, Commit }
+
+    public sealed class SegmentEvent
+    {
+        public SegmentKind Kind;
+        public long FromSample;
+        public long ToSample;
+        public bool Forced;
+    }
+
+    public sealed class UtteranceSegmenter
+    {
+        const int FrameSize = 480;
+        const int PreRoll = 3200;
+        const int Tail = 3200;
+        const int MinSpeechFrames = 3;
+        const int CutWindow = 32000;
+        readonly int _pauseFrames;
+        readonly long _maxSamples;
+        readonly short[] _frame = new short[FrameSize];
+        int _fill;
+        long _position;
+        long _frameCount;
+        double _noiseFloor = 0.002;
+        int _run;
+        long _runStart;
+        long _openFrom = -1;
+        long _lastSpeechEnd;
+        int _silentFrames;
+        long _lastCommitTo;
+        readonly List<double> _histRms = new List<double>();
+        readonly List<bool> _histSpeech = new List<bool>();
+        long _histBase;   // frame index of _histRms[0]
+
+        public UtteranceSegmenter(int pauseMs, int maxUtteranceMs)
+        {
+            _pauseFrames = Math.Max(1, (int)Math.Ceiling(pauseMs / 30.0));
+            _maxSamples = (long)maxUtteranceMs * 16;
+        }
+
+        public long Position { get { return _position; } }
+        public long OpenFrom { get { return _openFrom; } }
+
+        public List<SegmentEvent> Feed(short[] buf, int count)
+        {
+            List<SegmentEvent> events = new List<SegmentEvent>();
+            int i = 0;
+            while (i < count)
+            {
+                int n = Math.Min(FrameSize - _fill, count - i);
+                Array.Copy(buf, i, _frame, _fill, n);
+                _fill += n; i += n; _position += n;
+                if (_fill == FrameSize)
+                {
+                    _fill = 0;
+                    ProcessFrame(events);
+                }
+            }
+            return events;
+        }
+
+        public SegmentEvent Flush()
+        {
+            if (_openFrom < 0) return null;
+            SegmentEvent e = new SegmentEvent();
+            e.Kind = SegmentKind.Commit; e.FromSample = _openFrom; e.ToSample = _position; e.Forced = false;
+            _lastCommitTo = _position;
+            _openFrom = -1; _run = 0; _silentFrames = 0;
+            return e;
+        }
+
+        void ProcessFrame(List<SegmentEvent> events)
+        {
+            long start = _frameCount * FrameSize;
+            long end = start + FrameSize;
+            double sum = 0;
+            for (int k = 0; k < FrameSize; k++) { double v = _frame[k] / 32768.0; sum += v * v; }
+            double rms = Math.Sqrt(sum / FrameSize);
+            bool speech = rms >= Math.Max(0.006, 3.0 * _noiseFloor);
+            if (!speech)
+            {
+                _noiseFloor = _noiseFloor * 0.95 + rms * 0.05;
+                if (_noiseFloor < 0.0005) _noiseFloor = 0.0005;
+                if (_noiseFloor > 0.05) _noiseFloor = 0.05;
+            }
+            _histRms.Add(rms); _histSpeech.Add(speech);
+            if (_histRms.Count > 128) { _histRms.RemoveAt(0); _histSpeech.RemoveAt(0); _histBase++; }
+            _frameCount++;
+
+            if (_openFrom < 0)
+            {
+                if (speech)
+                {
+                    if (_run == 0) _runStart = start;
+                    _run++;
+                    if (_run >= MinSpeechFrames)
+                    {
+                        _openFrom = Math.Max(_runStart - PreRoll, _lastCommitTo);
+                        _lastSpeechEnd = end; _silentFrames = 0; _run = 0;
+                        events.Add(MakeStart(_openFrom));
+                    }
+                }
+                else _run = 0;
+                return;
+            }
+
+            if (speech) { _lastSpeechEnd = end; _silentFrames = 0; }
+            else
+            {
+                _silentFrames++;
+                if (_silentFrames >= _pauseFrames)
+                {
+                    SegmentEvent c = new SegmentEvent();
+                    c.Kind = SegmentKind.Commit; c.FromSample = _openFrom; c.Forced = false;
+                    c.ToSample = Math.Min(_lastSpeechEnd + Tail, _position);
+                    _lastCommitTo = c.ToSample;
+                    _openFrom = -1; _run = 0; _silentFrames = 0;
+                    events.Add(c);
+                    return;
+                }
+            }
+
+            if (end - _openFrom >= _maxSamples)
+            {
+                long cut = -1; double best = double.MaxValue;
+                for (int h = 0; h < _histRms.Count; h++)
+                {
+                    long fs = (_histBase + h) * FrameSize;
+                    if (fs < end - CutWindow || fs <= _openFrom) continue;
+                    if (_histRms[h] < best) { best = _histRms[h]; cut = fs; }
+                }
+                if (cut < 0) cut = start;
+                SegmentEvent f = new SegmentEvent();
+                f.Kind = SegmentKind.Commit; f.FromSample = _openFrom; f.ToSample = cut; f.Forced = true;
+                events.Add(f);
+                _lastCommitTo = cut;
+                _openFrom = -1; _run = 0; _silentFrames = 0;
+                // frames after the cut that are speech continue into a new utterance opened at the cut
+                long lastSpeech = -1; int trailing = 0;
+                for (int h = 0; h < _histRms.Count; h++)
+                {
+                    long fs = (_histBase + h) * FrameSize;
+                    if (fs < cut) continue;
+                    if (_histSpeech[h]) { lastSpeech = fs + FrameSize; trailing = 0; } else trailing++;
+                }
+                if (lastSpeech >= 0)
+                {
+                    _openFrom = cut; _lastSpeechEnd = lastSpeech; _silentFrames = trailing;
+                    events.Add(MakeStart(cut));
+                }
+            }
+        }
+
+        static SegmentEvent MakeStart(long from)
+        {
+            SegmentEvent s = new SegmentEvent();
+            s.Kind = SegmentKind.Start; s.FromSample = from; s.ToSample = from; s.Forced = false;
+            return s;
+        }
+    }
 }
 '@
 }
