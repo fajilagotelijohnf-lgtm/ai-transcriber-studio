@@ -84,7 +84,7 @@ namespace AITranscriberInstaller {
     var selected=c.Models.Where(m=>modelIds.Contains(m.Id)).ToArray();
     long needed=100L*1024*1024;
     foreach(var m in selected) if(!Transfers.VerifyFile(SafePath(directory,m.FileName),m,token)) needed=checked(needed+m.DownloadBytes);
-    if(setup) needed=checked(needed+c.Whisper.DownloadBytes+c.Whisper.ExpandedBytes+c.Ffmpeg.DownloadBytes+c.Ffmpeg.ExpandedBytes+c.VcRuntime.DownloadBytes);
+    if(setup) needed=checked(needed+c.Whisper.DownloadBytes+c.Whisper.ExpandedBytes+c.Ffmpeg.DownloadBytes+c.Ffmpeg.ExpandedBytes+c.VcRuntime.DownloadBytes+c.Vad.DownloadBytes);
     ValidateDestination(directory,needed);
     using(var lease=ModifyLease(directory))
     using(var session=setup||PublicationTransaction.HasPending(directory)?SessionLease(directory,true):null) {
@@ -115,17 +115,21 @@ namespace AITranscriberInstaller {
       string path=SafePath(stage,m.Id+".part");
       stagedModels[m]=await transfers.FetchAsync(m,path,progress,token).ConfigureAwait(false);
      }
+     string stagedVad=null;
+     if(setup&&!Transfers.VerifyFile(SafePath(directory,VadFileName),c.Vad,token)) {
+      Log(log,"Downloading Silero VAD model");stagedVad=await transfers.FetchAsync(c.Vad,SafePath(stage,"vad.part"),progress,token).ConfigureAwait(false);
+     }
      if(setup) {
-      string runtimeVersion=c.Whisper.Id+"/"+c.Ffmpeg.Id+"/utf8-manifest-v1";
+      string runtimeVersion=c.Whisper.Id+"/"+c.Ffmpeg.Id+"/"+RuntimeTag;
       if(!runtimeValid) {
        string whisper=await transfers.FetchAsync(c.Whisper,SafePath(stage,"whisper.part"),progress,token).ConfigureAwait(false);
        string ffmpeg=await transfers.FetchAsync(c.Ffmpeg,SafePath(stage,"ffmpeg.part"),progress,token).ConfigureAwait(false);
        Report(progress,"Extracting verified runtime packages");
        ExtractRuntime(whisper,stage,false,token); ExtractRuntime(ffmpeg,stage,true,token);
-       if(probe==null)RuntimeManifest.EnsureUtf8(SafePath(stage,"whisper-cli.exe"));
+       if(probe==null){RuntimeManifest.EnsureUtf8(SafePath(stage,"whisper-cli.exe"));RuntimeManifest.EnsureUtf8(SafePath(stage,"whisper-server.exe"));}
        if(probe!=null) probe(stage); else await NativeRuntime.EnsureAsync(stage,c,transfers,progress,token).ConfigureAwait(false);
        token.ThrowIfCancellationRequested();
-       var runtimeFiles=System.IO.Directory.GetFiles(stage).Where(p=>!p.EndsWith(".part",StringComparison.OrdinalIgnoreCase)&&!p.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)||Path.GetFileName(p)=="whisper-cli.exe"||Path.GetFileName(p)=="ffmpeg.exe").ToArray();
+       var runtimeFiles=System.IO.Directory.GetFiles(stage).Where(p=>!p.EndsWith(".part",StringComparison.OrdinalIgnoreCase)&&!p.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)||Path.GetFileName(p)=="whisper-cli.exe"||Path.GetFileName(p)=="whisper-server.exe"||Path.GetFileName(p)=="ffmpeg.exe").ToArray();
        foreach(string file in runtimeFiles) {
         string name=Path.GetFileName(file);string relative=name.StartsWith("ffmpeg-notice-")?"licenses\\"+name:name;
         PreflightCandidate(directory,record,relative,Payload.HashFile(file),log);
@@ -141,6 +145,7 @@ namespace AITranscriberInstaller {
       string stagedExe=SafePath(stage,"launcher.payload"); File.Copy(executable,stagedExe,true);Log(log,"Publishing AITranscriber.exe");Publish(stagedExe,"AITranscriber.exe",record,transaction);
       Log(log,"Publishing notices/licenses");WritePayload("Notices","THIRD-PARTY-NOTICES.md",record,stage,transaction); WritePayload("WhisperLicense","licenses\\Whisper-LICENSE.txt",record,stage,transaction);
      }
+     if(stagedVad!=null) {token.ThrowIfCancellationRequested();Log(log,"Publishing "+VadFileName);Publish(stagedVad,VadFileName,record,transaction);}
      foreach(var item in stagedModels) { token.ThrowIfCancellationRequested();Log(log,"Publishing "+item.Key.FileName);Publish(item.Value,item.Key.FileName,record,transaction); }
      record.InstalledModels=c.Models.Where(m=>Transfers.VerifyFile(SafePath(directory,m.FileName),m,token)).Select(m=>m.Id).ToArray();
      record.Complete=File.Exists(SafePath(directory,"AITranscriber.exe")) && File.Exists(SafePath(directory,"whisper-cli.exe")); record.Save();
@@ -159,14 +164,16 @@ namespace AITranscriberInstaller {
     }
    }
   }
+  const string RuntimeTag="utf8-manifest-v2";
+  const string VadFileName="ggml-silero-v6.2.0.bin";
   static void Log(string path,string text) { File.AppendAllText(path,DateTime.Now.ToString("s")+" "+text+Environment.NewLine); }
   static bool RuntimeVerified(string directory,InstallationRecord record,Catalog c) {
-   if(record.RuntimeVersion!=c.Whisper.Id+"/"+c.Ffmpeg.Id+"/utf8-manifest-v1"||!record.FileHashes.Any(f=>f.Path=="whisper-cli.exe")||!record.FileHashes.Any(f=>f.Path=="ffmpeg.exe"))return false;
-   foreach(var f in record.FileHashes.Where(f=>f.Path.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)||f.Path=="whisper-cli.exe"||f.Path=="ffmpeg.exe"))if(Different(SafePath(directory,f.Path),f.Sha256))return false;
+   if(record.RuntimeVersion!=c.Whisper.Id+"/"+c.Ffmpeg.Id+"/"+RuntimeTag||!record.FileHashes.Any(f=>f.Path=="whisper-cli.exe")||!record.FileHashes.Any(f=>f.Path=="whisper-server.exe")||!record.FileHashes.Any(f=>f.Path=="ffmpeg.exe"))return false;
+   foreach(var f in record.FileHashes.Where(f=>f.Path.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)||f.Path=="whisper-cli.exe"||f.Path=="whisper-server.exe"||f.Path=="ffmpeg.exe"))if(Different(SafePath(directory,f.Path),f.Sha256))return false;
    return true;
   }
   static bool Different(string file,string hash) {try{return !File.Exists(file)||!Payload.HashFile(file).Equals(hash,StringComparison.OrdinalIgnoreCase);}catch(IOException){return true;}catch(UnauthorizedAccessException){return true;}}
-  static bool RuntimeName(string name) {return new[]{"whisper-cli.exe","ffmpeg.exe","whisper.dll","ggml.dll","ggml-base.dll"}.Contains(name,StringComparer.OrdinalIgnoreCase)||(name.StartsWith("ggml-cpu-",StringComparison.OrdinalIgnoreCase)&&name.EndsWith(".dll",StringComparison.OrdinalIgnoreCase));}
+  static bool RuntimeName(string name) {return new[]{"whisper-cli.exe","whisper-server.exe","ffmpeg.exe","whisper.dll","ggml.dll","ggml-base.dll"}.Contains(name,StringComparer.OrdinalIgnoreCase)||(name.StartsWith("ggml-cpu-",StringComparison.OrdinalIgnoreCase)&&name.EndsWith(".dll",StringComparison.OrdinalIgnoreCase));}
   static void PreflightCandidate(string directory,InstallationRecord record,string relative,string expectedHash,string log) {
    string file=SafePath(directory,relative);
    if(System.IO.Directory.Exists(file))throw new IOException("A folder occupies the app file path: "+file);
@@ -180,11 +187,12 @@ namespace AITranscriberInstaller {
    AtomicFiles.ProbeReplacement(SafePath(directory,"installation.json"));
    foreach(var model in selected)if(!Transfers.VerifyFile(SafePath(directory,model.FileName),model,token))PreflightCandidate(directory,record,model.FileName,null,log);
    if(!setup)return;
+   if(!Transfers.VerifyFile(SafePath(directory,VadFileName),c.Vad,token))PreflightCandidate(directory,record,VadFileName,null,log);
    PreflightCandidate(directory,record,"Transcriber-UI.ps1",c.ScriptSha256,log);
    PreflightCandidate(directory,record,"AITranscriber.exe",Payload.HashFile(executable),log);
    using(var stream=Payload.Open("Notices"))PreflightCandidate(directory,record,"THIRD-PARTY-NOTICES.md",Payload.HashStream(stream),log);
    using(var stream=Payload.Open("WhisperLicense"))PreflightCandidate(directory,record,"licenses\\Whisper-LICENSE.txt",Payload.HashStream(stream),log);
-   if(!runtimeValid&&record.RuntimeVersion==c.Whisper.Id+"/"+c.Ffmpeg.Id+"/utf8-manifest-v1") {
+   if(!runtimeValid&&record.RuntimeVersion==c.Whisper.Id+"/"+c.Ffmpeg.Id+"/"+RuntimeTag) {
     // Known corrupt files from this exact pinned runtime can be checked early.
     // Other versions and historical files are uncertain until extraction; check
     // only actual, hash-different archive outputs before publishing those files.
@@ -200,7 +208,7 @@ namespace AITranscriberInstaller {
    using(var zip=ZipFile.OpenRead(archive)) foreach(var entry in zip.Entries) {
     token.ThrowIfCancellationRequested(); SafePath(stage,entry.FullName.Replace('/',Path.DirectorySeparatorChar));
     string name=entry.Name,output=null;
-    if(!ffmpeg && (name=="whisper-cli.exe"||name=="whisper.dll"||name=="ggml.dll"||name=="ggml-base.dll"||(name.StartsWith("ggml-cpu-")&&name.EndsWith(".dll")))) output=name;
+    if(!ffmpeg && (name=="whisper-cli.exe"||name=="whisper-server.exe"||name=="whisper.dll"||name=="ggml.dll"||name=="ggml-base.dll"||(name.StartsWith("ggml-cpu-")&&name.EndsWith(".dll")))) output=name;
     if(ffmpeg && name=="ffmpeg.exe") output=name;
     if(ffmpeg && (name.StartsWith("LICENSE",StringComparison.OrdinalIgnoreCase)||name.StartsWith("README",StringComparison.OrdinalIgnoreCase))) output="ffmpeg-notice-"+name;
     if(output==null) continue;

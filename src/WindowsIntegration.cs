@@ -90,9 +90,9 @@ namespace AITranscriberInstaller {
     long bytes=record.OwnedFiles.Select(p=>Installation.SafePath(record.InstallDirectory,p)).Where(File.Exists).Sum(p=>new FileInfo(p).Length);k.SetValue("EstimatedSize",(int)Math.Min(int.MaxValue,bytes/1024),RegistryValueKind.DWord);
    }
   }
-  static bool KnownOwned(string relative) {
-   if(new[]{"installation.json",".ats-modify.lock",".ats-session.lock",".ats-install.log","AITranscriber.exe","Transcriber-UI.ps1","THIRD-PARTY-NOTICES.md","whisper-cli.exe","whisper.dll","ggml.dll","ggml-base.dll"}.Contains(relative,StringComparer.OrdinalIgnoreCase))return true;
-   if(System.Text.RegularExpressions.Regex.IsMatch(relative,@"^ggml-cpu-[a-z0-9]+\.dll$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return true;
+  internal static bool KnownOwned(string relative) {
+   if(new[]{"installation.json",".ats-modify.lock",".ats-session.lock",".ats-install.log","AITranscriber.exe","Transcriber-UI.ps1","THIRD-PARTY-NOTICES.md","whisper-cli.exe","whisper-server.exe","ggml-silero-v6.2.0.bin","whisper.dll","ggml.dll","ggml-base.dll"}.Contains(relative,StringComparer.OrdinalIgnoreCase))return true;
+   if(System.Text.RegularExpressions.Regex.IsMatch(relative,@"^ggml-cpu-[a-z0-9-]+\.dll$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return true;
    if(relative.Equals("ffmpeg.exe",StringComparison.OrdinalIgnoreCase)||Catalog.Embedded().Models.Any(m=>m.FileName.Equals(relative,StringComparison.OrdinalIgnoreCase)))return true;
    return Path.GetDirectoryName(relative)=="licenses"&&(Path.GetFileName(relative)=="Whisper-LICENSE.txt"||Path.GetFileName(relative).StartsWith("ffmpeg-notice-",StringComparison.OrdinalIgnoreCase));
   }

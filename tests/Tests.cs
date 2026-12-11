@@ -13,6 +13,8 @@ public partial class InstallerTests {
    Check(c.DefaultModelId=="small","default Small multilingual");
    using(var script=Payload.Open("Transcriber")) Check(Payload.HashStream(script).Equals(c.ScriptSha256,StringComparison.OrdinalIgnoreCase),"embedded original script SHA256");
    Check(c.Models.All(m=>m.Url.Contains("5359861c739e955e79d9a303bcbc70fb988958b1")),"model revision pinned");
+   Check(c.Vad!=null && c.Vad.Url.Contains("ggml-org/whisper-vad") && c.Vad.Url.EndsWith("ggml-silero-v6.2.0.bin"),"VAD model pinned");
+   Check(c.Version=="1.3.0","catalog version 1.3.0");
    if(args.Contains("all") || args.Contains("transfers") || args.Contains("paths")) TestTransfersAndPaths();
    if(args.Contains("all") || args.Contains("installation")) TestInstallation();
    if(args.Contains("all") || args.Contains("ui-state")) TestUi();

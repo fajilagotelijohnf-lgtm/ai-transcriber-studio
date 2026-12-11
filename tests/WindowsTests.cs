@@ -48,5 +48,6 @@ public partial class InstallerTests {
   r.Save();var result=WindowsIntegration.RemoveOwnedFiles(r);Check(result.Success,"owned files removed");
   Check(File.Exists(unrelated)&&File.ReadAllText(unrelated)=="keep","unrelated transcript survives removal");
   Check(!File.Exists(Path.Combine(dir,"whisper-cli.exe"))&&!File.Exists(Path.Combine(dir,"Transcriber-UI.ps1")),"app-owned files removed");
+  Check(!File.Exists(Path.Combine(dir,"whisper-server.exe"))&&!File.Exists(Path.Combine(dir,"ggml-silero-v6.2.0.bin")),"whisper-server and VAD model removed on uninstall");
  }
 }

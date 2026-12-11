@@ -1,5 +1,5 @@
 {
-  "Version": "1.2.1",
+  "Version": "1.3.0",
   "DefaultModelId": "small",
   "ScriptSha256": "23BD346375C42162C61921B817DF1E2554CD62CF69F54A41B1AF03E3CB9ED59D",
   "Whisper": {
@@ -9,6 +9,14 @@
     "Hash": "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb",
     "DownloadBytes": 8928640,
     "ExpandedBytes": 30000000
+  },
+  "Vad": {
+    "Id": "silero-v6.2.0",
+    "Url": "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin",
+    "HashAlgorithm": "SHA256",
+    "Hash": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+    "DownloadBytes": 885098,
+    "ExpandedBytes": 885098
   },
   "Ffmpeg": {
     "Id": "ffmpeg-9.0.2",

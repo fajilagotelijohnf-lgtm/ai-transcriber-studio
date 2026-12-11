@@ -29,7 +29,7 @@ namespace AITranscriberInstaller {
   static string PathFor(string directory,string relative) {return Installation.SafePath(directory,relative);}
   static string BackupPath(PublicationJournal j,string name) {return PathFor(j.InstallDirectory,j.BackupDirectory+"\\"+name);}
   static bool Allowed(string relative) {
-   if(new[]{"AITranscriber.exe","Transcriber-UI.ps1","THIRD-PARTY-NOTICES.md","whisper-cli.exe","whisper.dll","ggml.dll","ggml-base.dll","ffmpeg.exe","licenses\\Whisper-LICENSE.txt"}.Contains(relative,StringComparer.OrdinalIgnoreCase))return true;
+   if(new[]{"AITranscriber.exe","Transcriber-UI.ps1","THIRD-PARTY-NOTICES.md","whisper-cli.exe","whisper-server.exe","ggml-silero-v6.2.0.bin","whisper.dll","ggml.dll","ggml-base.dll","ffmpeg.exe","licenses\\Whisper-LICENSE.txt"}.Contains(relative,StringComparer.OrdinalIgnoreCase))return true;
    if(Regex.IsMatch(relative,@"^ggml-cpu-[a-z0-9-]+\.dll$",RegexOptions.IgnoreCase))return true;
    if(Catalog.Embedded().Models.Any(m=>m.FileName.Equals(relative,StringComparison.OrdinalIgnoreCase)))return true;
    return relative.StartsWith("licenses\\ffmpeg-notice-",StringComparison.OrdinalIgnoreCase)&&relative.Substring("licenses\\".Length).IndexOfAny(new[]{'\\','/'})<0;

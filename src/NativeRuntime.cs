@@ -27,6 +27,8 @@ namespace AITranscriberInstaller {
   public static void Check(string directory) {
    var w=Run(Path.Combine(directory,"whisper-cli.exe"),"--help");
    if(w.ExitCode!=0 || !w.Text.Contains("-ojf") || !w.Text.Contains("-pp")) throw new RuntimeStartupException(w.ExitCode,"Whisper could not start or lacks required output options (exit "+w.ExitCode+"). "+w.Text);
+   var s=Run(Path.Combine(directory,"whisper-server.exe"),"--help");
+   if(s.ExitCode!=0 || !s.Text.Contains("--vad-model")) throw new RuntimeStartupException(s.ExitCode,"Whisper server could not start or lacks VAD support (exit "+s.ExitCode+"). "+s.Text);
    var f=Run(Path.Combine(directory,"ffmpeg.exe"),"-version");
    if(f.ExitCode!=0 || !f.Text.Contains("ffmpeg version")) throw new RuntimeStartupException(f.ExitCode,"FFmpeg could not start (exit "+f.ExitCode+"). "+f.Text);
   }
