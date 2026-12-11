@@ -134,5 +134,109 @@ Check 'segmenter: flush commits open utterance' {
  $e=$s.Flush();if(-not $e -or $e.Kind -ne 'Commit' -or $e.ToSample -ne $s.Position -or $s.Position -ne 48000){throw 'flush'}
  if($s.Flush()){throw 'second flush not null'}
 }
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+public sealed class FakeWhisperServer : IDisposable
+{
+    TcpListener _l; Thread _t; volatile bool _stop;
+    public int Port; public int HealthStatus = 200; public string InferenceBody = "{}"; public int DelayMs = 0;
+    public string LastPath; public string LastBody = ""; public string LastHeaders = "";
+    public FakeWhisperServer() { _l = new TcpListener(IPAddress.Loopback, 0); _l.Start(); Port = ((IPEndPoint)_l.LocalEndpoint).Port; _t = new Thread(Loop); _t.IsBackground = true; _t.Start(); }
+    public string Url { get { return "http://127.0.0.1:" + Port; } }
+    void Loop()
+    {
+        while (!_stop)
+        {
+            TcpClient c;
+            try { c = _l.AcceptTcpClient(); } catch (Exception) { return; }
+            TcpClient cc = c;
+            Thread h = new Thread(delegate() { try { Handle(cc); } catch (Exception) { } finally { try { cc.Close(); } catch (Exception) { } } });
+            h.IsBackground = true; h.Start();
+        }
+    }
+    void Handle(TcpClient c)
+    {
+        Stream s = c.GetStream();
+        MemoryStream head = new MemoryStream(); int state = 0;
+        while (state < 4)
+        {
+            int b = s.ReadByte(); if (b < 0) return; head.WriteByte((byte)b);
+            if ((state % 2 == 0 && b == 13) || (state % 2 == 1 && b == 10)) state++; else state = (b == 13) ? 1 : 0;
+        }
+        string hs = Encoding.ASCII.GetString(head.ToArray());
+        string[] lines = hs.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+        string[] rl = lines[0].Split(' ');
+        string path = rl[1]; int len = 0;
+        foreach (string ln in lines) if (ln.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) len = int.Parse(ln.Substring(15).Trim());
+        byte[] body = new byte[len]; int got = 0;
+        while (got < len) { int r = s.Read(body, got, len - got); if (r <= 0) break; got += r; }
+        int status = 200; string json = "{}";
+        if (path.StartsWith("/health")) { status = HealthStatus; json = "{\"status\":\"ok\"}"; }
+        else if (path.StartsWith("/inference")) { LastPath = path; LastHeaders = hs; LastBody = Encoding.GetEncoding(28591).GetString(body, 0, got); json = InferenceBody; if (DelayMs > 0) Thread.Sleep(DelayMs); }
+        else status = 404;
+        byte[] jb = Encoding.UTF8.GetBytes(json);
+        string resp = "HTTP/1.1 " + status + " X\r\nContent-Type: application/json\r\nContent-Length: " + jb.Length + "\r\nConnection: close\r\n\r\n";
+        byte[] rb = Encoding.ASCII.GetBytes(resp);
+        s.Write(rb, 0, rb.Length); s.Write(jb, 0, jb.Length); s.Flush();
+    }
+    public void Dispose() { _stop = true; try { _l.Stop(); } catch (Exception) { } }
+}
+'@
+Check 'parses real server response' {
+ $json=[IO.File]::ReadAllText((Join-Path $root 'tests\fixtures\whisper-server\verbose-tl.json'))
+ $t=[AudioEngine.MiniJson]::ReadTopLevelString($json,'text');if([string]::IsNullOrWhiteSpace($t)){throw 'no text'}
+ $l=[AudioEngine.MiniJson]::ReadTopLevelString($json,'language')
+ if([AudioEngine.LangCodes]::FromWhisperName($l) -ne 'tl'){throw "lang $l"}
+ if([AudioEngine.MiniJson]::ReadTopLevelString($json,'nope') -ne $null){throw 'absent not null'}
+}
+Check 'json unicode escapes' {
+ $json='{"segments":[{"text":"x"}],"text":"ma\u00f1ana \"q\"","language":"spanish"}'
+ $t=[AudioEngine.MiniJson]::ReadTopLevelString($json,'text')
+ if($t -ne ('ma'+[char]0xF1+'ana "q"')){throw "text [$t]"}
+ if([AudioEngine.LangCodes]::FromWhisperName('spanish') -ne 'es'){throw 'es'}
+ foreach($p in @(@('english','en'),@('filipino','tl'),@('japanese','ja'),@('chinese','zh'),@('korean','ko'),@('TL','tl'),@('klingon','klingon'))){if([AudioEngine.LangCodes]::FromWhisperName($p[0]) -ne $p[1]){throw "map $($p[0])"}}
+ if([AudioEngine.LangCodes]::FromWhisperName('') -ne $null -or [AudioEngine.LangCodes]::FromWhisperName($null) -ne $null){throw 'null'}
+}
+Check 'client posts expected fields' {
+ $srv=New-Object FakeWhisperServer;try{
+  $srv.InferenceBody='{"text":" hola","language":"spanish"}'
+  $c=New-Object AudioEngine.WhisperServerClient($srv.Url,5000)
+  $o=New-Object AudioEngine.InferenceOptions;$o.Language='tl';$o.AudioCtx=564;$o.Prompt='Kumusta ang ma'+[char]0xF1+'ana'
+  $pcm=New-Object 'int16[]' 1600
+  $r=$c.Transcribe($pcm,1600,$o)
+  if(-not $r.Ok){throw "not ok: $($r.Error)"}
+  if($r.Text.Trim() -ne 'hola' -or $r.LanguageCode -ne 'es'){throw "result [$($r.Text)] [$($r.LanguageCode)]"}
+  $b=$srv.LastBody
+  foreach($pat in 'name="language"\r\n\r\ntl\r\n','name="audio_ctx"\r\n\r\n564\r\n','name="vad"\r\n\r\ntrue\r\n','name="response_format"\r\n\r\nverbose_json','name="suppress_nst"\r\n\r\ntrue','name="prompt"'){if($b -notmatch $pat){throw "missing $pat"}}
+  if($b -notmatch 'name="file"; filename="[^"]*"\r\n[^\r]*\r\n\r\nRIFF'){throw 'file part not RIFF'}
+  $u=[Text.Encoding]::UTF8.GetString([Text.Encoding]::GetEncoding(28591).GetBytes($b));if(-not $u.Contains('ma'+[char]0xF1+'ana')){throw 'prompt not utf8'}
+  $o.Prompt='';$o.Vad=$false;[void]$c.Transcribe($pcm,1600,$o)
+  if($srv.LastBody -match 'name="prompt"'){throw 'empty prompt sent'}
+  if($srv.LastBody -notmatch 'name="vad"\r\n\r\nfalse'){throw 'vad false'}
+ }finally{$srv.Dispose()}
+}
+Check 'client reports timeout' {
+ $srv=New-Object FakeWhisperServer;try{
+  $srv.DelayMs=3000;$srv.InferenceBody='{"text":"x","language":"english"}'
+  $c=New-Object AudioEngine.WhisperServerClient($srv.Url,1000)
+  $o=New-Object AudioEngine.InferenceOptions;$o.Language='auto'
+  $r=$c.Transcribe((New-Object 'int16[]' 1600),1600,$o)
+  if($r.Ok){throw 'should fail'};if([string]::IsNullOrEmpty($r.Error)){throw 'no error'}
+  $dead=New-Object AudioEngine.WhisperServerClient('http://127.0.0.1:1',1000)
+  $r2=$dead.Transcribe((New-Object 'int16[]' 1600),1600,$o);if($r2.Ok -or -not $r2.Error){throw 'refused'}
+ }finally{$srv.Dispose()}
+}
+Check 'health check' {
+ $srv=New-Object FakeWhisperServer;try{
+  $c=New-Object AudioEngine.WhisperServerClient($srv.Url,1000)
+  if(-not $c.IsHealthy(500)){throw 'expected healthy'}
+  $srv.HealthStatus=503;if($c.IsHealthy(500)){throw 'expected unhealthy'}
+ }finally{$srv.Dispose()}
+}
 "LIVE ENGINE RESULT $pass passed, $fail failed"
 if($fail){exit 1}

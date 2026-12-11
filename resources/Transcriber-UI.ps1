@@ -1394,6 +1394,173 @@ namespace AudioEngine
             return s;
         }
     }
+
+    public sealed class InferenceOptions { public string Language; public string Prompt; public int AudioCtx; public bool Vad = true; }
+    public sealed class InferenceResult { public bool Ok; public string Text; public string LanguageCode; public string Error; public int ElapsedMs; }
+    public interface IWhisperBackend { InferenceResult Transcribe(short[] pcm, int count, InferenceOptions o); }
+
+    public static class LangCodes
+    {
+        public static string FromWhisperName(string nameOrCode)
+        {
+            if (nameOrCode == null) return null;
+            string n = nameOrCode.Trim().ToLowerInvariant();
+            if (n.Length == 0) return null;
+            switch (n)
+            {
+                case "english": return "en";
+                case "tagalog": return "tl";
+                case "filipino": return "tl";
+                case "spanish": return "es";
+                case "japanese": return "ja";
+                case "chinese": return "zh";
+                case "korean": return "ko";
+            }
+            return n;
+        }
+    }
+
+    public static class MiniJson
+    {
+        // Reads a string value of a top-level key of a JSON object; null when absent or not a string.
+        public static string ReadTopLevelString(string json, string key)
+        {
+            if (json == null || key == null) return null;
+            int i = 0, n = json.Length, depth = 0;
+            while (i < n)
+            {
+                char c = json[i];
+                if (c == '{' || c == '[') { depth++; i++; }
+                else if (c == '}' || c == ']') { depth--; i++; }
+                else if (c == '"')
+                {
+                    int end; string s = ReadString(json, i, out end);
+                    i = end;
+                    if (depth == 1 && s == key)
+                    {
+                        while (i < n && char.IsWhiteSpace(json[i])) i++;
+                        if (i < n && json[i] == ':')
+                        {
+                            i++;
+                            while (i < n && char.IsWhiteSpace(json[i])) i++;
+                            if (i < n && json[i] == '"') { int e2; return ReadString(json, i, out e2); }
+                            return null;
+                        }
+                    }
+                }
+                else i++;
+            }
+            return null;
+        }
+
+        static string ReadString(string j, int start, out int end)
+        {
+            StringBuilder sb = new StringBuilder();
+            int i = start + 1;
+            while (i < j.Length)
+            {
+                char c = j[i];
+                if (c == '"') { end = i + 1; return sb.ToString(); }
+                if (c == '\\' && i + 1 < j.Length)
+                {
+                    char e = j[i + 1]; i += 2;
+                    switch (e)
+                    {
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'u':
+                            int cp;
+                            if (i + 4 <= j.Length && int.TryParse(j.Substring(i, 4), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out cp)) { sb.Append((char)cp); i += 4; }
+                            break;
+                        default: sb.Append(e); break;
+                    }
+                    continue;
+                }
+                sb.Append(c); i++;
+            }
+            end = j.Length;
+            return sb.ToString();
+        }
+    }
+
+    public sealed class WhisperServerClient : IWhisperBackend
+    {
+        readonly string _base; readonly int _timeoutMs;
+        public WhisperServerClient(string baseUrl, int timeoutMs) { _base = baseUrl.TrimEnd('/'); _timeoutMs = timeoutMs; }
+
+        public bool IsHealthy(int timeoutMs)
+        {
+            try
+            {
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(_base + "/health");
+                req.Proxy = null; req.Timeout = timeoutMs; req.ReadWriteTimeout = timeoutMs; req.Method = "GET";
+                using (System.Net.HttpWebResponse r = (System.Net.HttpWebResponse)req.GetResponse())
+                    return (int)r.StatusCode == 200;
+            }
+            catch (Exception) { return false; }
+        }
+
+        static void Field(Stream s, string boundary, string name, string value)
+        {
+            byte[] b = new UTF8Encoding(false).GetBytes("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n");
+            s.Write(b, 0, b.Length);
+        }
+
+        public InferenceResult Transcribe(short[] pcm, int count, InferenceOptions o)
+        {
+            InferenceResult res = new InferenceResult();
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                if (o == null) o = new InferenceOptions();
+                if (count > pcm.Length) count = pcm.Length;
+                if (count < 0) count = 0;
+                string boundary = "----ats" + Guid.NewGuid().ToString("N");
+                MemoryStream body = new MemoryStream();
+                byte[] fh = Encoding.ASCII.GetBytes("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n");
+                body.Write(fh, 0, fh.Length);
+                BinaryWriter bw = new BinaryWriter(body);
+                int dataBytes = count * 2;
+                bw.Write(new char[] { 'R', 'I', 'F', 'F' }); bw.Write(36 + dataBytes);
+                bw.Write(new char[] { 'W', 'A', 'V', 'E' }); bw.Write(new char[] { 'f', 'm', 't', ' ' });
+                bw.Write(16); bw.Write((short)1); bw.Write((short)1); bw.Write(16000); bw.Write(32000); bw.Write((short)2); bw.Write((short)16);
+                bw.Write(new char[] { 'd', 'a', 't', 'a' }); bw.Write(dataBytes);
+                for (int i = 0; i < count; i++) bw.Write(pcm[i]);
+                bw.Flush();
+                byte[] crlf = Encoding.ASCII.GetBytes("\r\n"); body.Write(crlf, 0, 2);
+                Field(body, boundary, "response_format", "verbose_json");
+                Field(body, boundary, "language", string.IsNullOrEmpty(o.Language) ? "auto" : o.Language);
+                Field(body, boundary, "audio_ctx", o.AudioCtx.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                Field(body, boundary, "vad", o.Vad ? "true" : "false");
+                if (!string.IsNullOrEmpty(o.Prompt)) Field(body, boundary, "prompt", o.Prompt);
+                Field(body, boundary, "suppress_nst", "true");
+                byte[] end = Encoding.ASCII.GetBytes("--" + boundary + "--\r\n"); body.Write(end, 0, end.Length);
+                byte[] payload = body.ToArray();
+
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(_base + "/inference");
+                req.Proxy = null; req.Timeout = _timeoutMs; req.ReadWriteTimeout = _timeoutMs; req.Method = "POST";
+                req.ContentType = "multipart/form-data; boundary=" + boundary; req.ContentLength = payload.Length;
+                using (Stream rs = req.GetRequestStream()) rs.Write(payload, 0, payload.Length);
+                string text;
+                using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+                {
+                    if ((int)resp.StatusCode != 200) { res.Error = "HTTP " + (int)resp.StatusCode; return res; }
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) text = sr.ReadToEnd();
+                }
+                string t = MiniJson.ReadTopLevelString(text, "text");
+                if (t == null) { res.Error = "unparsable response (no text)"; return res; }
+                res.Text = t;
+                res.LanguageCode = LangCodes.FromWhisperName(MiniJson.ReadTopLevelString(text, "language"));
+                res.Ok = true;
+            }
+            catch (Exception ex) { res.Ok = false; res.Error = ex.GetType().Name + ": " + ex.Message; }
+            finally { sw.Stop(); res.ElapsedMs = (int)sw.ElapsedMilliseconds; }
+            return res;
+        }
+    }
 }
 '@
 }
