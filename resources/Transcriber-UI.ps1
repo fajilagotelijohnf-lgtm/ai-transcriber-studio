@@ -822,10 +822,11 @@ namespace AudioEngine
         static long _dataBytes;
         static string _wavPath = "";
 
-        const int TailSeconds = 90;
+        const int TailSeconds = 120;
         static readonly short[] _tail = new short[SampleRate * TailSeconds];
         static long _totalSamples;
         static long _lastExportEnd;
+        static long _recStartTicks;
 
         static string _recSysId, _recMicId;
         static bool _recSys, _recMic;
@@ -835,6 +836,7 @@ namespace AudioEngine
 
         public static bool IsRecording { get { return _recRunning; } }
         public static long RecordedSamples { get { return Interlocked.Read(ref _totalSamples); } }
+        public static DateTime RecordingStartUtc { get { return new DateTime(Interlocked.Read(ref _recStartTicks), DateTimeKind.Utc); } }
 
         public static void StartRecording(string outputDevId, string micDevId, bool recordSys, bool recordMic,
                                           float sysVol, float micVol, string wavFilePath)
@@ -860,6 +862,7 @@ namespace AudioEngine
             }
 
             _recRunning = true;
+            Interlocked.Exchange(ref _recStartTicks, DateTime.UtcNow.Ticks);
             _recThread = new Thread(RecordWorker);
             _recThread.IsBackground = true;
             _recThread.Name = "AudioRecorder";
@@ -1099,6 +1102,82 @@ namespace AudioEngine
             Buffer.BlockCopy(buf, 0, bytes, 0, bytes.Length);
             SaveWavFile(chunkWavPath, bytes, SampleRate, 1, 16);
             return chunkWavPath;
+        }
+
+        // Non-destructive read of absolute samples [fromSample, fromSample+count).
+        // Returns samples copied, 0 at/after the end, -1 when no recording/WAV exists.
+        public static int ReadSamples(long fromSample, short[] dst, int count)
+        {
+            if (dst == null || count <= 0 || fromSample < 0) return 0;
+            if (count > dst.Length) count = dst.Length;
+            long total;
+            lock (_tailLock)
+            {
+                total = _totalSamples;
+                if (fromSample < total)
+                {
+                    int n = (int)Math.Min((long)count, total - fromSample);
+                    if (fromSample >= total - _tail.Length)
+                    {
+                        int cap = _tail.Length;
+                        for (int i = 0; i < n; i++) dst[i] = _tail[(int)((fromSample + i) % cap)];
+                        return n;
+                    }
+                }
+            }
+            string path;
+            lock (_wavLock) { path = _wav != null ? _wav.Name : _wavPath; }
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return total > 0 && fromSample >= total ? 0 : -1;
+            if (fromSample >= total) return 0;
+            int want = (int)Math.Min((long)count, total - fromSample);
+            byte[] bytes = new byte[want * 2];
+            int got = 0;
+            try
+            {
+                lock (_wavLock) { if (_wav != null) _wav.Flush(); }
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    fs.Seek(44 + 2 * fromSample, SeekOrigin.Begin);
+                    while (got < bytes.Length)
+                    {
+                        int r = fs.Read(bytes, got, bytes.Length - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                }
+            }
+            catch (IOException) { return -1; }
+            int samples = got / 2;
+            Buffer.BlockCopy(bytes, 0, dst, 0, samples * 2);
+            return samples;
+        }
+
+        // Writes a 16 kHz mono 16-bit WAV of [fromSample, toSample), clamped to what is recorded.
+        public static bool SnapshotRange(long fromSample, long toSample, string wavPath)
+        {
+            if (string.IsNullOrEmpty(wavPath)) return false;
+            long total = RecordedSamples;
+            if (fromSample < 0) fromSample = 0;
+            if (toSample > total) toSample = total;
+            if (toSample < fromSample) return false;
+            long len = toSample - fromSample;
+            if (len > int.MaxValue / 2 - 64) return false;
+            short[] buf = new short[len];
+            int done = 0;
+            while (done < len)
+            {
+                short[] part = new short[Math.Min(SampleRate * 10L, len - done)];
+                int n = ReadSamples(fromSample + done, part, part.Length);
+                if (n <= 0) return false;
+                Array.Copy(part, 0, buf, done, n);
+                done += n;
+            }
+            byte[] bytes = new byte[len * 2];
+            Buffer.BlockCopy(buf, 0, bytes, 0, bytes.Length);
+            try { SaveWavFile(wavPath, bytes, SampleRate, 1, 16); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            return true;
         }
 
         static void WriteWavHeader(BinaryWriter bw, int dataBytes, int sampleRate, short channels, short bits)
