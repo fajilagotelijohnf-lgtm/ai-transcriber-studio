@@ -144,7 +144,7 @@ using System.Threading;
 public sealed class FakeWhisperServer : IDisposable
 {
     TcpListener _l; Thread _t; volatile bool _stop;
-    public int Port; public int HealthStatus = 200; public string InferenceBody = "{}"; public int DelayMs = 0;
+    public int Port; public int HealthStatus = 200; public int InferenceStatus = 200; public string InferenceBody = "{}"; public int DelayMs = 0;
     public string LastPath; public string LastBody = ""; public string LastHeaders = "";
     public FakeWhisperServer() { _l = new TcpListener(IPAddress.Loopback, 0); _l.Start(); Port = ((IPEndPoint)_l.LocalEndpoint).Port; _t = new Thread(Loop); _t.IsBackground = true; _t.Start(); }
     public string Url { get { return "http://127.0.0.1:" + Port; } }
@@ -177,7 +177,7 @@ public sealed class FakeWhisperServer : IDisposable
         while (got < len) { int r = s.Read(body, got, len - got); if (r <= 0) break; got += r; }
         int status = 200; string json = "{}";
         if (path.StartsWith("/health")) { status = HealthStatus; json = "{\"status\":\"ok\"}"; }
-        else if (path.StartsWith("/inference")) { LastPath = path; LastHeaders = hs; LastBody = Encoding.GetEncoding(28591).GetString(body, 0, got); json = InferenceBody; if (DelayMs > 0) Thread.Sleep(DelayMs); }
+        else if (path.StartsWith("/inference")) { LastPath = path; LastHeaders = hs; LastBody = Encoding.GetEncoding(28591).GetString(body, 0, got); json = InferenceBody; status = InferenceStatus; if (DelayMs > 0) Thread.Sleep(DelayMs); }
         else status = 404;
         byte[] jb = Encoding.UTF8.GetBytes(json);
         string resp = "HTTP/1.1 " + status + " X\r\nContent-Type: application/json\r\nContent-Length: " + jb.Length + "\r\nConnection: close\r\n\r\n";
@@ -236,6 +236,31 @@ Check 'health check' {
   $c=New-Object AudioEngine.WhisperServerClient($srv.Url,1000)
   if(-not $c.IsHealthy(500)){throw 'expected healthy'}
   $srv.HealthStatus=503;if($c.IsHealthy(500)){throw 'expected unhealthy'}
+ }finally{$srv.Dispose()}
+}
+Check 'non-200 replies do not leak connections' {
+ $srv=New-Object FakeWhisperServer;try{
+  $srv.InferenceStatus=500;$srv.HealthStatus=503
+  $c=New-Object AudioEngine.WhisperServerClient($srv.Url,2000)
+  $o=New-Object AudioEngine.InferenceOptions;$o.Language='auto'
+  for($i=0;$i -lt 6;$i++){
+   $r=$c.Transcribe((New-Object 'int16[]' 1600),1600,$o)
+   if($r.Ok -or $r.Error -ne 'HTTP 500'){throw "call $i : ok=$($r.Ok) err=$($r.Error)"}
+   if($r.ElapsedMs -gt 1000){throw "call $i slow $($r.ElapsedMs)"}
+  }
+  $sw=[Diagnostics.Stopwatch]::StartNew()
+  for($i=0;$i -lt 6;$i++){if($c.IsHealthy(2000)){throw 'healthy on 503'}}
+  if($sw.ElapsedMilliseconds -gt 1500){throw "health slow $($sw.ElapsedMilliseconds)"}
+ }finally{$srv.Dispose()}
+}
+Check 'post does not wait for 100-continue' {
+ $srv=New-Object FakeWhisperServer;try{
+  $srv.InferenceBody='{"text":"x","language":"english"}'
+  $c=New-Object AudioEngine.WhisperServerClient($srv.Url,5000)
+  $o=New-Object AudioEngine.InferenceOptions;$o.Language='auto'
+  [void]$c.Transcribe((New-Object 'int16[]' 1600),1600,$o)
+  $r=$c.Transcribe((New-Object 'int16[]' 1600),1600,$o)
+  if(-not $r.Ok -or $r.ElapsedMs -ge 300){throw "ok=$($r.Ok) ms=$($r.ElapsedMs)"}
  }finally{$srv.Dispose()}
 }
 "LIVE ENGINE RESULT $pass passed, $fail failed"

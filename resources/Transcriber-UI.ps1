@@ -1497,10 +1497,27 @@ namespace AudioEngine
             {
                 System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(_base + "/health");
                 req.Proxy = null; req.Timeout = timeoutMs; req.ReadWriteTimeout = timeoutMs; req.Method = "GET";
+                Tune(req);
                 using (System.Net.HttpWebResponse r = (System.Net.HttpWebResponse)req.GetResponse())
                     return (int)r.StatusCode == 200;
             }
+            catch (System.Net.WebException we) { CloseResponse(we); return false; }
             catch (Exception) { return false; }
+        }
+
+        static void Tune(System.Net.HttpWebRequest req)
+        {
+            req.ServicePoint.Expect100Continue = false;
+            if (req.ServicePoint.ConnectionLimit < 4) req.ServicePoint.ConnectionLimit = 4;
+        }
+
+        static int CloseResponse(System.Net.WebException we)
+        {
+            int code = 0;
+            System.Net.HttpWebResponse hr = we.Response as System.Net.HttpWebResponse;
+            if (hr != null) { code = (int)hr.StatusCode; }
+            if (we.Response != null) { try { we.Response.Close(); } catch (Exception) { } }
+            return code;
         }
 
         static void Field(Stream s, string boundary, string name, string value)
@@ -1543,6 +1560,7 @@ namespace AudioEngine
                 System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(_base + "/inference");
                 req.Proxy = null; req.Timeout = _timeoutMs; req.ReadWriteTimeout = _timeoutMs; req.Method = "POST";
                 req.ContentType = "multipart/form-data; boundary=" + boundary; req.ContentLength = payload.Length;
+                Tune(req);
                 using (Stream rs = req.GetRequestStream()) rs.Write(payload, 0, payload.Length);
                 string text;
                 using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
@@ -1555,6 +1573,12 @@ namespace AudioEngine
                 res.Text = t;
                 res.LanguageCode = LangCodes.FromWhisperName(MiniJson.ReadTopLevelString(text, "language"));
                 res.Ok = true;
+            }
+            catch (System.Net.WebException we)
+            {
+                res.Ok = false;
+                int code = CloseResponse(we);
+                res.Error = code != 0 ? "HTTP " + code : "WebException: " + we.Message;
             }
             catch (Exception ex) { res.Ok = false; res.Error = ex.GetType().Name + ": " + ex.Message; }
             finally { sw.Stop(); res.ElapsedMs = (int)sw.ElapsedMilliseconds; }
