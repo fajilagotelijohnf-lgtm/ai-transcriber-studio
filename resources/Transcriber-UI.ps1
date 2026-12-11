@@ -1105,7 +1105,7 @@ namespace AudioEngine
         }
 
         // Non-destructive read of absolute samples [fromSample, fromSample+count).
-        // Returns samples copied, 0 at/after the end, -1 when no recording/WAV exists.
+        // Returns samples copied, 0 at/after the end, -1 = audio unavailable (no recording, or WAV unreadable right now).
         public static int ReadSamples(long fromSample, short[] dst, int count)
         {
             if (dst == null || count <= 0 || fromSample < 0) return 0;
@@ -1125,9 +1125,10 @@ namespace AudioEngine
                     }
                 }
             }
+            if (total > 0 && fromSample >= total) return 0;
             string path;
             lock (_wavLock) { path = _wav != null ? _wav.Name : _wavPath; }
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return total > 0 && fromSample >= total ? 0 : -1;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return -1;
             if (fromSample >= total) return 0;
             int want = (int)Math.Min((long)count, total - fromSample);
             byte[] bytes = new byte[want * 2];
@@ -1147,6 +1148,7 @@ namespace AudioEngine
                 }
             }
             catch (IOException) { return -1; }
+            catch (UnauthorizedAccessException) { return -1; }
             int samples = got / 2;
             Buffer.BlockCopy(bytes, 0, dst, 0, samples * 2);
             return samples;

@@ -22,9 +22,9 @@ function Open-Wav($name){
  Set-Field '_wav' $wav;Set-Field '_wavPath' $path;Set-Field '_dataBytes' ([long]0)
  $path
 }
-function Write-Ramp($seconds){
+function Write-Ramp($seconds,$mod=30000){
  $write=$type.GetMethod('WriteSamples',$flags);$n=16000*$seconds;$done=0
- while($done -lt $n){$c=[Math]::Min(16000,$n-$done);$b=New-Object 'int16[]' $c;for($i=0;$i -lt $c;$i++){$b[$i]=[int16](($done+$i)%30000)};[void]$write.Invoke($null,[object[]]@(,[int16[]]$b)+@([int]$c));$done+=$c}
+ while($done -lt $n){$c=[Math]::Min(16000,$n-$done);$b=New-Object 'int16[]' $c;for($i=0;$i -lt $c;$i++){$b[$i]=[int16](($done+$i)%$mod)};[void]$write.Invoke($null,[object[]]@(,[int16[]]$b)+@([int]$c));$done+=$c}
 }
 Check 'ring read returns exact samples without consuming' {
  [void](Open-Wav 'ring.wav');Write-Ramp 3
@@ -36,10 +36,24 @@ Check 'ring read returns exact samples without consuming' {
  if(-not [AudioEngine.CoreAudio]::ExportRecentChunk((Join-Path $fixture 'chunk.wav'),8)){throw 'ExportRecentChunk consumed'}
 }
 Check 'read beyond ring falls back to master WAV' {
- [void](Open-Wav 'long.wav');Write-Ramp 130
+ [void](Open-Wav 'long.wav');Write-Ramp 130 30011
  $buf=New-Object 'int16[]' 100
  if([AudioEngine.CoreAudio]::ReadSamples(0,$buf,100) -ne 100){throw 'count'}
  if($buf[5] -ne 5 -or $buf[99] -ne 99){throw 'data'}
+ if([AudioEngine.CoreAudio]::ReadSamples(40000,$buf,100) -ne 100 -or $buf[0] -ne (40000%30011)){throw 'data at 40000 (ring would give a different value)'}
+}
+Check 'read straddling the ring edge while live' {
+ [void](Open-Wav 'edge.wav');Write-Ramp 130 30011
+ $edge=[AudioEngine.CoreAudio]::RecordedSamples-(Get-Field '_tail').Length
+ $buf=New-Object 'int16[]' 200
+ if([AudioEngine.CoreAudio]::ReadSamples($edge-100,$buf,200) -ne 200){throw 'count'}
+ for($i=0;$i -lt 200;$i++){if($buf[$i] -ne (($edge-100+$i)%30011)){throw "sample $i"}}
+}
+Check 'read after WAV finalization still works' {
+ $path=Open-Wav 'final.wav';Write-Ramp 130 30011
+ $w=Get-Field '_wav';$w.Flush();$w.Dispose();Set-Field '_wav' $null
+ $buf=New-Object 'int16[]' 100
+ if([AudioEngine.CoreAudio]::ReadSamples(40000,$buf,100) -ne 100 -or $buf[0] -ne (40000%30011) -or $buf[99] -ne (40099%30011)){throw 'data'}
 }
 Check 'read at end returns zero' {
  [void](Open-Wav 'end.wav');Write-Ramp 1
