@@ -87,6 +87,7 @@ if (-not ([System.Management.Automation.PSTypeName]'AudioEngine.CoreAudio').Type
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
+using System.Globalization;
 using System.Text;
 using System.Diagnostics;
 using System.Collections.Generic;
@@ -1583,6 +1584,272 @@ namespace AudioEngine
             catch (Exception ex) { res.Ok = false; res.Error = ex.GetType().Name + ": " + ex.Message; }
             finally { sw.Stop(); res.ElapsedMs = (int)sw.ElapsedMilliseconds; }
             return res;
+        }
+    }
+
+    public sealed class LiveLine { public long StartSample; public DateTime WallClock; public string Text; public string Lang; }
+
+    public sealed class LiveSessionInfo
+    {
+        public DateTime StartLocal; public string Model; public string LanguageLabel; public string Engine;
+        public string MasterWav; public string FinalTranscript; public bool Finished;
+    }
+
+    public static class LiveFormat
+    {
+        static readonly CultureInfo En = new CultureInfo("en-US");
+
+        // Returns the quoted, RFC 8259-escaped JSON string (null becomes "").
+        public static string Json(string s)
+        {
+            StringBuilder sb = new StringBuilder((s == null ? 0 : s.Length) + 2);
+            sb.Append('"');
+            if (s != null)
+            {
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    switch (c)
+                    {
+                        case '"': sb.Append("\\\""); break;
+                        case '\\': sb.Append("\\\\"); break;
+                        case '\n': sb.Append("\\n"); break;
+                        case '\r': sb.Append("\\r"); break;
+                        case '\t': sb.Append("\\t"); break;
+                        case '\b': sb.Append("\\b"); break;
+                        case '\f': sb.Append("\\f"); break;
+                        default:
+                            if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                            else sb.Append(c);
+                            break;
+                    }
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        public static string ForAi(LiveSessionInfo info, LiveLine[] lines, string partial, int lastMinutes, DateTime nowLocal)
+        {
+            StringBuilder sb = new StringBuilder(4096);
+            string range = lastMinutes <= 0 ? "buong meeting" : "huling " + lastMinutes.ToString(CultureInfo.InvariantCulture) + " min";
+            sb.Append("# Live meeting transcript (").Append(range).Append(") \u2014 ").Append(nowLocal.ToString("h:mm tt", En)).Append('\n');
+            sb.Append("Language: ").Append(info.LanguageLabel).Append(" \u00b7 Model: ").Append(info.Model).Append(" \u00b7 live ASR, maaaring may mali\n");
+            sb.Append('\n');
+            DateTime cutoff = lastMinutes <= 0 ? DateTime.MinValue : nowLocal.AddMinutes(-lastMinutes);
+            int count = 0;
+            if (lines != null)
+            {
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    LiveLine l = lines[i];
+                    if (l == null || l.WallClock < cutoff) continue;
+                    sb.Append('[').Append(l.WallClock.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] ").Append(l.Text).Append('\n');
+                    count++;
+                }
+            }
+            if (!string.IsNullOrEmpty(partial))
+            {
+                sb.Append('[').Append(nowLocal.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] (ongoing \u2014 maaaring magbago) ").Append(partial).Append('\n');
+                count++;
+            }
+            if (count == 0) sb.Append("(wala pang nasasabi)\n");
+            if (info.Finished) sb.Append("Status: tapos na ang recording \u2014 final transcript: ").Append(info.FinalTranscript).Append('\n');
+            return sb.ToString();
+        }
+    }
+
+    public sealed class LiveStore : IDisposable
+    {
+        // Minimum gap between automatic status.json writes (tests set 0).
+        public static int MinStatusIntervalMs = 1000;
+
+        readonly object _lock = new object();      // in-memory state
+        readonly object _fileLock = new object();  // serializes file writes
+        readonly List<LiveLine> _lines = new List<LiveLine>();
+        readonly LiveSessionInfo _info;
+        readonly string _dir, _transcriptPath, _statusPath, _pointerPath;
+        StreamWriter _writer;
+        string _partial = "";
+        double _delay; string _snapshot = ""; bool _recording = true;
+        int _version;
+        long _lastStatusTick;
+        bool _hasWrittenStatus;
+
+        public LiveStore(string sessionDir, LiveSessionInfo info, string pointerPath)
+        {
+            _info = info; _dir = sessionDir; _pointerPath = pointerPath;
+            Directory.CreateDirectory(sessionDir);
+            _transcriptPath = Path.Combine(sessionDir, "transcript.md");
+            _statusPath = Path.Combine(sessionDir, "status.json");
+            FileStream fs = new FileStream(_transcriptPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            _writer = new StreamWriter(fs, new UTF8Encoding(false));
+            _writer.NewLine = "\n";
+            _writer.Write("# Live transcript \u2014 " + info.StartLocal.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "\n");
+            _writer.Write("Model: " + info.Model + " \u00b7 Engine: " + info.Engine + "\n\n");
+            _writer.Flush();
+            WriteStatus(true);
+            WritePointer("recording");
+        }
+
+        public LiveSessionInfo Info { get { return _info; } }
+        public int Version { get { lock (_lock) return _version; } }
+        public string Partial { get { lock (_lock) return _partial; } }
+
+        public LiveLine[] Lines() { lock (_lock) return _lines.ToArray(); }
+
+        public void Commit(LiveLine line)
+        {
+            if (line == null) return;
+            string text = (line.Text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            line.Text = text;
+            lock (_lock)
+            {
+                _lines.Add(line);
+                _partial = "";
+                _version++;
+                try
+                {
+                    if (_writer != null)
+                    {
+                        _writer.Write("[" + line.WallClock.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "] " + text + "\n");
+                        _writer.Flush();
+                    }
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void SetPartial(string text)
+        {
+            if (text == null) text = "";
+            lock (_lock)
+            {
+                if (_partial == text) return;
+                _partial = text; _version++;
+            }
+        }
+
+        public void SetLanguageLabel(string label)
+        {
+            lock (_lock) { _info.LanguageLabel = label; _version++; }
+        }
+
+        public void UpdateStatus(double delaySec, string latestSnapshot, bool recording)
+        {
+            bool force;
+            lock (_lock)
+            {
+                string snap = latestSnapshot ?? "";
+                bool changed = _delay != delaySec || _snapshot != snap || _recording != recording;
+                force = _recording != recording || _snapshot != snap;
+                _delay = delaySec; _snapshot = snap; _recording = recording;
+                if (changed) _version++;
+            }
+            WriteStatus(force);
+        }
+
+        public void Finish(string finalTranscriptPath, string note)
+        {
+            lock (_lock)
+            {
+                _info.Finished = true;
+                _info.FinalTranscript = finalTranscriptPath;
+                _recording = false;
+                _partial = "";
+                _version++;
+                try
+                {
+                    if (_writer != null)
+                    {
+                        _writer.Write("\n--- tapos na ang recording ---\n");
+                        if (!string.IsNullOrEmpty(note)) _writer.Write(note.Replace("\r", " ").Replace("\n", " ") + "\n");
+                        if (!string.IsNullOrEmpty(finalTranscriptPath)) _writer.Write("Final transcript: " + finalTranscriptPath + "\n");
+                        _writer.Flush();
+                        _writer.Dispose();
+                        _writer = null;
+                    }
+                }
+                catch (IOException) { }
+            }
+            WriteStatus(true);
+            WritePointer("finished");
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                if (_writer != null) { try { _writer.Dispose(); } catch (IOException) { } _writer = null; }
+            }
+        }
+
+        static string Iso(DateTime d) { return d.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture); }
+
+        void WriteStatus(bool force)
+        {
+            string json;
+            lock (_lock)
+            {
+                long now = Environment.TickCount;
+                if (!force && _hasWrittenStatus && unchecked(now - _lastStatusTick) < MinStatusIntervalMs) return;
+                _lastStatusTick = now; _hasWrittenStatus = true;
+                bool locked = _info.LanguageLabel != null && !_info.LanguageLabel.StartsWith("auto", StringComparison.OrdinalIgnoreCase);
+                StringBuilder sb = new StringBuilder(512);
+                sb.Append("{\n");
+                sb.Append("  \"sessionStart\": ").Append(LiveFormat.Json(Iso(_info.StartLocal))).Append(",\n");
+                sb.Append("  \"recording\": ").Append(_recording ? "true" : "false").Append(",\n");
+                sb.Append("  \"finished\": ").Append(_info.Finished ? "true" : "false").Append(",\n");
+                sb.Append("  \"language\": ").Append(LiveFormat.Json(_info.LanguageLabel)).Append(",\n");
+                sb.Append("  \"languageLocked\": ").Append(locked ? "true" : "false").Append(",\n");
+                sb.Append("  \"model\": ").Append(LiveFormat.Json(_info.Model)).Append(",\n");
+                sb.Append("  \"engine\": ").Append(LiveFormat.Json(_info.Engine)).Append(",\n");
+                sb.Append("  \"delaySeconds\": ").Append(_delay.ToString("0.0", CultureInfo.InvariantCulture)).Append(",\n");
+                sb.Append("  \"partial\": ").Append(LiveFormat.Json(_partial)).Append(",\n");
+                sb.Append("  \"latestSnapshot\": ").Append(LiveFormat.Json(_snapshot)).Append(",\n");
+                sb.Append("  \"masterWav\": ").Append(LiveFormat.Json(_info.MasterWav)).Append(",\n");
+                sb.Append("  \"finalTranscript\": ").Append(LiveFormat.Json(_info.FinalTranscript)).Append(",\n");
+                sb.Append("  \"transcriptPath\": ").Append(LiveFormat.Json(_transcriptPath)).Append(",\n");
+                sb.Append("  \"updated\": ").Append(LiveFormat.Json(Iso(DateTime.Now))).Append("\n");
+                sb.Append("}\n");
+                json = sb.ToString();
+            }
+            try { lock (_fileLock) WriteAtomic(_statusPath, json); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        void WritePointer(string status)
+        {
+            if (string.IsNullOrEmpty(_pointerPath)) return;
+            string json = "{\"sessionDir\":" + LiveFormat.Json(_dir) + ",\"status\":" + LiveFormat.Json(status) + ",\"updated\":" + LiveFormat.Json(Iso(DateTime.Now)) + "}\n";
+            try
+            {
+                string d = Path.GetDirectoryName(_pointerPath);
+                if (!string.IsNullOrEmpty(d)) Directory.CreateDirectory(d);
+                lock (_fileLock) WriteAtomic(_pointerPath, json);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static void WriteAtomic(string path, string content)
+        {
+            string tmp = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            File.WriteAllText(tmp, content, new UTF8Encoding(false));
+            for (int i = 0; ; i++)
+            {
+                try
+                {
+                    if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException) && !(ex is UnauthorizedAccessException)) { try { File.Delete(tmp); } catch (Exception) { } throw; }
+                    if (i >= 4) { try { File.Delete(tmp); } catch (Exception) { } throw; }
+                    Thread.Sleep(50);
+                }
+            }
         }
     }
 }

@@ -263,5 +263,119 @@ Check 'post does not wait for 100-continue' {
   if(-not $r.Ok -or $r.ElapsedMs -ge 300){throw "ok=$($r.Ok) ms=$($r.ElapsedMs)"}
  }finally{$srv.Dispose()}
 }
+
+Add-Type -TypeDefinition 'namespace AudioEngine { public class LiveStatusProbe { public volatile bool Value; } }'
+
+$liveFx=Join-Path $root 'tests\fixtures\live-session'
+$enc=New-Object Text.UTF8Encoding($false)
+$dash=[string][char]0x2014
+function New-LiveInfo{$i=New-Object AudioEngine.LiveSessionInfo;$i.StartLocal=[datetime]'2026-12-11 14:21:00';$i.Model='small';$i.LanguageLabel='Taglish (tl)';$i.Engine='whisper-server';$i.MasterWav='C:\rec\master.wav';$i.FinalTranscript='';$i}
+function Read-FixtureLines{
+ $out=New-Object 'System.Collections.Generic.List[AudioEngine.LiveLine]'
+ foreach($l in [IO.File]::ReadAllText((Join-Path $liveFx 'transcript.md'),$enc).Split("`n")){
+  $m=[regex]::Match($l,'^\[(\d\d:\d\d:\d\d)\] (.*)$');if(-not $m.Success){continue}
+  $x=New-Object AudioEngine.LiveLine;$x.WallClock=[datetime]::ParseExact('2026-12-11 '+$m.Groups[1].Value,'yyyy-MM-dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture);$x.Text=$m.Groups[2].Value;$x.Lang='tl';$out.Add($x)
+ }
+ ,$out.ToArray()
+}
+$liveNow=[datetime]'2026-12-11 14:41:05';$livePartial='so ang tanong ko lang is kung'
+function Test-Golden($minutes,$file){
+ $lines=Read-FixtureLines
+ $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),$lines,$livePartial,$minutes,$liveNow)
+ $want=[IO.File]::ReadAllText((Join-Path $liveFx $file),$enc)
+ if($got -ne $want){throw "mismatch vs $file`n--- got`n$got`n--- want`n$want"}
+ $gb=$enc.GetBytes($got);$wb=[IO.File]::ReadAllBytes((Join-Path $liveFx $file))
+ if($gb.Length -ne $wb.Length){throw 'byte length'}
+ if($got.Contains("`r")){throw 'CR in output'};if(-not $got.EndsWith("`n") -or $got.EndsWith("`n`n")){throw 'trailing newline'}
+}
+Check 'format last 5 minutes matches golden' { if((Read-FixtureLines).Count -lt 30){throw 'fixture too small'};Test-Golden 5 'expected-last5.md' }
+Check 'format whole meeting matches golden' { Test-Golden 0 'expected-all.md' }
+Check 'empty session says wala pang nasasabi' {
+ $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),(New-Object 'AudioEngine.LiveLine[]' 0),'',0,$liveNow)
+ if(-not $got.Contains("(wala pang nasasabi)`n")){throw $got}
+ $i=New-LiveInfo;$i.Finished=$true;$i.FinalTranscript='C:\x\final.txt'
+ $g2=[AudioEngine.LiveFormat]::ForAi($i,(New-Object 'AudioEngine.LiveLine[]' 0),'',15,$liveNow)
+ if(-not $g2.Contains('huling 15 min') -or -not $g2.EndsWith("Status: tapos na ang recording $dash final transcript: C:\x\final.txt`n")){throw $g2}
+}
+Check 'json escaping' {
+ $j=[AudioEngine.LiveFormat]::Json("a`"b\c`n`r`t"+[char]1+[char]0x00f1)
+ if($j -ne ('"a\"b\\c\n\r\t\u0001'+[char]0x00f1+'"')){throw $j}
+}
+function New-Store($name){
+ $d=Join-Path $fixture $name;$ptr=Join-Path $fixture "$name-pointer\current-session.json"
+ $s=New-Object AudioEngine.LiveStore($d,(New-LiveInfo),$ptr);,@($s,$d,$ptr)
+}
+Check 'commit appends and survives reopen' {
+ $r=New-Store 'commit';$s=$r[0];$d=$r[1]
+ try{
+  foreach($n in 1..3){$l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]"2026-12-11 14:2$n`:00";$l.Text="line $n";$s.Commit($l)}
+  $fs=New-Object IO.FileStream((Join-Path $d 'transcript.md'),'Open','Read','ReadWrite')
+  $txt=(New-Object IO.StreamReader($fs,$enc)).ReadToEnd();$fs.Dispose()
+  $want="# Live transcript $dash 2026-12-11 14:21`nModel: small $([char]0xB7) Engine: whisper-server`n`n[14:21:00] line 1`n[14:22:00] line 2`n[14:23:00] line 3`n"
+  if($txt -ne $want){throw $txt}
+  if($txt[0] -eq [char]0xFEFF){throw 'BOM'}
+  if($s.Lines().Count -ne 3 -or $s.Version -lt 3){throw 'state'}
+ }finally{$s.Dispose()}
+}
+Check 'status json is atomic and parseable' {
+ [AudioEngine.LiveStore]::MinStatusIntervalMs=0
+ $r=New-Store 'status';$s=$r[0];$d=$r[1];$sp=Join-Path $d 'status.json'
+ try{
+  $weird="q`"uo\te`nnew ni$([char]0xF1)a"
+  $s.SetPartial($weird)
+  $st=New-Object AudioEngine.LiveStatusProbe
+  $reader=[powershell]::Create();[void]$reader.AddScript({param($p,$stop)
+   $ok=0;$bad=0
+   while(-not $stop.Value){
+    try{$fs=New-Object IO.FileStream($p,'Open','Read',[IO.FileShare]'ReadWrite,Delete');$t=(New-Object IO.StreamReader($fs,[Text.Encoding]::UTF8)).ReadToEnd();$fs.Dispose();[void]($t|ConvertFrom-Json -ErrorAction Stop);$ok++}
+    catch [System.IO.IOException]{}catch{$bad++}
+   }
+   "$ok,$bad"
+  }).AddArgument($sp).AddArgument($st)
+  $h=$reader.BeginInvoke()
+  foreach($i in 1..200){$s.UpdateStatus($i/10.0,'',$true)}
+  $st.Value=$true;$res=$reader.EndInvoke($h);$reader.Dispose()
+  $ok,$bad=($res[0] -split ',')
+  if([int]$bad -ne 0 -or [int]$ok -lt 1){throw "parse failures bad=$bad ok=$ok"}
+  $j=[IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json
+  if($j.partial -ne $weird){throw "partial $($j.partial)"}
+  if([double]$j.delaySeconds -ne 20.0 -or $j.recording -ne $true -or $j.finished -ne $false){throw 'fields'}
+  $keys=([IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json).PSObject.Properties.Name -join ','
+  if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
+ }finally{$s.Dispose();[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}
+}
+Check 'pointer file tracks session' {
+ $r=New-Store 'ptr';$s=$r[0];$ptr=$r[2]
+ try{
+  $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+  if($p.status -ne 'recording' -or $p.sessionDir -ne $r[1]){throw 'recording'}
+  $s.Finish('C:\x\final.txt','done')
+  $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+  if($p.status -ne 'finished'){throw 'finished'}
+  $txt=[IO.File]::ReadAllText((Join-Path $r[1] 'transcript.md'),$enc)
+  if(-not $txt.Contains('C:\x\final.txt')){throw 'closing line'}
+  $j=[IO.File]::ReadAllText((Join-Path $r[1] 'status.json'),$enc)|ConvertFrom-Json
+  if($j.finished -ne $true -or $j.recording -ne $false){throw 'status'}
+ }finally{$s.Dispose()}
+}
+Check 'fixture status.json matches store schema' {
+ $j=[IO.File]::ReadAllText((Join-Path $liveFx 'status.json'),$enc)|ConvertFrom-Json
+ $keys=$j.PSObject.Properties.Name -join ','
+ if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
+ foreach($f in 'transcript.md','status.json','expected-last5.md','expected-all.md'){$b=[IO.File]::ReadAllBytes((Join-Path $liveFx $f));if($b[0] -eq 0xEF){throw "BOM in $f"};if($b -contains 13){throw "CR in $f"}}
+}
+Check 'store keeps 25000 lines and formats whole meeting under 500 ms' {
+ $r=New-Store 'big';$s=$r[0]
+ try{
+  $t0=[datetime]'2026-12-11 14:21:00'
+  foreach($n in 1..25000){$l=New-Object AudioEngine.LiveLine;$l.WallClock=$t0.AddSeconds($n % 3000);$l.Text="line number $n sabi ni Marco";$s.Commit($l)}
+  if($s.Lines().Count -ne 25000){throw 'count'}
+  $sw=[Diagnostics.Stopwatch]::StartNew()
+  $o=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),'x',0,$liveNow)
+  $sw.Stop()
+  if($sw.ElapsedMilliseconds -gt 500){throw "format took $($sw.ElapsedMilliseconds) ms"}
+  if(-not $o.Contains('line number 25000')){throw 'content'}
+ }finally{$s.Dispose()}
+}
 "LIVE ENGINE RESULT $pass passed, $fail failed"
 if($fail){exit 1}

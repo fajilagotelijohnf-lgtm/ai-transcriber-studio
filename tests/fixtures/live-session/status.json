@@ -1,0 +1,16 @@
+{
+  "sessionStart": "2026-12-11T14:21:00+08:00",
+  "recording": true,
+  "finished": false,
+  "language": "Taglish (tl)",
+  "languageLocked": true,
+  "model": "small",
+  "engine": "whisper-server",
+  "delaySeconds": 1.8,
+  "partial": "so ang tanong ko lang is kung",
+  "latestSnapshot": "C:\\Users\\demo\\Documents\\Recording_2026-12-11_14-21-00_live\\snapshots\\snap-1440.jpg",
+  "masterWav": "C:\\Users\\demo\\Documents\\Recording_2026-12-11_14-21-00_live\\master.wav",
+  "finalTranscript": "",
+  "transcriptPath": "C:\\Users\\demo\\Documents\\Recording_2026-12-11_14-21-00_live\\transcript.md",
+  "updated": "2026-12-11T14:41:05+08:00"
+}
