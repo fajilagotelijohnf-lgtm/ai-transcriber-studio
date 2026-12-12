@@ -238,6 +238,49 @@ try {
             Update-SnapTargets ('window:powershell.exe|' + $tf.Text)
         }
     }
+    Check 'Record start: a window picked this run that has since closed falls back to Main monitor with the note' {
+        # Ruling 31: the user picked window A, A closed before Record. Record start must not re-add
+        # the dead entry (silent failed captures); it says so and uses Main monitor for this recording.
+        $savedSettings = $script:Settings
+        $script:Settings = @{ SnapshotTarget = '' }; $script:snapSavedKey = ''
+        $gf = New-Object System.Windows.Forms.Form
+        $gf.Text = 'ATS-SNAP-GONE'; $gf.StartPosition = 'Manual'; $gf.Location = New-Object System.Drawing.Point(640, 160); $gf.Size = New-Object System.Drawing.Size(300, 200)
+        try {
+            $gf.Show(); 1..10 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+            $script:recordingSessionActive = $false
+            Update-SnapTargets 'window:powershell.exe|ATS-SNAP-GONE'
+            $e = Get-SnapEntry
+            Require ($e.Title -eq 'ATS-SNAP-GONE') 'the test window is listed'
+            # Another process's window (this test's windows all share powershell.exe, which would re-match by exe).
+            $e.Exe = 'ats-gone.exe'; $e.Key = 'window:ats-gone.exe|ATS-SNAP-GONE'
+            Save-SnapPick   # the user picks A
+            $key = 'window:ats-gone.exe|ATS-SNAP-GONE'
+            Require ($script:snapSavedKey -eq $key) 'the pick is saved'
+            $gf.Close(); $gf.Dispose(); $gf = $null
+            1..5 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+            $script:recordingSessionActive = $true   # Record start: capture has already begun
+            $note = Resolve-SnapTargetForRecording
+            Require ($note -ceq ('Hindi makita ang ATS-SNAP-GONE ' + [char]0x2014 + ' main monitor muna ang kinukuhanan')) "Record start note for a closed window (got '$note')"
+            Require ((Get-SnapEntry).Key -eq 'monitor:0') 'Record start kept the closed window as the target'
+            Require ($script:snapSavedKey -eq $key -and $script:Settings.SnapshotTarget -eq $key) 'the fallback replaced the saved choice'
+            # Mid-recording a DropDown refresh still keeps a chosen window that is alive but not listed.
+            $hf = New-Object System.Windows.Forms.Form
+            $hf.Text = 'ATS-SNAP-HIDDEN'; $hf.StartPosition = 'Manual'; $hf.Location = New-Object System.Drawing.Point(640, 160); $hf.Size = New-Object System.Drawing.Size(300, 200)
+            try {
+                $hf.Show(); 1..10 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+                Update-SnapTargets 'window:powershell.exe|ATS-SNAP-HIDDEN'
+                $h = Get-SnapEntry; $h.Exe = 'ats-hidden.exe'; $h.Key = 'window:ats-hidden.exe|ATS-SNAP-HIDDEN'; Save-SnapPick
+                $hf.Hide(); 1..5 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+                Require ($null -eq (Resolve-SnapTargetForRecording) -and (Get-SnapEntry).Title -eq 'ATS-SNAP-HIDDEN') 'Record start dropped a live (hidden) window'
+                Update-SnapTargets
+                Require ((Get-SnapEntry).Title -eq 'ATS-SNAP-HIDDEN') 'mid-recording refresh dropped the chosen window'
+            } finally { $hf.Close(); $hf.Dispose() }
+        } finally {
+            if ($gf) { $gf.Close(); $gf.Dispose() }
+            $script:snapSavedKey = $null; $script:Settings = $savedSettings; $script:recordingSessionActive = $true
+            Update-SnapTargets ('window:powershell.exe|' + $tf.Text)
+        }
+    }
     Check 'tick saves snap_HHmmss.jpg, skips an unchanged frame, manual forces a unique name' {
         Invoke-SnapshotTick
         $dir = Join-Path $script:liveSessionDir 'snapshots'

@@ -5605,7 +5605,7 @@ function Get-SnapKey($Entry) {
 }
 
 function Update-SnapTargets {
-    param([string]$SelectKey)
+    param([string]$SelectKey, [switch]$RecordStart)
     $fromCurrent = $false
     if ([string]::IsNullOrEmpty($SelectKey)) {
         # A refresh (DropDown, Record start) retries the saved choice: its window may have opened since.
@@ -5647,8 +5647,10 @@ function Update-SnapTargets {
             if ($null -ne $found) { for ($i = 0; $i -lt $entries.Count; $i++) { if ($entries[$i].Kind -eq 'window' -and $entries[$i].Hwnd -eq $found.Handle) { $hit = $i; break } } }
         }
         if ($hit -ge 0) { $pick = $hit }
-        elseif ($fromCurrent -and $script:recordingSessionActive -and $null -ne $prev -and $prev.Kind -eq 'window') {
-            # Mid-recording the chosen window stays selected even if it is no longer listed.
+        elseif ($fromCurrent -and $script:recordingSessionActive -and $null -ne $prev -and $prev.Kind -eq 'window' -and
+                (-not $RecordStart -or [ScreenTools.ScreenCapture]::IsLiveWindow($prev.Hwnd))) {
+            # Mid-recording the chosen window stays selected even if it is no longer listed. At
+            # Record start only while it still exists: a window closed before Record falls back.
             [void]$entries.Add($prev); $pick = $entries.Count - 1
         }
     }
@@ -5674,9 +5676,10 @@ function Save-SnapPick {
 }
 
 # Record start: look for the saved window again before snapshots and screen recording
-# pick their target. Returns the feed note when it is still missing, else $null.
+# pick their target. Returns the feed note when it is still missing (not open yet, or
+# closed since it was picked), else $null. The saved choice itself is kept.
 function Resolve-SnapTargetForRecording {
-    try { Update-SnapTargets } catch { }
+    try { Update-SnapTargets -RecordStart } catch { }
     $key = [string]$script:snapSavedKey
     if (-not $key.StartsWith('window:')) { return $null }
     $e = Get-SnapEntry
