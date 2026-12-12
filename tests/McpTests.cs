@@ -178,6 +178,26 @@ public partial class InstallerTests {
    Check(new FileInfo(full).Length==44+70*32000&&full!=clip,"mcp audio clip longer than the recording is the whole recording");
   }
 
+  // ---- Ruling 33: a clip name the app's Copy audio takes between the free-name check and the open ----
+  string rroot=Fixture();
+  byte[] appClip=Encoding.ASCII.GetBytes("the app's clip");
+  string taken1=Path.Combine(rroot,"audio_last1min_101010.wav"),taken2=Path.Combine(rroot,"audio_last1min_101010_2.wav");
+  File.WriteAllBytes(taken1,appClip);File.WriteAllBytes(taken2,appClip);
+  string got33;
+  using(var fs33=LiveSession.CreateNewClipFile(rroot,"audio_last1min_101010",out got33)) Check(got33==Path.Combine(rroot,"audio_last1min_101010_3.wav")&&fs33.Length==0,"mcp clip file skips names already taken");
+  File.Delete(got33);
+  // "taken" always says free, as when the app creates the name right after the check: CreateNew collides and moves on.
+  Func<string,bool> raced=p=>false;
+  using(var fs33=LiveSession.CreateNewClipFile(rroot,"audio_last1min_101010",raced,out got33)) Check(got33==Path.Combine(rroot,"audio_last1min_101010_3.wav"),"mcp clip file moves to the next _N when CreateNew collides");
+  File.Delete(got33);
+  var src33=new MemoryStream(new byte[44+32000]);   // 1 s of audio, but 2 s asked: the copy fails part way
+  bool threw33=false;
+  try{LiveSession.WriteClip(rroot,"audio_last1min_101010",raced,src33,0,64000);}catch(IOException){threw33=true;}
+  Check(threw33&&File.ReadAllBytes(taken1).SequenceEqual(appClip)&&File.ReadAllBytes(taken2).SequenceEqual(appClip)&&Directory.GetFiles(rroot).Length==2,"mcp a failed clip deletes only its own file, never the app's clip it collided with");
+  src33.Position=0;
+  string ok33=LiveSession.WriteClip(rroot,"audio_last1min_101010",raced,src33,0,32000);
+  Check(ok33==Path.Combine(rroot,"audio_last1min_101010_3.wav")&&new FileInfo(ok33).Length==44+32000&&File.ReadAllBytes(taken1).SequenceEqual(appClip),"mcp clip after a collision is written under the next free name");
+
   // ---- Ruling 24: after Stop, "last N min" is cut from the recording end (master WAV length), not the clock ----
   string sroot=Fixture(),spointer;
   string sstamp="20261211_142100_000_stop0000",smaster=Path.Combine(sroot,"Recording_"+sstamp+".wav");

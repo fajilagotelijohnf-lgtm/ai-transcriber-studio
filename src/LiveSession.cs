@@ -8,8 +8,9 @@ using System.Web.Script.Serialization;
 namespace AITranscriberInstaller {
  // View of a live session folder written by the app (LiveStore in
  // resources\Transcriber-UI.ps1): status.json, transcript.md, snapshots\ and the
- // master WAV next to the folder. It only reads them, except WriteAudioClip, which saves
- // a clip into the session folder. Paths in status.json are used only inside that session.
+ // master WAV next to the folder. It only reads them, except WriteAudioClip (get_audio_clip),
+ // which saves the requested clip as a new WAV in the session folder. Paths in status.json
+ // are used only inside that session.
  // FormatForAi is a port of AudioEngine.LiveFormat.ForAi and must stay byte-identical to
  // it (golden files in tests\fixtures\live-session).
  public static class LiveSession {
@@ -173,31 +174,55 @@ namespace AITranscriberInstaller {
     if (dataBytes > int.MaxValue - 36) throw new InvalidOperationException("Masyadong mahaba ang audio clip.");
     string stamp = DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture);
     string baseName = "audio_last" + lastMinutes.ToString(CultureInfo.InvariantCulture) + "min_" + stamp;
-    string path = Path.Combine(sessionDir, baseName + ".wav");
-    for (int n = 2; File.Exists(path); n++) path = Path.Combine(sessionDir, baseName + "_" + n.ToString(CultureInfo.InvariantCulture) + ".wav");
-    bool complete = false;
-    try {
-     using (var dst = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16)) {
-      var w = new BinaryWriter(dst);
-      w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write((int)(36 + dataBytes)); w.Write(Encoding.ASCII.GetBytes("WAVE"));
-      w.Write(Encoding.ASCII.GetBytes("fmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
-      w.Write(16000); w.Write(32000); w.Write((short)2); w.Write((short)16);
-      w.Write(Encoding.ASCII.GetBytes("data")); w.Write((int)dataBytes);
-      w.Flush();
-      src.Position = 44 + from * 2;
-      byte[] buf = new byte[1 << 16];
-      long left = dataBytes;
-      while (left > 0) {
-       int r = src.Read(buf, 0, (int)Math.Min(buf.Length, left));
-       if (r <= 0) throw new IOException("The master WAV ended early.");
-       dst.Write(buf, 0, r);
-       left -= r;
-      }
+    return WriteClip(sessionDir, baseName, File.Exists, src, from, dataBytes);
+   }
+  }
+
+  // Writes the WAV header and dataBytes of src (from sample `from` after the 44-byte header)
+  // into a new <dir>\<baseName>[_N].wav and returns its path. On failure it deletes only the
+  // file it created itself, never one another writer (the app's Copy audio) owns.
+  internal static string WriteClip(string dir, string baseName, Func<string, bool> taken, Stream src, long from, long dataBytes) {
+   string path;
+   FileStream dst = CreateNewClipFile(dir, baseName, taken, out path);   // throws before any file is ours
+   bool complete = false;
+   try {
+    using (dst) {
+     var w = new BinaryWriter(dst);
+     w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write((int)(36 + dataBytes)); w.Write(Encoding.ASCII.GetBytes("WAVE"));
+     w.Write(Encoding.ASCII.GetBytes("fmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
+     w.Write(16000); w.Write(32000); w.Write((short)2); w.Write((short)16);
+     w.Write(Encoding.ASCII.GetBytes("data")); w.Write((int)dataBytes);
+     w.Flush();
+     src.Position = 44 + from * 2;
+     byte[] buf = new byte[1 << 16];
+     long left = dataBytes;
+     while (left > 0) {
+      int r = src.Read(buf, 0, (int)Math.Min(buf.Length, left));
+      if (r <= 0) throw new IOException("The master WAV ended early.");
+      dst.Write(buf, 0, r);
+      left -= r;
      }
-     complete = true;
-     return path;
-    } finally {
-     if (!complete) { try { File.Delete(path); } catch (Exception) { } }   // never leave a truncated wav behind
+    }
+    complete = true;
+    return path;
+   } finally {
+    if (!complete) { try { File.Delete(path); } catch (Exception) { } }   // never leave a truncated wav behind
+   }
+  }
+
+  internal static FileStream CreateNewClipFile(string dir, string baseName, out string path) { return CreateNewClipFile(dir, baseName, File.Exists, out path); }
+
+  // Opens a new <dir>\<baseName>.wav (or _2, _3, ...) with CreateNew. The app's Copy audio uses
+  // the same names, so a name it creates between the `taken` check and the open is skipped too.
+  internal static FileStream CreateNewClipFile(string dir, string baseName, Func<string, bool> taken, out string path) {
+   for (int n = 1; ; n++) {
+    path = Path.Combine(dir, n == 1 ? baseName + ".wav" : baseName + "_" + n.ToString(CultureInfo.InvariantCulture) + ".wav");
+    if (taken(path)) continue;
+    try { return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16); }
+    catch (IOException e) {
+     // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS: someone else has this name now; anything else is a real failure.
+     int code = e.HResult & 0xFFFF;
+     if ((code != 80 && code != 183 && !File.Exists(path)) || n >= 1000) throw;
     }
    }
   }

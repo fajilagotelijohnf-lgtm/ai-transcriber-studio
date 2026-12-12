@@ -264,7 +264,7 @@ The detailed survey is in the session notes. These are the points that bind the 
   - `get_audio_clip(last_minutes)`: writes a WAV in the session folder via the same range logic (reading the master WAV with ReadWrite sharing) and returns its path. Most agents can't consume audio directly.
 - **Install-folder lock.** Claude Code and Codex keep MCP servers running for their whole session, which locks `AITranscriber.exe`. Setup (repair or upgrade) and uninstall therefore:
   - find processes whose image is this install's `AITranscriber.exe` with `--mcp` on the command line;
-  - end them before publishing or removing files. They are read-only and stateless, and the agent restarts them on its next call.
+  - end them before publishing or removing files. They are stateless and only read the session, except `get_audio_clip`, which saves the requested clip as a new WAV in the session folder; the agent restarts them on its next call.
   Add installer tests for this.
 - In the app, a **"Connect AI agent"** help dialog shows and copies:
   - `claude mcp add --scope user ai-transcriber "--" "<install dir>\AITranscriber.exe" --mcp`
