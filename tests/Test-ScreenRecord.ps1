@@ -206,8 +206,20 @@ Check 'record args: ddagrab for a monitor, gfxcapture for a window, 5 fps, encod
     $win = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = 'Zoom.exe'; Title = 'Zoom Meeting (1) [x]'; Hwnd = [IntPtr]::Zero; Key = ''; Label = ''; Short = '' }
     $line = Get-ScreenRecordArgs -Target $win -Encoder 'h264_qsv' -OutPath $out
     $graph = 'gfxcapture=window_title=' + [ScreenTools.ScreenCapture]::GfxWindowTitleArg('Zoom Meeting (1) [x]') + ':max_framerate=5,hwdownload,format=bgra'
-    Require ($line.Contains('-f lavfi -i "' + $graph + '"')) ('window graph: ' + $line)
+    Require ($line.Contains('-f lavfi -i "' + $graph + '"')) ('window graph (no live hwnd: title fallback): ' + $line)
     Require ($line.Contains('-c:v h264_qsv')) 'qsv encoder'
+    $f = New-Object System.Windows.Forms.Form; $f.Text = 'ATS-HWND-ARGS'
+    try {
+        $f.Show(); [System.Windows.Forms.Application]::DoEvents()
+        $live = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = 'powershell.exe'; Title = 'ATS-HWND-ARGS'; Hwnd = $f.Handle; Key = ''; Label = ''; Short = '' }
+        $line = Get-ScreenRecordArgs -Target $live -Encoder 'libx264' -OutPath $out
+        Require ($line.Contains('-f lavfi -i "gfxcapture=hwnd=' + $f.Handle.ToInt64() + ':max_framerate=5,hwdownload,format=bgra"')) ('live window must use hwnd=: ' + $line)
+        $h = $f.Handle
+    } finally { $f.Close(); $f.Dispose() }
+    $dead = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = 'powershell.exe'; Title = 'ATS-HWND-ARGS'; Hwnd = $h; Key = ''; Label = ''; Short = '' }
+    Require ((Get-ScreenRecordArgs -Target $dead -Encoder 'libx264' -OutPath $out).Contains('gfxcapture=window_title=')) 'a closed window falls back to the title regex'
+    $help = (Invoke-Ff '-hide_banner -h filter=gfxcapture').Out
+    Require ($help -match '(?m)^\s+hwnd\s+<uint64>') ('bundled ffmpeg has no hwnd option: ' + $help.Substring(0, [Math]::Min(300, $help.Length)))
 }
 
 Check 'screen start time is read from the wall-clock start in ffmpeg output' {
@@ -353,25 +365,87 @@ try {
         Require ((Get-MediaInfo $job.Mkv) -match 'Video: h264') 'kept mkv is playable'
     }
 
-    Check 'static window: q is not honoured without a new frame, so the recorder is ended after 5 s; the UI keeps polling' {
+    Check 'static window with the keepalive (ruling 22): q exits gracefully, the mp4 ends on the final image' {
         $flip.Stop(); $script:feed.Clear(); $script:maxTickMs = 0
+        $tf.BackColor = [System.Drawing.Color]::FromArgb(30, 120, 200)
         1..5 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
-        $wav = Join-Path $fixture 'Recording_static.wav'; New-TestWav $wav 10 -1
+        $wav = Join-Path $fixture 'Recording_static.wav'; New-TestWav $wav 12 -1
         Start-ScreenRecording -Target $winTarget -Dest $fixture -Stamp 'static' -Wav $wav -AudioStartUtc ([DateTime]::UtcNow)
         $job = $script:screenRec
         Step-Until { $job.State -eq 'recording' -and $null -ne $job.StartUtc } 30 'recording'
-        Start-Sleep -Milliseconds 1500
+        Require ($job.Hwnd -eq $tf.Handle) 'the job must hold the live window handle'
+        Require ($job.Log -match 'gfxcapture=hwnd=' + $tf.Handle.ToInt64()) 'gfxcapture must target the hwnd'
+        $hold = [Diagnostics.Stopwatch]::StartNew(); Step-Until { $hold.Elapsed.TotalSeconds -gt 1 } 5 'blue frames'
+        $tf.BackColor = [System.Drawing.Color]::FromArgb(200, 60, 60)   # the final image, then nothing changes
+        $hold.Restart(); Step-Until { $hold.Elapsed.TotalSeconds -gt 6.5 } 10 'a static stretch longer than the 5 s keepalive'
+        Request-ScreenStop
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        Step-Until { $job.State -ne 'stopping' } 10 'ffmpeg to quit'
+        Require (-not $job.Killed -and $job.ExitCode -eq 0 -and $sw.Elapsed.TotalSeconds -lt 5) ('not graceful: ' + $sw.Elapsed.TotalSeconds + ' s, killed=' + $job.Killed + ', exit ' + $job.ExitCode)
+        Write-Output ('INFO static window: q honoured after ' + [Math]::Round($sw.Elapsed.TotalSeconds, 2) + ' s')
+        Step-Until { $script:screenJobs.Count -eq 0 } 30 'the mux'
+        $mp4 = Join-Path $fixture 'Recording_static.mp4'
+        Require ([IO.File]::Exists($mp4)) ('no mp4; feed: ' + ($script:feed -join ' | '))
+        $frames = [int][regex]::Match((Invoke-Ff ('-hide_banner -i "' + $mp4 + '" -map 0:v -f null -')).Err, 'frame=\s*(\d+)').Groups[1].Value
+        Require ($frames -ge 3) ('only ' + $frames + ' frames (first, final image, keepalive)')
+        $png = Join-Path $fixture 'static_last.png'
+        [void](Invoke-Ff ('-hide_banner -loglevel error -y -i "' + $mp4 + '" -update 1 "' + $png + '"'))
+        $bmp = New-Object System.Drawing.Bitmap($png)
+        try { $px = $bmp.GetPixel([int]($bmp.Width / 2), [int]($bmp.Height / 2)) } finally { $bmp.Dispose() }
+        Require ($px.R -gt 150 -and $px.B -lt 110) ('last frame is not the final image: ' + $px)
+        Require ($script:maxTickMs -lt 300) ('a tick took ' + $script:maxTickMs + ' ms')
+        Write-Output ('INFO static window mp4: ' + $frames + ' frames, last pixel ' + $px.R + ',' + $px.G + ',' + $px.B)
+    }
+
+    Check 'window that still does not repaint: ended after 5 s with the honest feed line' {
+        $script:feed.Clear()
+        $wav = Join-Path $fixture 'Recording_stuck.wav'; New-TestWav $wav 10 -1
+        Start-ScreenRecording -Target $winTarget -Dest $fixture -Stamp 'stuck' -Wav $wav -AudioStartUtc ([DateTime]::UtcNow)
+        $job = $script:screenRec
+        Step-Until { $job.State -eq 'recording' -and $null -ne $job.StartUtc } 30 'recording'
+        $job.Hwnd = [IntPtr]::Zero   # no keepalive: stands in for a window that ignores the repaint
+        Start-Sleep -Milliseconds 1200
         Request-ScreenStop
         $sw = [Diagnostics.Stopwatch]::StartNew()
         Step-Until { $job.State -ne 'stopping' } 10 'the 5 s kill'
-        Require ($sw.Elapsed.TotalSeconds -ge 4.5 -and $job.Killed) ('state left stopping after ' + $sw.Elapsed.TotalSeconds + ' s, killed=' + $job.Killed)
+        Require ($sw.Elapsed.TotalSeconds -ge 4.5 -and $job.Killed) ('left stopping after ' + $sw.Elapsed.TotalSeconds + ' s, killed=' + $job.Killed)
         Step-Until { $script:screenJobs.Count -eq 0 } 30 'the job to finish'
-        Require (@($script:feed | Where-Object { $_ -like '*did not stop within 5 s*' }).Count -eq 1) ('feed: ' + ($script:feed -join ' | '))
+        $line = '[warning] Hindi gumalaw ang window ' + [char]0x2014 + ' maaaring kulang ang huling bahagi ng screen recording'
+        Require (@($script:feed | Where-Object { $_ -eq $line }).Count -eq 1) ('feed: ' + ($script:feed -join ' | '))
         $outcome = @($script:feed | Where-Object { $_ -like 'Screen recording saved:*' -or $_ -like '*is kept:*' -or $_ -like '*produced no video*' })
         Require ($outcome.Count -eq 1) ('one outcome line expected, feed: ' + ($script:feed -join ' | '))
-        Require ($script:maxTickMs -lt 300) ('a tick took ' + $script:maxTickMs + ' ms')
-        Write-Output ('INFO static window outcome: ' + $outcome[0])
+        Write-Output ('INFO stuck window outcome: ' + $outcome[0])
         $flip.Start()
+    }
+
+    Check 'early exit with frames but no parsed start: kept and muxed at the launch time (ruling 23)' {
+        $script:feed.Clear()
+        $wav = Join-Path $fixture 'Recording_early.wav'; New-TestWav $wav 4 -1
+        $job = New-ScreenJob -Target $winTarget -Dest $fixture -Stamp 'early' -Wav $wav -AudioStartUtc ([DateTime]::UtcNow.AddSeconds(-1))
+        New-TestMkv $job.Mkv 2
+        $r = New-Object AudioEngine.ProcRunner
+        Require ($r.StartWithInput((Join-Path $env:WINDIR 'System32\cmd.exe'), '/c exit 1', $fixture)) $r.Error
+        $job.Runner = $r; $job.LaunchUtc = [DateTime]::UtcNow; $job.State = 'recording'   # StartUtc stays $null
+        [void]$script:screenJobs.Add($job); $script:screenRec = $job
+        Step-Until { $job.State -ne 'recording' } 10 'the early exit'
+        Require ($job.State -eq 'exited' -and [IO.File]::Exists($job.Mkv)) ('state ' + $job.State + '; feed: ' + ($script:feed -join ' | '))
+        Request-ScreenStop
+        Step-Until { $script:screenJobs.Count -eq 0 } 30 'the mux'
+        Require ([IO.File]::Exists((Join-Path $fixture 'Recording_early.mp4'))) ('no mp4; feed: ' + ($script:feed -join ' | '))
+        Require (@($script:feed | Where-Object { $_ -like '*aligned to the launch time*' }).Count -eq 1) 'launch-time fallback not reported'
+    }
+
+    Check 'empty mkv = Matroska header without a cluster; anything else goes to the mux' {
+        $full = Join-Path $fixture 'full.mkv'; New-TestMkv $full 1
+        $bytes = [IO.File]::ReadAllBytes($full); $cut = -1
+        for ($i = 0; $i + 3 -lt $bytes.Length; $i++) { if ($bytes[$i] -eq 0x1F -and $bytes[$i + 1] -eq 0x43 -and $bytes[$i + 2] -eq 0xB6 -and $bytes[$i + 3] -eq 0x75) { $cut = $i; break } }
+        Require ($cut -gt 0) 'no cluster in a real mkv'
+        $head = Join-Path $fixture 'head.mkv'; [IO.File]::WriteAllBytes($head, $bytes[0..($cut - 1)])
+        $text = Join-Path $fixture 'text.mkv'; [IO.File]::WriteAllText($text, 'not a video')
+        Require (-not (Test-ScreenMkvEmpty $full)) 'a real mkv is not empty'
+        Require (Test-ScreenMkvEmpty $head) ('a header-only mkv (' + $cut + ' bytes) is empty')
+        Require (-not (Test-ScreenMkvEmpty $text)) 'an unknown file is not treated as empty (the mux decides and keeps it)'
+        Require (Test-ScreenMkvEmpty (Join-Path $fixture 'missing.mkv')) 'a missing file is empty'
     }
 
     Check 'real ddagrab capture of the primary monitor: q, exit 0, playable (deleted after, ruling 17)' {

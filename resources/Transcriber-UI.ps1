@@ -2715,6 +2715,42 @@ namespace ScreenTools
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
+
+        // True when a Matroska file holds at least one Cluster (ID 1F 43 B6 75),
+        // i.e. at least one frame; the first cluster follows the ~600-byte header.
+        public static bool MkvHasFrames(string path)
+        {
+            try
+            {
+                using (var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                {
+                    byte[] b = new byte[(int)Math.Min(fs.Length, 1 << 20)];
+                    int n = 0, r;
+                    while (n < b.Length && (r = fs.Read(b, n, b.Length - n)) > 0) n += r;
+                    for (int i = 0; i + 3 < n; i++)
+                        if (b[i] == 0x1F && b[i + 1] == 0x43 && b[i + 2] == 0xB6 && b[i + 3] == 0x75) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // True for a window handle that still exists.
+        public static bool IsLiveWindow(IntPtr h) { return h != IntPtr.Zero && IsWindow(h); }
+
+        // Keepalive for FFmpeg gfxcapture, which only delivers a frame when the
+        // window repaints (and honours 'q' only on the next frame). Invalidates
+        // the whole window with an erase: RDW_INVALIDATE | RDW_ERASE |
+        // RDW_ALLCHILDREN | RDW_FRAME. Measured: without RDW_ERASE no frame came;
+        // with it Notepad, charmap and a WinForms window in another process all
+        // repainted and q exited within 0.8 s. No RDW_UPDATENOW: the paint is
+        // posted, so a hung target can never block the caller.
+        public static bool PokeWindow(IntPtr h)
+        {
+            if (h == IntPtr.Zero || !IsWindow(h)) return false;
+            return RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0004 | 0x0080 | 0x0400);
+        }
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
         [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -4926,7 +4962,13 @@ function Get-ScreenRecordArgs {
     if ($null -eq $enc) { throw ('Unknown screen encoder: ' + $Encoder) }
     $script:screenArgsNote = ''
     if ($Target.Kind -eq 'window') {
-        $graph = 'gfxcapture=window_title=' + [ScreenTools.ScreenCapture]::GfxWindowTitleArg([string]$Target.Title) + ':max_framerate=5,hwdownload,format=bgra'
+        # The live window handle wins (titles change in Teams and browsers); the
+        # anchored title regex is only the fallback when no live handle is known.
+        $h = [IntPtr]::Zero
+        if ($null -ne $Target.Hwnd) { $h = [IntPtr]$Target.Hwnd }
+        $pick = if ([ScreenTools.ScreenCapture]::IsLiveWindow($h)) { 'hwnd=' + $h.ToInt64() }
+                else { 'window_title=' + [ScreenTools.ScreenCapture]::GfxWindowTitleArg([string]$Target.Title) }
+        $graph = 'gfxcapture=' + $pick + ':max_framerate=5,hwdownload,format=bgra'
     } else {
         $dda = Resolve-DdaOutput -ScreenIndex ([int]$Target.Index)
         $script:screenArgsNote = [string]$dda.Note
@@ -4978,7 +5020,49 @@ function New-ScreenJob {
         Part = (Join-Path $Dest ('Recording_' + $Stamp + '.mp4.part'))
         Runner = $null; Mux = $null; LaunchUtc = [DateTime]::MinValue; StartUtc = $null
         StopClock = $null; Killed = $false; ExitCode = $null; Log = ''; Offset = 0.0
+        Hwnd = [IntPtr]::Zero; PokeClock = $null   # window targets: gfxcapture keepalive
     }
+}
+
+# A window target's live handle: its own, else looked up again by exe, then title.
+function Resolve-ScreenWindow {
+    param($Target)
+    $h = [IntPtr]::Zero
+    if ($null -ne $Target.Hwnd) { $h = [IntPtr]$Target.Hwnd }
+    if ([ScreenTools.ScreenCapture]::IsLiveWindow($h)) { return $h }
+    try {
+        $w = [ScreenTools.ScreenCapture]::FindWindow([ScreenTools.WindowInfo[]]@([ScreenTools.ScreenCapture]::ListWindows()), [string]$Target.Exe, [string]$Target.Title)
+        if ($null -ne $w) { return $w.Handle }
+    } catch { }
+    return [IntPtr]::Zero
+}
+
+# gfxcapture only delivers a frame when the window repaints, and ffmpeg honours
+# 'q' only on the next frame. Invalidating the window (every 5 s while
+# recording, every 500 ms after 'q') keeps frames coming (ruling 22).
+function Step-ScreenKeepalive {
+    param($Job, [double]$Seconds)
+    if ($Job.Hwnd -eq [IntPtr]::Zero) { return }
+    if ($null -ne $Job.PokeClock -and $Job.PokeClock.Elapsed.TotalSeconds -lt $Seconds) { return }
+    [void][ScreenTools.ScreenCapture]::PokeWindow($Job.Hwnd)
+    $Job.PokeClock = [Diagnostics.Stopwatch]::StartNew()
+}
+
+# Empty = missing, 0 bytes, or a Matroska header with no cluster (no frame was
+# ever written). Anything else, even a file we cannot read, goes to the mux, and
+# a failed mux keeps it (ruling 23).
+function Test-ScreenMkvEmpty {
+    param([string]$Path)
+    try {
+        if (-not [IO.File]::Exists($Path)) { return $true }
+        $fi = New-Object IO.FileInfo($Path)
+        if ($fi.Length -le 0) { return $true }
+        $head = New-Object byte[] 4
+        $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $n = $fs.Read($head, 0, 4) } finally { $fs.Dispose() }
+        $isMkv = $n -eq 4 -and $head[0] -eq 0x1A -and $head[1] -eq 0x45 -and $head[2] -eq 0xDF -and $head[3] -eq 0xA3
+        return ($isMkv -and -not [ScreenTools.ScreenCapture]::MkvHasFrames($Path))
+    } catch { return $false }
 }
 
 function Remove-ScreenJob {
@@ -5033,7 +5117,12 @@ function Start-ScreenCapture {
     param($Job)
     $r = $null
     try {
-        $argLine = Get-ScreenRecordArgs -Target $Job.Target -Encoder $script:screenEncoder -OutPath $Job.Mkv
+        $target = $Job.Target
+        if ($target.Kind -eq 'window') {
+            $Job.Hwnd = Resolve-ScreenWindow $target
+            $target = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = [string]$target.Exe; Title = [string]$target.Title; Hwnd = $Job.Hwnd; Key = [string]$target.Key; Label = [string]$target.Label; Short = [string]$target.Short }
+        }
+        $argLine = Get-ScreenRecordArgs -Target $target -Encoder $script:screenEncoder -OutPath $Job.Mkv
         if ($script:screenArgsNote) { Add-Line $txtLiveFeed ('[warning] ' + $script:screenArgsNote) }
         $r = New-Object AudioEngine.ProcRunner
         if (-not $r.StartWithInput((Get-ScreenFfmpeg), $argLine, [IO.Path]::GetDirectoryName($Job.Mkv))) { throw $r.Error }
@@ -5060,6 +5149,8 @@ function Request-ScreenStop {
         [void]$job.Runner.WriteInput('q')
         $job.StopClock = [Diagnostics.Stopwatch]::StartNew()
         $job.State = 'stopping'
+        $job.PokeClock = $null
+        Step-ScreenKeepalive $job 0.5   # a window must repaint once for 'q' to be seen
     } elseif ($job.State -eq 'exited') { $job.State = 'waitmux' }
     $screenTimer.Start()
 }
@@ -5074,9 +5165,7 @@ function Complete-ScreenCapture {
 
 function Start-ScreenMux {
     param($Job)
-    $size = 0L
-    try { if ([IO.File]::Exists($Job.Mkv)) { $size = (New-Object IO.FileInfo($Job.Mkv)).Length } } catch { }
-    if ($size -le 0) {
+    if (Test-ScreenMkvEmpty $Job.Mkv) {
         Remove-Item -LiteralPath $Job.Mkv -Force -ErrorAction SilentlyContinue
         Add-Line $txtLiveFeed '[warning] The screen recording produced no video.'
         Remove-ScreenJob $Job; return
@@ -5145,9 +5234,9 @@ function Step-ScreenJobs {
             Read-ScreenLog $job
             if ($job.Runner.HasExited) {
                 Complete-ScreenCapture $job
-                $hasVideo = $false
-                try { $hasVideo = [IO.File]::Exists($job.Mkv) -and (New-Object IO.FileInfo($job.Mkv)).Length -gt 0 -and $null -ne $job.StartUtc } catch { }
-                if ($hasVideo) {
+                # Decided by the file alone (ruling 23): Start-ScreenMux falls back to
+                # the launch time when ffmpeg never printed its start.
+                if (-not (Test-ScreenMkvEmpty $job.Mkv)) {
                     $job.State = 'exited'
                     Add-Line $txtLiveFeed ('[warning] Screen recording stopped early (ffmpeg exit {0}); what was recorded is kept.' -f $job.ExitCode)
                 } else {
@@ -5156,14 +5245,17 @@ function Step-ScreenJobs {
                     Add-Line $txtLiveFeed ('[warning] Screen recording failed: ' + (Get-ScreenLogTail $job))
                     Remove-ScreenJob $job
                 }
-            }
+            } else { Step-ScreenKeepalive $job 5 }
         } elseif ($job.State -eq 'stopping') {
             Read-ScreenLog $job
             if ($job.Runner.HasExited) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
             elseif (-not $job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 5) {
                 $job.Runner.Kill(); $job.Killed = $true
-                Add-Line $txtLiveFeed '[warning] Screen recorder did not stop within 5 s; it was ended.'
-            } elseif ($job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 8) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
+                if ($job.Target.Kind -eq 'window') {
+                    Add-Line $txtLiveFeed ('[warning] Hindi gumalaw ang window ' + [char]0x2014 + ' maaaring kulang ang huling bahagi ng screen recording')
+                } else { Add-Line $txtLiveFeed '[warning] Screen recorder did not stop within 5 s; it was ended.' }
+            } elseif (-not $job.Killed) { Step-ScreenKeepalive $job 0.5 }
+            elseif ($job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 8) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
         } elseif ($job.State -eq 'waitmux') {
             # Never compete with the final pass: the transcript comes first.
             if (-not $script:finalizing) { Start-ScreenMux $job }
@@ -5182,7 +5274,10 @@ function Stop-ScreenRecording {
     $script:screenRec = $null
     $running = New-Object System.Collections.ArrayList
     foreach ($job in @($script:screenJobs)) {
-        if ($null -ne $job.Runner -and -not $job.Runner.HasExited) { [void]$job.Runner.WriteInput('q'); [void]$running.Add($job) }
+        if ($null -ne $job.Runner -and -not $job.Runner.HasExited) {
+            [void]$job.Runner.WriteInput('q'); [void]$running.Add($job)
+            if ($job.Hwnd -ne [IntPtr]::Zero) { [void][ScreenTools.ScreenCapture]::PokeWindow($job.Hwnd) }
+        }
         if ($null -ne $job.Mux) { try { $job.Mux.Kill() } catch { } }
     }
     $clock = [Diagnostics.Stopwatch]::StartNew()
