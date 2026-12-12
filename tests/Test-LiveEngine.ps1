@@ -3,6 +3,11 @@ $root=Split-Path -Parent $PSScriptRoot
 $source=[IO.File]::ReadAllText((Join-Path $root 'resources\Transcriber-UI.ps1'))
 $match=[regex]::Match($source,"Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@")
 $fixture=Join-Path $root ('test-results\live-engine-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($fixture)
+# Each run deletes its folder at the end; only the loaded test DLL survives. Sweep those leftovers.
+foreach($old in @(Get-ChildItem -LiteralPath (Join-Path $root 'test-results') -Directory -Filter 'live-engine-*' -ErrorAction SilentlyContinue)){
+ if($old.FullName -ne $fixture -and @(Get-ChildItem -LiteralPath $old.FullName -Recurse -File -ErrorAction SilentlyContinue|Where-Object Extension -ne '.dll').Count -eq 0){Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue}
+}
+try{
 # Compiled to a file (not in memory) so the test fakes below can reference it.
 $engineDll=Join-Path $fixture 'AudioEngine.LiveTest.dll'
 Add-Type -TypeDefinition $match.Groups[1].Value -OutputAssembly $engineDll
@@ -433,6 +438,27 @@ namespace LiveFakes
             return n;
         }
     }
+    // Wraps FakeAudio. FailRereads: that many reads behind the live edge (commit clips) return -1.
+    // FailEdge: reads at the live edge (the segmenter feed) return -1.
+    public sealed class FlakyAudio : AudioEngine.ILiveAudio
+    {
+        readonly FakeAudio _a; readonly object _lock = new object(); long _edge;
+        public int FailRereads; public int RereadFailures; public volatile bool FailEdge;
+        public FlakyAudio(FakeAudio a) { _a = a; }
+        public long Available { get { return _a.Available; } }
+        public bool Ended { get { return _a.Ended; } }
+        public int Read(long from, short[] dst, int count)
+        {
+            lock (_lock)
+            {
+                if (from < _edge) { if (FailRereads > 0) { FailRereads--; RereadFailures++; return -1; } }
+                else if (FailEdge) return -1;
+            }
+            int n = _a.Read(from, dst, count);
+            lock (_lock) { if (n > 0 && from + n > _edge) _edge = from + n; }
+            return n;
+        }
+    }
     public sealed class FakeReply { public string Text; public string Lang; public int DelayMs = -1; public bool Fail; }
     public sealed class FakeCall { public string Language; public string Prompt; public int AudioCtx; public bool Vad; public int Count; public double Rms; public double Peak; }
     // Replies are scripted per call index; past the script it answers Prefix + block number, where the
@@ -485,12 +511,13 @@ function New-Speech($count,$speechSec,$gapSec,$leadSec=0.5){
  [SegAudio]::Concat([int16[][]]$parts)
 }
 function Wait-For([scriptblock]$cond,$ms,$what){$sw=[Diagnostics.Stopwatch]::StartNew();while(-not (& $cond)){if($sw.ElapsedMilliseconds -gt $ms){throw "timeout waiting for $what"};Start-Sleep -Milliseconds 20}}
-function New-Live($name,[int16[]]$pcm,$speed,$endAt=-1,$mode='auto',$partialMs=1000,$metrics=$null){
+function New-Live($name,[int16[]]$pcm,$speed,$endAt=-1,$mode='auto',$partialMs=1000,$metrics=$null,[switch]$flaky){
  Assert-Fakes
  $r=New-Store $name;$store=$r[0]
  $o=New-Object AudioEngine.LiveOptions;$o.LanguageMode=$mode;$o.Vocabulary='Marco, budget';$o.PartialIntervalMs=$partialMs;$o.MetricsCsvPath=$metrics;$o.StartLocal=$liveStart
  $be=New-Object LiveFakes.FakeBackend
  $audio=New-Object LiveFakes.FakeAudio($pcm,[double]$speed,[long]$endAt)
+ if($flaky){$audio=New-Object LiveFakes.FlakyAudio($audio)}
  $lt=New-Object AudioEngine.LiveTranscriber($audio,$be,$store,$o)
  @{Store=$store;Backend=$be;Audio=$audio;Live=$lt;Dir=$r[1]}
 }
@@ -663,6 +690,34 @@ Check 'drain timeout reports incomplete' {
   Wait-For {-not (Thread-Of $x).IsAlive} 8000 'thread exit after in-flight call'
   if($x.Store.Lines().Count -ne 0){throw 'late result committed after Stop returned'}
  }finally{Close-Live $x}
+}
+Check 'commit audio that is briefly unreadable is retried, not marked failed' {
+ $x=New-Live 'lt-reread' (New-Speech 2 0.8 1.0) 10 -partialMs 0 -flaky
+ try{
+  $x.Audio.FailRereads=2
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 2} 15000 '2 lines'
+  $t=(Texts $x) -join '|';if($t -ne 'line 1|line 2'){throw "lines $t"}
+  if($x.Audio.RereadFailures -ne 2){throw "reread failures $($x.Audio.RereadFailures)"}
+ }finally{Close-Live $x}
+}
+Check 'stop reports not drained when audio at the live edge cannot be read' {
+ $pcm=[SegAudio]::Concat([SegAudio]::Silence(0.5),(Tone-Block 1 1.5),[SegAudio]::Silence(1.0),(Tone-Block 2 8))
+ $x=New-Live 'lt-short' $pcm 1 -partialMs 0 -flaky
+ try{
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 1} 10000 'first line'
+  Start-Sleep -Milliseconds 300
+  $x.Audio.FailEdge=$true
+  Start-Sleep -Milliseconds 400   # recording goes on, but the newest audio cannot be read
+  $ok=$x.Live.Stop(3000)
+  if($ok){throw 'Stop reported a complete live transcript although audio was left unread'}
+ }finally{Close-Live $x}
+}
+
+}finally{
+ try{[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}catch{}
+ Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 "LIVE ENGINE RESULT $pass passed, $fail failed"
 if($fail){exit 1}

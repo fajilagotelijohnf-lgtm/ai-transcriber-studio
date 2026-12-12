@@ -2060,6 +2060,7 @@ namespace AudioEngine
         long _deadlineMs;             // Interlocked; set before _stopRequested
         bool _abandoned;              // under _commitLock: Stop has returned, no more store writes
         bool _flushedForStop;         // under _commitLock
+        bool _stopShort;              // under _commitLock: the Stop flush could not read up to the end of the audio
         bool _stopDone, _stopResult;  // under _stopGate
 
         public LiveTranscriber(ILiveAudio audio, IWhisperBackend backend, LiveStore store, LiveOptions o)
@@ -2075,6 +2076,8 @@ namespace AudioEngine
         public string LockedLanguage { get { lock (_langLock) return LockedLocked(); } }
         public string LanguageLabel { get { lock (_langLock) return LabelLocked(); } }
         public int ConsecutiveFailures { get { return Interlocked.CompareExchange(ref _failures, 0, 0); } }
+        // A restarted server starts with a clean count (failures against the dead one do not carry over).
+        public void ResetFailures() { Interlocked.Exchange(ref _failures, 0); }
         public string LastError { get { return _lastError; } }
 
         public double DelaySeconds
@@ -2128,7 +2131,7 @@ namespace AudioEngine
                     lock (_commitLock)
                     {
                         _abandoned = true;
-                        complete = _flushedForStop && _queue.Count == 0;
+                        complete = _flushedForStop && !_stopShort && _queue.Count == 0;
                     }
                 }
                 _stopResult = complete; _stopDone = true;
@@ -2182,9 +2185,10 @@ namespace AudioEngine
                 {
                     long target = _audio.Available;
                     while (_cursor < target && ReadAudio(target)) { }
+                    bool shortRead = _cursor < target;   // audio left unread: the live transcript ends early
                     SegmentEvent f = _seg.Flush();
                     if (f != null) Enqueue(f);
-                    lock (_commitLock) _flushedForStop = true;
+                    lock (_commitLock) { _flushedForStop = true; _stopShort = shortRead; }
                 }
                 Pending head = PeekQueue();
                 if (head == null) return false;
@@ -2293,7 +2297,14 @@ namespace AudioEngine
             try
             {
                 int got;
-                short[] pcm = ReadClip(p.From, (int)Math.Min(p.To - p.From, (long)MaxCommitSamples), out got);
+                int want = (int)Math.Min(p.To - p.From, (long)MaxCommitSamples);
+                short[] pcm = ReadClip(p.From, want, out got);
+                // The master WAV can be briefly unreadable; retry before giving the utterance up.
+                for (int attempt = 0; got <= 0 && attempt < 3 && !IsAbandoned() && !PastDeadline(); attempt++)
+                {
+                    Thread.Sleep(200);
+                    pcm = ReadClip(p.From, want, out got);
+                }
                 string text = null, lang = null;
                 bool failed = false;
                 if (got <= 0) { failed = true; _lastError = "audio for the utterance at sample " + p.From.ToString(CultureInfo.InvariantCulture) + " is unavailable"; }
@@ -2609,10 +2620,35 @@ namespace AudioEngine
             lock (_g) { _closed = true; _inner = null; Monitor.PulseAll(_g); }
         }
 
+        // How long a failed request waits for the UI to swap in a restarted server (it checks every 250 ms).
+        public int SwapWaitMs = 1000;
+
         public InferenceResult Transcribe(short[] pcm, int count, InferenceOptions o)
         {
-            IWhisperBackend b;
-            bool closed;
+            IWhisperBackend b = WaitForInner();
+            if (b == null) return NotReady();
+            InferenceResult r = b.Transcribe(pcm, count, o);
+            if (r != null && r.Ok) return r;
+            // A server that died mid-request is replaced by the UI moments later; send the
+            // request to the new one instead of failing the utterance against the dead port.
+            lock (_g)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                while (_inner == b && !_closed)
+                {
+                    long left = SwapWaitMs - sw.ElapsedMilliseconds;
+                    if (left <= 0) break;
+                    Monitor.Wait(_g, (int)Math.Min(left, int.MaxValue));
+                }
+                if (_closed || _inner == b) return r;
+            }
+            IWhisperBackend next = WaitForInner();
+            if (next == null || next == b) return r;
+            return next.Transcribe(pcm, count, o);
+        }
+
+        IWhisperBackend WaitForInner()
+        {
             lock (_g)
             {
                 Stopwatch sw = Stopwatch.StartNew();
@@ -2622,16 +2658,18 @@ namespace AudioEngine
                     if (left <= 0) break;
                     Monitor.Wait(_g, (int)Math.Min(left, int.MaxValue));
                 }
-                b = _inner; closed = _closed;
+                return _closed ? null : _inner;
             }
-            if (b == null)
-            {
-                InferenceResult r = new InferenceResult();
-                r.Ok = false;
-                r.Error = closed ? "live engine closed" : "live engine not ready";
-                return r;
-            }
-            return b.Transcribe(pcm, count, o);
+        }
+
+        InferenceResult NotReady()
+        {
+            bool closed;
+            lock (_g) closed = _closed;
+            InferenceResult r = new InferenceResult();
+            r.Ok = false;
+            r.Error = closed ? "live engine closed" : "live engine not ready";
+            return r;
         }
     }
 }
@@ -4513,7 +4551,11 @@ function Start-LiveServerAttempt {
 function Set-LiveEngineReady {
     $script:liveEngineState = 'ready'
     if ($null -eq $script:liveGate) { $script:liveGate = New-Object AudioEngine.LiveBackendGate($script:liveClient) }
-    else { $script:liveGate.SetInner($script:liveClient) }
+    else {
+        # Restart: failures against the dead server must not count toward the fallback on the new one.
+        if ($null -ne $script:liveTranscriber) { try { $script:liveTranscriber.ResetFailures() } catch { } }
+        $script:liveGate.SetInner($script:liveClient)
+    }
     if ($null -eq $script:liveTranscriber) {
         $o = New-Object AudioEngine.LiveOptions
         $o.LanguageMode = $script:liveLanguageMode
@@ -4568,13 +4610,17 @@ function Start-LiveEngine {
     $script:liveLanguageMode = Get-LiveLanguageMode -Model $Model -Language $Language
     $script:liveVocabulary = (([string]$Vocabulary) -replace '[\r\n]+', ' ').Trim()
     $script:liveStore = $null
+    # Decide the engine before LiveStore writes it into the transcript.md header.
+    $exe = Join-Path $WhisperDir 'whisper-server.exe'
+    $vad = Join-Path $WhisperDir $script:LiveVadFile
+    $serverOk = ($null -ne $Model -and (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $vad))
     try {
         $info = New-Object AudioEngine.LiveSessionInfo
         $startUtc = [AudioEngine.CoreAudio]::RecordingStartUtc
         $info.StartLocal = if ($startUtc.Ticks -gt 0) { $startUtc.ToLocalTime() } else { [DateTime]::Now }
         $info.Model = Get-LiveModelName $Model
         $info.LanguageLabel = Get-LiveLanguageLabel $script:liveLanguageMode
-        $info.Engine = 'server'
+        $info.Engine = if ($serverOk) { 'server' } else { 'fallback' }
         $info.MasterWav = [string]$script:masterWav
         $info.FinalTranscript = ''
         $script:liveStore = New-Object AudioEngine.LiveStore($SessionDir, $info, [string]$script:LivePointerPath)
@@ -4582,10 +4628,8 @@ function Start-LiveEngine {
         $script:liveStore = $null
         Add-Line $txtLiveFeed ('[warning] Live transcript files could not be created in ' + $SessionDir + ': ' + $_.Exception.Message)
     }
-    $exe = Join-Path $WhisperDir 'whisper-server.exe'
-    $vad = Join-Path $WhisperDir $script:LiveVadFile
     if ($null -eq $script:liveStore) { Switch-LiveFallback ''; return $false }
-    if ($null -eq $Model -or -not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $vad)) {
+    if (-not $serverOk) {
         Switch-LiveFallback 'whisper-server.exe or the VAD model is not installed; repair the app to get the fast engine.'
         return $false
     }
@@ -4879,6 +4923,15 @@ function Set-CopyMinutes {
 function Invoke-CopyForAi {
     param([int]$Minutes)
     Show-Toast (Copy-ForAi -Minutes $Minutes)
+}
+
+# $hotkeyTimer tick. Presses are always taken: during the Stop drain or the final pass
+# ($script:uiBusy) they copy at once, as the Copy for AI button does inside the same
+# pumps (Copy-ForAi only reads the store), so a press is never held back and replayed
+# minutes later over whatever the user copied since.
+function Invoke-HotkeyTick {
+    if ($null -eq $script:hotkeyWindow) { return }
+    if ($script:hotkeyWindow.TakePresses() -gt 0) { Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes) }
 }
 
 # ==============================================================================
@@ -5735,12 +5788,14 @@ function Stop-Children {
     $script:childProcs.Clear()
 }
 
-# Drop finished runners so a long session does not accumulate handles.
+# Drop finished runners so a long session does not accumulate handles. The snapshot
+# job's runner stays: Receive-SnapFallback still reads it after it exits, then disposes it.
 function Clear-FinishedChildren {
+    $owned = if ($null -ne $script:snapJob) { $script:snapJob.Runner } else { $null }
     $live = New-Object System.Collections.ArrayList
     foreach ($p in @($script:childProcs)) {
         try {
-            if ($null -ne $p -and -not $p.HasExited) { [void]$live.Add($p) }
+            if ($null -ne $p -and ((-not $p.HasExited) -or [object]::ReferenceEquals($p, $owned))) { [void]$live.Add($p) }
             elseif ($null -ne $p) { $p.Dispose() }
         } catch { }
     }
@@ -6288,12 +6343,7 @@ $btnCopyAudio.Add_Click({ Show-Toast (Copy-LiveAudio -Minutes ([int]$script:Sett
 $script:hotkeyWindow = $null
 $hotkeyTimer = New-Object System.Windows.Forms.Timer
 $hotkeyTimer.Interval = 150
-$hotkeyTimer.Add_Tick({
-    if ($script:uiBusy -or $null -eq $script:hotkeyWindow) { return }
-    try {
-        if ($script:hotkeyWindow.TakePresses() -gt 0) { Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes) }
-    } catch { }
-})
+$hotkeyTimer.Add_Tick({ try { Invoke-HotkeyTick } catch { } })
 
 # ==============================================================================
 #  RECORD BUTTON
@@ -6407,20 +6457,23 @@ $btnRecord.Add_Click({
     Add-Line $txtLiveFeed 'Stopping Capture and Writing Master Audio'
     try { [AudioEngine.CoreAudio]::StopRecording(); $script:recordingSessionActive = $false }
     catch { Add-Line $txtLiveFeed "[error] $($_.Exception.Message)"; $btnRecord.Enabled = $true; return }
+    try { Update-LiveFeed -Force } catch { }   # status.json: recording false (MCP and Copy for AI say so)
     [System.Windows.Forms.Application]::DoEvents()
 
     # Spec 5.3: capture is stopped, so the master WAV is complete. The live
     # engine commits the open utterance, drains its queue with the still-running
     # server for up to 10 s, and then the server is killed.
     $liveDrained = $true
-    # Remember what the live session locked: Stop-LiveEngine disposes the transcriber.
+    # Keep the transcriber: Stop-LiveEngine clears $script:liveTranscriber, and commits
+    # drained at Stop can still lock the language, so it is read after the drain.
     $finalLocked = $script:liveLockedLanguage
-    if ($null -ne $script:liveTranscriber) { try { $l = $script:liveTranscriber.LockedLanguage; if ($l) { $finalLocked = [string]$l } } catch { } }
-    $liveLabel = ''
-    if ($null -ne $script:liveStore) { try { $liveLabel = [string]$script:liveStore.Info.LanguageLabel } catch { } }
-    if ($null -ne $script:liveTranscriber) { try { $liveLabel = [string]$script:liveTranscriber.LanguageLabel } catch { } }
+    $liveT = $script:liveTranscriber
     try { $liveDrained = [bool](Stop-LiveEngine -DrainMs 10000) }
     catch { $liveDrained = $false; Add-Line $txtLiveFeed "[warning] Live engine: $($_.Exception.Message)" }
+    if ($null -ne $liveT) { try { $l = $liveT.LockedLanguage; if ($l) { $finalLocked = [string]$l } } catch { } }
+    $liveLabel = ''
+    if ($null -ne $script:liveStore) { try { $liveLabel = [string]$script:liveStore.Info.LanguageLabel } catch { } }
+    if ($null -ne $liveT) { try { $liveLabel = [string]$liveT.LanguageLabel } catch { } }
     try { Update-LiveFeed -Force } catch { }
 
     # Retire any in-flight realtime chunk (fallback engine). The live timer is

@@ -5,6 +5,11 @@ $path=Join-Path $root 'resources\Transcriber-UI.ps1'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $fixture=Join-Path $root ('test-results\live-ui-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($fixture)
+# Each run deletes its folder at the end; only the loaded test DLL survives. Sweep those leftovers.
+foreach($old in @(Get-ChildItem -LiteralPath (Join-Path $root 'test-results') -Directory -Filter 'live-ui-*' -ErrorAction SilentlyContinue)){
+ if($old.FullName -ne $fixture -and @(Get-ChildItem -LiteralPath $old.FullName -Recurse -File -ErrorAction SilentlyContinue|Where-Object Extension -ne '.dll').Count -eq 0){Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue}
+}
+try{
 
 # The AudioEngine block (ProcRunner, WhisperServerClient, LiveStore, LiveTranscriber), compiled the way Test-LiveEngine.ps1 does.
 $source=[IO.File]::ReadAllText($path)
@@ -25,6 +30,7 @@ public sealed class FakeWhisperServer : IDisposable
 {
     TcpListener _l; Thread _t; volatile bool _stop;
     public int Port; public int HealthStatus = 200; public int InferenceStatus = 200; public string InferenceBody = "{}"; public int DelayMs = 0;
+    public volatile bool Dead;   // a crashed server: in-flight requests get the connection dropped, no reply
     public string LastPath; public string LastBody = ""; public string LastHeaders = "";
     public FakeWhisperServer() { _l = new TcpListener(IPAddress.Loopback, 0); _l.Start(); Port = ((IPEndPoint)_l.LocalEndpoint).Port; _t = new Thread(Loop); _t.IsBackground = true; _t.Start(); }
     public string Url { get { return "http://127.0.0.1:" + Port; } }
@@ -57,7 +63,7 @@ public sealed class FakeWhisperServer : IDisposable
         while (got < len) { int r = s.Read(body, got, len - got); if (r <= 0) break; got += r; }
         int status = 200; string json = "{}";
         if (path.StartsWith("/health")) { status = HealthStatus; json = "{\"status\":\"ok\"}"; }
-        else if (path.StartsWith("/inference")) { LastPath = path; LastHeaders = hs; LastBody = Encoding.GetEncoding(28591).GetString(body, 0, got); json = InferenceBody; status = InferenceStatus; if (DelayMs > 0) Thread.Sleep(DelayMs); }
+        else if (path.StartsWith("/inference")) { LastPath = path; LastHeaders = hs; LastBody = Encoding.GetEncoding(28591).GetString(body, 0, got); json = InferenceBody; status = InferenceStatus; for (int w = 0; w < DelayMs && !Dead; w += 10) Thread.Sleep(10); if (Dead) return; }
         else status = 404;
         byte[] jb = Encoding.UTF8.GetBytes(json);
         string resp = "HTTP/1.1 " + status + " X\r\nContent-Type: application/json\r\nContent-Length: " + jb.Length + "\r\nConnection: close\r\n\r\n";
@@ -75,7 +81,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -182,8 +188,12 @@ Check 'server start retries once then falls back' {
 Check 'missing whisper-server falls back without starting anything' {
  $saved=$WhisperDir;$WhisperDir=Join-Path $fixture 'old-install';[void][IO.Directory]::CreateDirectory($WhisperDir)
  try{
-  $r=Start-LiveEngine -Model $model -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  $dir=New-SessionDir
+  $r=Start-LiveEngine -Model $model -Language 'auto' -Vocabulary '' -SessionDir $dir
   Require ($r -eq $false) "returned [$r]";Require ($script:startCalls.Count -eq 0) 'started a process';Require ($script:liveEngine -eq 'fallback') 'not fallback'
+  $fs=New-Object IO.FileStream((Join-Path $dir 'transcript.md'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete')
+  try{$md=(New-Object IO.StreamReader($fs)).ReadToEnd()}finally{$fs.Dispose()}
+  Require (($md -split "`n")[1] -match 'Engine: fallback$') ('transcript.md header: '+($md -split "`n")[1])
  }finally{$WhisperDir=$saved}
 }
 
@@ -319,6 +329,38 @@ Check 'backend gate holds requests until an endpoint is set' {
  }finally{$srv.Dispose()}
 }
 
+Check 'server death mid-request: the utterance is retried on the restarted server and failures reset' {
+ $flags=[Reflection.BindingFlags]'Static,NonPublic';$ca=[AudioEngine.CoreAudio]
+ $tail=$ca.GetField('_tail',$flags).GetValue($null)
+ for($i=8000;$i -lt 40000;$i++){$tail[$i]=[int16](9830*[Math]::Sin(2*[Math]::PI*440*$i/16000.0))}
+ $ca.GetField('_totalSamples',$flags).SetValue($null,[long]56000)
+ $srv=New-Object FakeWhisperServer;$srv2=New-Object FakeWhisperServer
+ try{
+  $srv.InferenceBody='{"text":" kumusta po","language":"tagalog"}';$srv.DelayMs=5000
+  $srv2.InferenceBody='{"text":" kumusta po","language":"tagalog"}'
+  Use-FakePort $srv.Port
+  $null=Start-LiveEngine -Model $model -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngineState -eq 'ready') 'not ready'
+  $t=$script:liveTranscriber
+  $sw=[Diagnostics.Stopwatch]::StartNew();while(-not $srv.LastPath -and $sw.ElapsedMilliseconds -lt 8000){Start-Sleep -Milliseconds 20}
+  Require ($srv.LastPath) 'no request reached the first server'
+  $t.GetType().GetField('_failures',[Reflection.BindingFlags]'Instance,NonPublic').SetValue($t,2)   # failures from just before the crash
+  # whisper-server dies with the commit in flight: the connection drops and the port closes.
+  $srv.Dead=$true;$srv.Dispose();$script:runners[0].HasExited=$true
+  Start-Sleep -Milliseconds 300   # the UI notices on its next 250 ms tick
+  Use-FakePort $srv2.Port
+  Step-LiveEngine
+  Require ($script:liveServerRestarts -eq 1 -and $script:startCalls.Count -eq 2) "restarts $($script:liveServerRestarts) calls $($script:startCalls.Count)"
+  Step-LiveEngine
+  Require ($script:liveEngineState -eq 'ready') "state after restart [$($script:liveEngineState)]"
+  Require ($t.ConsecutiveFailures -eq 0) "failures carried across the restart: $($t.ConsecutiveFailures)"
+  $sw.Restart();while($script:liveStore.Lines().Length -lt 1 -and $sw.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 50}
+  $texts=@($script:liveStore.Lines()|ForEach-Object{$_.Text})
+  Require ($texts.Count -ge 1 -and $texts[0] -eq 'kumusta po') ('lines: '+($texts -join '|'))
+  Require (-not ($texts -contains '[hindi ma-transcribe ang bahaging ito]')) 'the in-flight utterance was marked failed'
+  Require ($script:liveEngine -eq 'server' -and $t.ConsecutiveFailures -eq 0) "engine [$($script:liveEngine)] failures $($t.ConsecutiveFailures)"
+ }finally{$srv.Dispose();$srv2.Dispose();$ca.GetField('_totalSamples',$flags).SetValue($null,[long]0);[Array]::Clear($tail,0,$tail.Length)}
+}
 Check 'feed shows committed lines in ink and the partial in muted gray' {
  $info=New-Object AudioEngine.LiveSessionInfo;$info.StartLocal=[datetime]'2026-12-11 14:21:00';$info.Model='small';$info.LanguageLabel='auto-detecting';$info.Engine='server';$info.MasterWav='';$info.FinalTranscript=''
  $script:liveStore=New-Object AudioEngine.LiveStore((New-SessionDir),$info,'')
@@ -383,6 +425,16 @@ Check 'record handler wires the engine in spec 5.3 order' {
  Require ($closing.IndexOf('Stop-LiveEngine') -gt 0 -and $closing.IndexOf('Stop-LiveEngine') -lt $closing.IndexOf('Stop-Children')) 'FormClosing does not stop the live engine before Stop-Children'
 }
 
+Check 'stop handler reads the live language after the drain, and says not recording at once' {
+ $stop=$source.IndexOf('# ---------------- stop ----------------');Require ($stop -gt 0) 'stop marker'
+ $drain=$source.IndexOf('Stop-LiveEngine -DrainMs 10000',$stop);$final=$source.IndexOf('Running final pass',$stop)
+ Require ($drain -gt $stop -and $final -gt $drain) 'drain or final pass not found'
+ $before=$source.Substring($stop,$drain-$stop);$after=$source.Substring($drain,$final-$drain)
+ Require (-not $before.Contains('.LockedLanguage') -and -not $before.Contains('.LanguageLabel')) 'language read before the drain (commits drained at Stop can still lock it)'
+ Require ($after.Contains('.LockedLanguage') -and $after.Contains('.LanguageLabel')) 'language not read after the drain'
+ $sr=$before.IndexOf('[AudioEngine.CoreAudio]::StopRecording()');$uf=$before.IndexOf('Update-LiveFeed -Force')
+ Require ($sr -gt 0 -and $uf -gt $sr) 'status.json not told recording=false right after capture stops'
+}
 $form.Dispose()
 Check 'language combo offers the eight modes and file combo is unchanged' {
  $src=$source
@@ -708,6 +760,39 @@ Check 'Connect AI agent button opens the dialog with the app install folder' {
  Require ($source.Contains("New-AppButton -Text 'Connect AI agent'")) 'Connect AI agent button missing'
  Require ($source -match '\$btnConnectAgent\.Add_Click\(\{\s*Show-ConnectAgentDialog\s*\}\)') 'click handler missing'
  Require ($source -match 'function Show-ConnectAgentDialog \{[\s\S]*?New-ConnectAgentDialog \$WhisperDir[\s\S]*?ShowDialog\(\$form\)') 'dialog must use $WhisperDir (the install folder)'
+}
+Check 'hotkey presses during a busy period copy at once and are never queued' {
+ $script:hotkeyLog=New-Object Collections.ArrayList
+ $savedSettings=$script:Settings;$script:Settings=@{CopyMinutes=5}
+ function script:Invoke-CopyForAi([int]$Minutes){[void]$script:hotkeyLog.Add("copy$Minutes")}
+ $hw=[pscustomobject]@{Presses=0};$hw|Add-Member ScriptMethod TakePresses {$n=$this.Presses;$this.Presses=0;return $n}
+ $savedHw=$script:hotkeyWindow;$script:hotkeyWindow=$hw
+ try{
+  $script:uiBusy=$true;$hw.Presses=1
+  Invoke-HotkeyTick
+  Require (($script:hotkeyLog -join ',') -eq 'copy5') "press during the drain/final pass: [$($script:hotkeyLog -join ',')]"
+  Require ($hw.Presses -eq 0) 'press left queued'
+  $script:uiBusy=$false;Invoke-HotkeyTick
+  Require ($script:hotkeyLog.Count -eq 1) 'a press was replayed after the busy period'
+  Require ($source -match '\$hotkeyTimer\.Add_Tick\(\{\s*try \{ Invoke-HotkeyTick \} catch \{ \}\s*\}\)') 'hotkey timer does not call Invoke-HotkeyTick'
+ }finally{$script:uiBusy=$false;$script:hotkeyWindow=$savedHw;$script:Settings=$savedSettings;Remove-Item function:script:Invoke-CopyForAi -ErrorAction SilentlyContinue}
+}
+Check 'Clear-FinishedChildren keeps the runner the snapshot job still owns' {
+ $snap=New-StubRunner $true;$other=New-StubRunner $true;$alive=New-StubRunner $false
+ $script:childProcs=New-Object Collections.ArrayList
+ foreach($r in @($snap,$other,$alive)){[void]$script:childProcs.Add($r)}
+ $script:snapJob=@{Runner=$snap}
+ try{
+  Clear-FinishedChildren
+  Require (-not $snap.Disposed) 'the snapshot runner was disposed before Receive-SnapFallback read it'
+  Require ($other.Disposed -and -not $alive.Disposed) 'finished runner not disposed, or a running one was'
+  $left=@($script:childProcs)
+  Require ($left.Count -eq 2 -and [object]::ReferenceEquals($left[0],$snap) -and [object]::ReferenceEquals($left[1],$alive)) "childProcs count $($left.Count)"
+ }finally{$script:snapJob=$null}
+}
+}finally{
+ try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
+ Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"
 if($script:fail){exit 1}
