@@ -75,7 +75,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -591,6 +591,37 @@ Check 'hotkey window counts presses and reports conflicts' {
   Require ($a.TakePresses() -eq 2) 'presses not counted'
   Require ($a.TakePresses() -eq 0) 'presses not cleared'
  }finally{$a.Dispose();$b.Dispose()}
+}
+Check 'last N min after Stop is measured from the recording end, not the clock' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-after-stop'
+  try{
+   Set-CoreField '_totalSamples' ([long](16000*(20*60+5)))   # 14:21:00 + 20:05 = 14:41:05
+   $s.Finish($null,$null);$s.Dispose()
+   $want=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),$s.Partial,5,$script:copyNow)
+   $msg=Copy-ForAi -Minutes 5   # real clock is far past the end
+   Require ($msg -eq 'Nakopya: huling 5 min') "msg [$msg]"
+   $got=[Windows.Forms.Clipboard]::GetText()
+   Require ($got -ceq $want) "differs:`n$got"
+   Require ($got.Contains('[14:36:05] Eksaktong') -and -not $got.Contains('walang bagong nasabi')) 'lines missing after stop'
+  }finally{Set-CoreField '_totalSamples' ([long]0)}
+ }
+}
+Check 'failed or busy audio copies leave no orphan wav' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-orphan'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-orphan.wav');Write-CoreRamp 2
+   $p=Join-Path $fixture 'trunc.wav'
+   Require (-not (Write-WavStream -From 0 -To 64000 -Path $p)) 'stream beyond the recording should fail'
+   Require (-not [IO.File]::Exists($p)) 'truncated wav left behind'
+   Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
+   $msg=Copy-LiveAudio -Minutes 0
+   Require ($msg -eq 'Clipboard busy, subukan ulit') "msg [$msg]"
+   Require (@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count -eq 0) 'wav left after busy clipboard'
+   Start-Sleep -Milliseconds 2200
+  }finally{Close-CoreWav;$s.Dispose()}
+ }
 }
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"
 if($script:fail){exit 1}

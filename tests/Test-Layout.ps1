@@ -110,6 +110,10 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 Require-Layout ($paintFont.Unit -eq [Drawing.GraphicsUnit]::Pixel) 'Paint fonts must use pixels to avoid a second DPI expansion'
                 Require-Layout ([Math]::Abs($paintFont.Size - $FontTitle.SizeInPoints * 96.0 / 72.0) -lt 0.01) 'Paint font has the wrong logical pixel size'
             }
+            Check-Layout ($label + ' Record button is 40% of the bottom row') {
+                $share = $btnRecord.Width / [double]($btnCopyAudio.Right - $btnRecord.Left)
+                Require-Layout ([Math]::Abs($share - 0.40) -lt 0.02) ('Record share is ' + [Math]::Round($share, 3))
+            }
             foreach ($size in @(@($form.ClientSize.Width,$form.ClientSize.Height),@(960,600),@(1280,900))) {
                 $form.ClientSize = New-Object Drawing.Size($size[0],$size[1])
                 Update-AppLayout -WorkingArea $area
@@ -123,6 +127,13 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     }
                     Require-Layout ($btnRecord.Right -le $btnCopyAi.Left -and $btnCopyAi.Right -le $btnSnapshot.Left -and $btnSnapshot.Right -le $btnCopyAudio.Left) 'Bottom-row buttons overlap'
                     Require-Layout ($btnCopyAi.Width -ge [Math]::Floor(180 * $scale)) 'Copy for AI button is too narrow for its label'
+                    $zone = Get-SplitArrowZone $btnCopyAi.Width $btnCopyAi.Height
+                    foreach ($lbl in @('Copy for AI (5 min)','Copy for AI (15 min)','Copy for AI (buong meeting)')) {
+                        $glyph = Get-SplitArrowGlyphBounds $btnCopyAi.Width $btnCopyAi.Height $btnCopyAi.Font
+                        Require-Layout ($zone.Contains($glyph)) ('Arrow glyph is outside the arrow hit zone for ' + $lbl)
+                        $tw = [Windows.Forms.TextRenderer]::MeasureText($lbl, $btnCopyAi.Font).Width
+                        Require-Layout ($tw -le $zone.Left - [Math]::Floor(8 * $scale)) ('Label overlaps the arrow zone: ' + $lbl)
+                    }
                 }
                 Check-Layout ($sizeLabel + ' file status remains reachable') { Assert-LayoutBody $pnlFile $cardFileRun $txtStatus $btnStart $scale }
                 Check-Layout ($sizeLabel + ' resizing fills header width') { Require-Layout ($header.Width -eq $form.ClientSize.Width) 'Header width failed after resize' }

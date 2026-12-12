@@ -2759,6 +2759,24 @@ function New-FieldLabel {
     return $l
 }
 
+# Split-button arrow zone (right edge of a button with SplitArrow set), in
+# physical pixels; the paint code draws the glyph centred in the same zone and
+# the click handler uses it as the hit region.
+function Get-SplitArrowZone {
+    param([int]$Width, [int]$Height)
+    $z = [int][Math]::Round(28 * [Math]::Max(1.0, [double]$script:UiScale))
+    return [System.Drawing.Rectangle]::new($Width - $z, 0, $z, $Height)
+}
+
+# Where the arrow glyph lands (centred in the zone), in physical pixels.
+function Get-SplitArrowGlyphBounds {
+    param([int]$Width, [int]$Height, $Font)
+    $zone = Get-SplitArrowZone $Width $Height
+    $size = [System.Windows.Forms.TextRenderer]::MeasureText([string][char]0x25BE, $Font)
+    $gw = [Math]::Min($size.Width, $zone.Width)
+    return [System.Drawing.Rectangle]::new($zone.Left + [int](($zone.Width - $gw) / 2), [int](($Height - $size.Height) / 2), $gw, $size.Height)
+}
+
 # Owner-drawn button with hover/press states; WinForms flat buttons cannot do
 # rounded corners or a real hover tint on their own.
 function New-AppButton {
@@ -2781,6 +2799,7 @@ function New-AppButton {
     $b | Add-Member -NotePropertyName Hover -NotePropertyValue $false -Force
     $b | Add-Member -NotePropertyName Pressed -NotePropertyValue $false -Force
     $b | Add-Member -NotePropertyName Radius -NotePropertyValue $Radius -Force
+    $b | Add-Member -NotePropertyName SplitArrow -NotePropertyValue $false -Force
     Enable-DoubleBuffer $b
     $b.Add_MouseEnter({ $this.Hover = $true; $this.Invalidate() })
     $b.Add_MouseLeave({ $this.Hover = $false; $this.Pressed = $false; $this.Invalidate() })
@@ -2819,7 +2838,15 @@ function New-AppButton {
         $sf = New-Object System.Drawing.StringFormat
         $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
         $tb = New-Object System.Drawing.SolidBrush($fore)
-        $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $paintW, $paintH), $sf)
+        if ($s.SplitArrow) {
+            $zoneW = [single]28
+            $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $paintW - $zoneW, $paintH), $sf)
+            $g.DrawString([string][char]0x25BE, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new($paintW - $zoneW, 0, $zoneW, $paintH), $sf)
+            $divPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(110, $fore), 1)
+            $g.DrawLine($divPen, [single]($paintW - $zoneW), [single]10, [single]($paintW - $zoneW), [single]($paintH - 10)); $divPen.Dispose()
+        } else {
+            $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $paintW, $paintH), $sf)
+        }
         $tb.Dispose(); $sf.Dispose()
     
         } finally { $g.Restore($paintState) }
@@ -3425,16 +3452,19 @@ $cardFeed.Controls.Add($txtLiveFeed)
 
 # Bottom row: Record stretches; the three copy buttons keep their width and hug the right edge.
 $rowW = $CardW - 45
-$wAudio = 100; $wSnap = 116; $wCopy = 208; $gap = 8
-$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 520 - 68) -W ($rowW - $wAudio - $wSnap - $wCopy - ($gap * 3)) -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
+$gap = 8
+$wRecord = [int][Math]::Round($rowW * 0.40)   # Record is 40% of the row
+$wAudio = 120; $wSnap = 150; $wCopy = $rowW - $wRecord - $wAudio - $wSnap - ($gap * 3)
+$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 520 - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
 $btnRecord.Anchor = 'Left,Right,Bottom'
 $cardFeed.Controls.Add($btnRecord)
 
 $copyMin = 5
 try { if ($script:Settings['CopyMinutes'] -is [int]) { $copyMin = [int]$script:Settings['CopyMinutes'] } } catch { }
-$copyBtnText = if ($copyMin -le 0) { 'Copy for AI (buong meeting) ' } else { 'Copy for AI ({0} min) ' -f $copyMin }
-$btnCopyAi = New-AppButton -Text ($copyBtnText + [char]0x25BE) -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 520 - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
+$copyBtnText = if ($copyMin -le 0) { 'Copy for AI (buong meeting)' } else { 'Copy for AI ({0} min)' -f $copyMin }
+$btnCopyAi = New-AppButton -Text $copyBtnText -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 520 - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
 $btnCopyAi.Anchor = 'Right,Bottom'
+$btnCopyAi.SplitArrow = $true
 $cardFeed.Controls.Add($btnCopyAi)
 
 # Enabled by the snapshot task; until then it has nothing to capture.
@@ -4088,7 +4118,7 @@ function Get-CopyRangeLabel {
 function Get-CopyButtonText {
     param([int]$Minutes)
     $r = if ($Minutes -le 0) { 'buong meeting' } else { '{0} min' -f $Minutes }
-    return 'Copy for AI (' + $r + ') ' + [char]0x25BE
+    return 'Copy for AI (' + $r + ')'   # the arrow is drawn by the button itself
 }
 
 # Borderless label over the feed card for 2.5 s.
@@ -4142,6 +4172,12 @@ function Copy-ForAi {
     $bitmap = $null
     try {
         $nowLocal = if ($null -ne $Now) { [DateTime]$Now } else { [DateTime]::Now }
+        # After Stop (or once the session is finished) "last N min" is measured from
+        # the end of the recording, the same end Copy audio uses, not from the clock.
+        if ($null -eq $Now -and ($store.Info.Finished -or -not [AudioEngine.CoreAudio]::IsRecording)) {
+            $recorded = [AudioEngine.CoreAudio]::RecordedSamples
+            if ($recorded -gt 0) { $nowLocal = $store.Info.StartLocal.AddTicks([long]($recorded * 625)) }
+        }
         $text = [AudioEngine.LiveFormat]::ForAi($store.Info, $store.Lines(), [string]$store.Partial, $Minutes, $nowLocal)
         $data = New-Object System.Windows.Forms.DataObject
         $data.SetText($text, [System.Windows.Forms.TextDataFormat]::UnicodeText)
@@ -4172,6 +4208,7 @@ function Write-WavStream {
     $len = $To - $From
     if ($len -le 0 -or $len -gt 1000000000) { return $false }
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read, 65536)
+    $complete = $false
     try {
         $bw = New-Object IO.BinaryWriter($fs)
         $dataBytes = [int]($len * 2)
@@ -4191,8 +4228,12 @@ function Write-WavStream {
             $done += $n
         }
         $bw.Flush()
+        $complete = $true
         return $true
-    } finally { $fs.Dispose() }
+    } finally {
+        $fs.Dispose()
+        if (-not $complete) { try { [IO.File]::Delete($Path) } catch { } }   # never leave a truncated wav behind
+    }
 }
 
 # Writes the last N minutes (0 = whole recording) into the session folder and
@@ -4208,6 +4249,7 @@ function Copy-LiveAudio {
     $name = if ($Minutes -le 0) { "audio_full_$stamp.wav" } else { "audio_last${Minutes}min_$stamp.wav" }
     $path = Join-Path $dir $name
     $prevCursor = [System.Windows.Forms.Cursor]::Current
+    $keep = $false
     try {
         [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
         $ok = if (($total - $from) -le $script:CopyAudioSnapshotMaxSamples) { [AudioEngine.CoreAudio]::SnapshotRange($from, $total, $path) }
@@ -4218,11 +4260,15 @@ function Copy-LiveAudio {
         $data = New-Object System.Windows.Forms.DataObject
         $data.SetFileDropList($list)
         [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
+        $keep = $true
         return 'Nakopya ang audio (' + $name + ')'
     } catch {
         if (Test-ClipboardBusy $_) { return 'Clipboard busy, subukan ulit' }
         return 'Hindi makopya ang audio: ' + $_.Exception.Message
-    } finally { [System.Windows.Forms.Cursor]::Current = $prevCursor }
+    } finally {
+        [System.Windows.Forms.Cursor]::Current = $prevCursor
+        if (-not $keep) { try { [IO.File]::Delete($path) } catch { } }   # failed or busy: no orphan wav in the session folder
+    }
 }
 
 function Set-CopyMinutes {
@@ -4807,17 +4853,20 @@ $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
 # ==============================================================================
 # Left-click on the main part copies with the last-used range; the arrow part
 # and right-click open the range menu. Choosing a range copies immediately.
+# The ContextMenuStrip itself opens on right-click. A left release inside the
+# arrow zone marks the coming Click as an arrow click; the flag is decided at
+# every release and consumed by Click, so keyboard Space/Enter always copies.
 $script:copyArrowHit = $false
-$btnCopyAi.Add_MouseDown({
-    param($s, $e)
-    $script:copyArrowHit = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $e.X -ge ($s.Width - [int](34 * [Math]::Max(1.0, $script:UiScale))))
-})
 $btnCopyAi.Add_MouseUp({
     param($s, $e)
-    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right -and $e.X -ge 0 -and $e.X -lt $s.Width -and $e.Y -ge 0 -and $e.Y -lt $s.Height) { $mnuCopyAi.Show($s, 0, $s.Height) }
+    $zone = Get-SplitArrowZone $s.Width $s.Height
+    $script:copyArrowHit = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $zone.Contains($e.X, $e.Y))
 })
+$btnCopyAi.Add_MouseLeave({ $script:copyArrowHit = $false })
 $btnCopyAi.Add_Click({
-    if ($script:copyArrowHit) { $script:copyArrowHit = $false; $mnuCopyAi.Show($btnCopyAi, 0, $btnCopyAi.Height); return }
+    $arrow = $script:copyArrowHit
+    $script:copyArrowHit = $false
+    if ($arrow) { $mnuCopyAi.Show($btnCopyAi, 0, $btnCopyAi.Height); return }
     Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes)
 })
 foreach ($mi in $mnuCopyAi.Items) {
