@@ -2,13 +2,16 @@ $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $source=[IO.File]::ReadAllText((Join-Path $root 'resources\Transcriber-UI.ps1'))
 $match=[regex]::Match($source,"Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@")
-Add-Type -TypeDefinition $match.Groups[1].Value
+$fixture=Join-Path $root ('test-results\live-engine-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($fixture)
+# Compiled to a file (not in memory) so the test fakes below can reference it.
+$engineDll=Join-Path $fixture 'AudioEngine.LiveTest.dll'
+Add-Type -TypeDefinition $match.Groups[1].Value -OutputAssembly $engineDll
+Add-Type -Path $engineDll
 $type=[AudioEngine.CoreAudio];$flags=[Reflection.BindingFlags]'Static,NonPublic'
 function Set-Field($name,$value){$type.GetField($name,$flags).SetValue($null,$value)}
 function Get-Field($name){$type.GetField($name,$flags).GetValue($null)}
 $pass=0;$fail=0
 function Check($name,[scriptblock]$body){try{Reset-Audio;&$body;$script:pass++;"PASS $name"}catch{$script:fail++;"FAIL $name : $($_.Exception.Message)"}finally{Close-Wav}}
-$fixture=Join-Path $root ('test-results\live-engine-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($fixture)
 function Close-Wav{$w=Get-Field '_wav';if($w){try{$w.Dispose()}catch{}};Set-Field '_wav' $null;Set-Field '_wavPath' ''}
 function Reset-Audio{
  Close-Wav
@@ -404,6 +407,262 @@ Check 'store keeps 25000 lines and formats whole meeting under 500 ms' {
   if($sw.ElapsedMilliseconds -gt 500){throw "format took $($sw.ElapsedMilliseconds) ms"}
   if(-not $o.Contains('line number 25000')){throw 'content'}
  }finally{$s.Dispose()}
+}
+
+# ---- LiveTranscriber (fake audio source + fake backend; no HTTP) ----
+$liveFakes=@'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+namespace LiveFakes
+{
+    // Serves a PCM array as if it were being recorded, at `speed` x realtime; stops growing at endAt.
+    public sealed class FakeAudio : AudioEngine.ILiveAudio
+    {
+        readonly short[] _pcm; readonly double _speed; readonly long _limit; readonly Stopwatch _sw = Stopwatch.StartNew();
+        public FakeAudio(short[] pcm, double speed, long endAt) { _pcm = pcm; _speed = speed; _limit = (endAt < 0 || endAt > pcm.Length) ? pcm.Length : endAt; }
+        public long Available { get { long a = (long)(_sw.Elapsed.TotalSeconds * 16000.0 * _speed); return a > _limit ? _limit : a; } }
+        public bool Ended { get { return Available >= _limit; } }
+        public int Read(long from, short[] dst, int count)
+        {
+            long av = Available;
+            if (from < 0 || count <= 0 || from >= av) return 0;
+            int n = (int)Math.Min(Math.Min((long)count, av - from), (long)dst.Length);
+            Array.Copy(_pcm, from, dst, 0, n);
+            return n;
+        }
+    }
+    public sealed class FakeReply { public string Text; public string Lang; public int DelayMs = -1; public bool Fail; }
+    public sealed class FakeCall { public string Language; public string Prompt; public int AudioCtx; public bool Vad; public int Count; public double Rms; public double Peak; }
+    // Replies are scripted per call index; past the script it answers Prefix + block number, where the
+    // block number is encoded in the clip's tone amplitude (0.1 + 0.05 * N).
+    public sealed class FakeBackend : AudioEngine.IWhisperBackend
+    {
+        readonly object _lock = new object();
+        readonly List<FakeCall> _calls = new List<FakeCall>();
+        public readonly List<FakeReply> Script = new List<FakeReply>();
+        public int DelayMs; public string Lang = "english"; public string Prefix = "line ";
+        public AudioEngine.LiveTranscriber SwitchTarget; public int SwitchAtCall = -1; public string SwitchTo;
+        public int CallCount { get { lock (_lock) return _calls.Count; } }
+        public FakeCall Call(int i) { lock (_lock) return _calls[i]; }
+        public void Reply(string text) { FakeReply r = new FakeReply(); r.Text = text; Script.Add(r); }
+        public void Default() { Script.Add(new FakeReply()); }
+        public void Fail() { FakeReply r = new FakeReply(); r.Fail = true; Script.Add(r); }
+        public static int Block(double peak) { return (int)Math.Round((peak - 0.1) / 0.05); }
+        public AudioEngine.InferenceResult Transcribe(short[] pcm, int count, AudioEngine.InferenceOptions o)
+        {
+            FakeCall c = new FakeCall();
+            c.Language = o.Language; c.Prompt = o.Prompt; c.AudioCtx = o.AudioCtx; c.Vad = o.Vad; c.Count = count;
+            double sum = 0, peak = 0;
+            for (int i = 0; i < count; i++) { double v = pcm[i] / 32768.0; sum += v * v; if (Math.Abs(v) > peak) peak = Math.Abs(v); }
+            c.Rms = count > 0 ? Math.Sqrt(sum / count) : 0; c.Peak = peak;
+            int idx; FakeReply r = null;
+            lock (_lock) { idx = _calls.Count; _calls.Add(c); if (idx < Script.Count) r = Script[idx]; }
+            if (idx == SwitchAtCall && SwitchTarget != null) SwitchTarget.SetLanguageMode(SwitchTo);
+            int delay = (r != null && r.DelayMs >= 0) ? r.DelayMs : DelayMs;
+            if (delay > 0) Thread.Sleep(delay);
+            AudioEngine.InferenceResult res = new AudioEngine.InferenceResult();
+            res.ElapsedMs = delay;
+            if (r != null && r.Fail) { res.Ok = false; res.Error = "fake failure " + idx; return res; }
+            res.Ok = true;
+            res.Text = (r != null && r.Text != null) ? r.Text : " " + Prefix + Block(peak);
+            res.LanguageCode = AudioEngine.LangCodes.FromWhisperName((r != null && r.Lang != null) ? r.Lang : Lang);
+            return res;
+        }
+    }
+}
+'@
+$fakesError=$null
+try{Add-Type -TypeDefinition $liveFakes -ReferencedAssemblies $engineDll}catch{$fakesError=$_.Exception.Message}
+function Assert-Fakes{if($fakesError){throw "LiveTranscriber fakes do not compile: $fakesError"}}
+$taglishSentence='Okay, so yung meeting natin today is about the budget, tapos i-review natin yung timeline.'
+$liveStart=[datetime]'2026-12-11 14:21:00'
+function Tone-Block($n,$sec){[SegAudio]::Tone($sec,0.1+0.05*$n)}
+# lead silence, then N blocks of tone (amplitude-coded) each followed by a gap
+function New-Speech($count,$speechSec,$gapSec,$leadSec=0.5){
+ $parts=@(,[SegAudio]::Silence($leadSec));for($i=1;$i -le $count;$i++){$parts+=,(Tone-Block $i $speechSec);$parts+=,[SegAudio]::Silence($gapSec)}
+ [SegAudio]::Concat([int16[][]]$parts)
+}
+function Wait-For([scriptblock]$cond,$ms,$what){$sw=[Diagnostics.Stopwatch]::StartNew();while(-not (& $cond)){if($sw.ElapsedMilliseconds -gt $ms){throw "timeout waiting for $what"};Start-Sleep -Milliseconds 20}}
+function New-Live($name,[int16[]]$pcm,$speed,$endAt=-1,$mode='auto',$partialMs=1000,$metrics=$null){
+ Assert-Fakes
+ $r=New-Store $name;$store=$r[0]
+ $o=New-Object AudioEngine.LiveOptions;$o.LanguageMode=$mode;$o.Vocabulary='Marco, budget';$o.PartialIntervalMs=$partialMs;$o.MetricsCsvPath=$metrics;$o.StartLocal=$liveStart
+ $be=New-Object LiveFakes.FakeBackend
+ $audio=New-Object LiveFakes.FakeAudio($pcm,[double]$speed,[long]$endAt)
+ $lt=New-Object AudioEngine.LiveTranscriber($audio,$be,$store,$o)
+ @{Store=$store;Backend=$be;Audio=$audio;Live=$lt;Dir=$r[1]}
+}
+function Close-Live($x){if($x){try{[void]$x.Live.Stop(0)}catch{};try{$x.Store.Dispose()}catch{}}}
+function Texts($x){@($x.Store.Lines()|%{$_.Text})}
+function Thread-Of($x){$x.Live.GetType().GetField('_thread',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($x.Live)}
+
+Check 'committed lines in order with no lost speech' {
+ $metrics=Join-Path $fixture 'metrics.csv'
+ $x=New-Live 'lt-order' (New-Speech 5 1.5 1.0) 10 -metrics $metrics
+ try{
+  $x.Backend.DelayMs=50;$x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 5 -and $x.Audio.Ended} 20000 '5 lines'
+  Start-Sleep -Milliseconds 200
+  if(-not $x.Live.Stop(10000)){throw 'Stop returned false'}
+  if(-not $x.Live.Stop(10000)){throw 'second Stop returned false'}
+  $t=(Texts $x) -join '|';if($t -ne 'line 1|line 2|line 3|line 4|line 5'){throw "lines $t"}
+  $ls=$x.Store.Lines()
+  for($i=0;$i -lt 5;$i++){
+   $blockStart=[long]((0.5+$i*2.5)*16000)
+   if($ls[$i].StartSample -gt $blockStart -or ($i -gt 0 -and $ls[$i].StartSample -lt $ls[$i-1].StartSample)){throw "start sample $i = $($ls[$i].StartSample)"}
+   $wc=$liveStart.AddSeconds([Math]::Floor($ls[$i].StartSample/16000.0));if($ls[$i].WallClock -ne $wc){throw "wallclock $i $($ls[$i].WallClock)"}
+   if($ls[$i].Lang -ne 'en'){throw "lang $i $($ls[$i].Lang)"}
+  }
+  if($x.Store.Partial -ne ''){throw "partial left '$($x.Store.Partial)'"}
+  if($x.Live.DelaySeconds -ne 0){throw "delay $($x.Live.DelaySeconds)"}
+  if((Thread-Of $x).IsAlive){throw 'thread alive after Stop'}
+  $c0=$x.Backend.Call(0);if(-not $c0.Prompt.StartsWith('Marco, budget') -or -not $c0.Vad -or $c0.Language -ne 'auto'){throw "first call options [$($c0.Prompt)] $($c0.Language)"}
+  $last=$x.Backend.Call($x.Backend.CallCount-1);if(-not $last.Prompt.Contains('line 4')){throw "prompt lacks committed text [$($last.Prompt)]"}
+  $sec=$last.Count/16000.0;if($last.AudioCtx -ne [Math]::Min(1500,[Math]::Ceiling($sec*50)+64)){throw "audio_ctx $($last.AudioCtx) for $sec s"}
+  $csv=[IO.File]::ReadAllLines($metrics)
+  if($csv[0] -ne 'utteranceEndSample,commitDelayMs,firstTextDelayMs' -or $csv.Count -ne 6){throw "metrics $($csv -join ';')"}
+  foreach($row in $csv[1..5]){$f=$row.Split(',');if($f.Count -ne 3 -or [long]$f[0] -le 0 -or [int]$f[1] -lt 0 -or [int]$f[2] -lt 0){throw "row $row"}}
+ }finally{Close-Live $x}
+}
+Check 'partials shown while speaking then replaced' {
+ $pcm=[SegAudio]::Concat([SegAudio]::Silence(0.5),(Tone-Block 1 6),[SegAudio]::Silence(1.5))
+ $x=New-Live 'lt-partial' $pcm 1
+ try{
+  $x.Backend.DelayMs=200;$x.Live.Start()
+  $saw=$false;$maxDelay=0.0;$sw=[Diagnostics.Stopwatch]::StartNew()
+  while($x.Store.Lines().Count -lt 1){
+   if($sw.ElapsedMilliseconds -gt 15000){throw 'no commit'}
+   $p=$x.Store.Partial;if($p -ne '' -and $x.Store.Lines().Count -eq 0){$saw=$true;if($p -ne 'line 1'){throw "partial '$p'"}}
+   $d=$x.Live.DelaySeconds;if($d -gt $maxDelay){$maxDelay=$d}
+   Start-Sleep -Milliseconds 30
+  }
+  $partials=$x.Backend.CallCount-1
+  if(-not $saw){throw 'partial never shown'}
+  if($partials -lt 3){throw "only $partials partial calls"}
+  if($x.Store.Partial -ne ''){throw "partial not cleared '$($x.Store.Partial)'"}
+  if((Texts $x) -join '|' -ne 'line 1'){throw 'line'}
+  if($maxDelay -le 0 -or $maxDelay -gt 3){throw "delay while speaking $maxDelay"}
+  if(-not $x.Live.Stop(10000)){throw 'Stop false'}
+ }finally{Close-Live $x}
+}
+Check 'slow backend never drops commits' {
+ $x=New-Live 'lt-slow' (New-Speech 8 0.6 0.9) 10
+ try{
+  $x.Backend.DelayMs=4000;$x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 8} 60000 '8 lines'
+  $t=(Texts $x) -join '|';if($t -ne ((1..8|%{"line $_"}) -join '|')){throw "lines $t"}
+  $partials=$x.Backend.CallCount-8;if($partials -ge 2){throw "$partials partial calls"}
+  if(-not $x.Live.Stop(10000)){throw 'Stop false'}
+ }finally{Close-Live $x}
+}
+Check 'auto locks after three agreeing commits' {
+ $x=New-Live 'lt-lock' (New-Speech 5 0.8 1.0) 10 -partialMs 0
+ try{
+  $x.Backend.Lang='tagalog'
+  if($x.Live.LockedLanguage -ne $null -or $x.Live.LanguageLabel -ne 'auto-detecting'){throw "before: $($x.Live.LockedLanguage) $($x.Live.LanguageLabel)"}
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 5} 20000 '5 lines'
+  if($x.Live.LockedLanguage -ne 'tl'){throw "locked $($x.Live.LockedLanguage)"}
+  if(-not $x.Live.LanguageLabel.StartsWith('Taglish')){throw "label $($x.Live.LanguageLabel)"}
+  if(-not $x.Store.Info.LanguageLabel.StartsWith('Taglish')){throw "store label $($x.Store.Info.LanguageLabel)"}
+  $langs=@(0..4|%{$x.Backend.Call($_).Language}) -join ','
+  if($langs -ne 'auto,auto,auto,tl,tl'){throw "languages $langs"}
+  if(-not $x.Backend.Call(3).Prompt.EndsWith($taglishSentence)){throw "taglish prompt [$($x.Backend.Call(3).Prompt)]"}
+  if($x.Backend.Call(1).Prompt.Contains($taglishSentence)){throw 'taglish prompt before lock'}
+ }finally{Close-Live $x}
+}
+Check 'language switch applies to next request' {
+ $x=New-Live 'lt-switch' (New-Speech 5 0.8 1.0) 10 -mode 'taglish' -partialMs 0
+ try{
+  $x.Backend.DelayMs=100;$x.Backend.SwitchTarget=$x.Live;$x.Backend.SwitchAtCall=2;$x.Backend.SwitchTo='en'
+  if($x.Live.LanguageLabel -ne 'Taglish (tl)' -or $x.Live.LockedLanguage -ne 'tl'){throw "taglish label $($x.Live.LanguageLabel)"}
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 5} 20000 '5 lines'
+  $langs=@(0..4|%{$x.Backend.Call($_).Language}) -join ','
+  if($langs -ne 'tl,tl,tl,en,en'){throw "languages $langs"}
+  if(-not $x.Backend.Call(0).Prompt.EndsWith($taglishSentence)){throw 'taglish prompt'}
+  if($x.Backend.Call(3).Prompt.Contains($taglishSentence)){throw 'taglish sentence after switch to en'}
+  if($x.Live.LanguageLabel -ne 'English (en)' -or $x.Live.LockedLanguage -ne 'en'){throw "label $($x.Live.LanguageLabel)"}
+ }finally{Close-Live $x}
+}
+Check 'hallucinations and repetition loops are not committed' {
+ # 17 frames of silence, then a 4-frame quiet tone: detected as speech, but the committed clip's RMS is ~0.003
+ $pcm=[SegAudio]::Concat([SegAudio]::Silence(0.51),[SegAudio]::Tone(0.12,0.01),[SegAudio]::Silence(1.5),(Tone-Block 1 0.8),[SegAudio]::Silence(1.0),(Tone-Block 2 0.8),[SegAudio]::Silence(1.0),(Tone-Block 3 0.8),[SegAudio]::Silence(1.0),(Tone-Block 4 0.8),[SegAudio]::Silence(1.0))
+ $x=New-Live 'lt-halluc' $pcm 10 -partialMs 0
+ try{
+  $x.Backend.Reply('Thank you for watching.')
+  $x.Backend.Reply(' ang ang ang ang ang ang ang ang ito')
+  $x.Backend.Reply(' Thank you for watching.')
+  $x.Backend.Reply(' [BLANK_AUDIO] ')
+  $x.Backend.Reply('   ')
+  $x.Live.Start()
+  Wait-For {$x.Backend.CallCount -ge 5 -and $x.Audio.Ended} 20000 '5 calls'
+  if(-not $x.Live.Stop(10000)){throw 'Stop false'}
+  $rms=$x.Backend.Call(0).Rms;if($rms -lt 0.002 -or $rms -gt 0.005){throw "quiet clip rms $rms"}
+  if($x.Backend.Call(2).Rms -lt 0.01){throw 'loud clip not loud'}
+  $t=(Texts $x) -join '|';if($t -ne 'ang ang ang ito|Thank you for watching.'){throw "lines $t"}
+  if($x.Store.Partial -ne ''){throw 'partial'}
+ }finally{Close-Live $x}
+}
+Check 'live transcriber stops cleanly when audio source ends early' {
+ $pcm=New-Speech 3 1.5 1.0
+ $endAt=[long]((0.5+2*2.5+0.75)*16000)
+ $x=New-Live 'lt-ended' $pcm 10 -endAt $endAt
+ try{
+  $x.Backend.DelayMs=50;$x.Live.Start()
+  Wait-For {$x.Audio.Ended} 10000 'audio end'
+  Wait-For {$x.Store.Lines().Count -ge 3} 10000 'open utterance flushed at end of audio'
+  if(-not (Thread-Of $x).IsAlive){throw 'thread exited before Stop'}
+  $sw=[Diagnostics.Stopwatch]::StartNew();$ok=$x.Live.Stop(10000);$sw.Stop()
+  if(-not $ok){throw 'Stop false'}
+  if($sw.ElapsedMilliseconds -gt 11000){throw "Stop took $($sw.ElapsedMilliseconds) ms"}
+  if((Thread-Of $x).IsAlive){throw 'thread still alive'}
+  $t=(Texts $x) -join '|';if($t -ne 'line 1|line 2|line 3'){throw "lines $t"}
+ }finally{Close-Live $x}
+}
+Check 'stop flushes the open utterance' {
+ $pcm=[SegAudio]::Concat([SegAudio]::Silence(0.5),(Tone-Block 1 1.5),[SegAudio]::Silence(1.0),(Tone-Block 2 8))
+ $x=New-Live 'lt-stopflush' $pcm 1 -partialMs 0
+ try{
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 1} 10000 'first line'
+  Start-Sleep -Milliseconds 800
+  $sw=[Diagnostics.Stopwatch]::StartNew();$ok=$x.Live.Stop(10000);$sw.Stop()
+  if(-not $ok){throw 'Stop false'};if($sw.ElapsedMilliseconds -gt 3000){throw "Stop took $($sw.ElapsedMilliseconds)"}
+  $t=(Texts $x) -join '|';if($t -ne 'line 1|line 2'){throw "lines $t"}
+  if((Thread-Of $x).IsAlive){throw 'thread alive'}
+  $x.Live.Dispose()
+ }finally{Close-Live $x}
+}
+Check 'failed commit is marked not skipped' {
+ $x=New-Live 'lt-fail' (New-Speech 3 0.8 1.0) 10 -partialMs 0
+ try{
+  $x.Backend.Default();$x.Backend.Fail();$x.Backend.Fail()
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 3} 20000 '3 lines'
+  $t=(Texts $x) -join '|';if($t -ne 'line 1|[hindi ma-transcribe ang bahaging ito]|line 3'){throw "lines $t"}
+  if($x.Backend.CallCount -ne 4){throw "calls $($x.Backend.CallCount)"}
+  if($x.Live.ConsecutiveFailures -ne 0){throw "failures $($x.Live.ConsecutiveFailures)"}
+  if(-not ([string]$x.Live.LastError).Contains('fake failure')){throw "last error [$($x.Live.LastError)]"}
+  $tp=Join-Path $x.Dir 'transcript.md';$fs=New-Object IO.FileStream($tp,'Open','Read','ReadWrite');$txt=(New-Object IO.StreamReader($fs,$enc)).ReadToEnd();$fs.Dispose()
+  if($txt -notmatch "\n\[14:21:0\d\] \[hindi ma-transcribe ang bahaging ito\]\n"){throw $txt}
+ }finally{Close-Live $x}
+}
+Check 'drain timeout reports incomplete' {
+ $x=New-Live 'lt-drain' (New-Speech 4 0.6 0.9) 10 -partialMs 0
+ try{
+  $x.Backend.DelayMs=5000;$x.Live.Start()
+  Wait-For {$x.Audio.Ended -and $x.Backend.CallCount -ge 1} 10000 'first call'
+  if($x.Live.DelaySeconds -lt 1){throw "delay while blocked $($x.Live.DelaySeconds)"}
+  $sw=[Diagnostics.Stopwatch]::StartNew();$ok=$x.Live.Stop(2000);$sw.Stop()
+  if($ok){throw 'Stop returned true'}
+  if($sw.ElapsedMilliseconds -gt 3000){throw "Stop took $($sw.ElapsedMilliseconds) ms"}
+  if($x.Live.Stop(2000)){throw 'second Stop true'}
+  Wait-For {-not (Thread-Of $x).IsAlive} 8000 'thread exit after in-flight call'
+  if($x.Store.Lines().Count -ne 0){throw 'late result committed after Stop returned'}
+ }finally{Close-Live $x}
 }
 "LIVE ENGINE RESULT $pass passed, $fail failed"
 if($fail){exit 1}

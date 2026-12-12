@@ -1861,6 +1861,608 @@ namespace AudioEngine
             }
         }
     }
+
+    public interface ILiveAudio { long Available { get; } int Read(long from, short[] dst, int count); bool Ended { get; } }
+
+    public sealed class CoreAudioLiveAudio : ILiveAudio
+    {
+        public long Available { get { return CoreAudio.RecordedSamples; } }
+        public int Read(long from, short[] dst, int count) { return CoreAudio.ReadSamples(from, dst, count); }
+        public bool Ended { get { return !CoreAudio.IsRecording; } }
+    }
+
+    public sealed class LiveOptions
+    {
+        public string LanguageMode;            // "auto", "taglish", or a code
+        public string Vocabulary;
+        public int PartialIntervalMs = 1000;   // <= 0 disables partials
+        public string MetricsCsvPath;
+        public DateTime StartLocal;            // recording start (local); LiveLine.WallClock = StartLocal + StartSample/16000 s
+    }
+
+    /// <summary>
+    /// Streams the recording through an IWhisperBackend on its own background thread:
+    /// segments utterances, sends partials and commits (one request at a time, commits first),
+    /// filters hallucinations, and writes committed lines to the LiveStore.
+    /// Members read by the UI thread are lock- or Interlocked-published.
+    /// </summary>
+    public sealed class LiveTranscriber : IDisposable
+    {
+        public const string TaglishPrompt = "Okay, so yung meeting natin today is about the budget, tapos i-review natin yung timeline.";
+        public const string FailedText = "[hindi ma-transcribe ang bahaging ito]";
+        const int Rate = 16000;
+        const int MaxPartialSamples = 15 * Rate;
+        const int MaxCommitSamples = 60 * Rate;
+        const int MinOpenForPartial = Rate;
+        const int IdleMs = 20;
+        const long MaxReadPerPass = 60L * Rate;
+        const int PromptTail = 200;
+        static readonly string[] Hallucinations = { "thank you for watching", "thanks for watching", "salamat sa panonood", "subscribe", "[music]", "(music)" };
+        static readonly char[] WordPunct = ".,!?;:\"'()[]…".ToCharArray();
+
+        sealed class Pending { public long From; public long To; public long EmittedMs; }
+        sealed class Timing { public long StartMs; public long FirstTextMs = -1; }
+
+        readonly ILiveAudio _audio;
+        readonly IWhisperBackend _backend;
+        readonly LiveStore _store;
+        readonly LiveOptions _o;
+        readonly UtteranceSegmenter _seg = new UtteranceSegmenter(600, 15000);
+        readonly Stopwatch _clock = Stopwatch.StartNew();
+        readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        readonly object _stopGate = new object();   // serializes Start/Stop
+        readonly object _commitLock = new object(); // guards _queue, _abandoned, _flushedForStop, and store writes vs Stop
+        readonly object _langLock = new object();   // guards language state
+        readonly Queue<Pending> _queue = new Queue<Pending>();
+        readonly short[] _readBuf = new short[Rate];
+        Thread _thread;
+
+        // owned by the worker thread
+        long _cursor;
+        long _partialFrom = -1, _partialTo = -1;
+        long _lastPartialMs; bool _anyPartial;
+        string _committedTail = "";
+        readonly Dictionary<long, Timing> _timing = new Dictionary<long, Timing>();
+
+        // language (under _langLock)
+        string _mode;
+        string _autoLocked;
+        int _langGen;
+        string _agreeLang; int _agreeCount;
+        readonly Dictionary<string, long> _autoSamples = new Dictionary<string, long>();
+        long _autoTotal;
+
+        // published to other threads
+        long _oldest = -1;            // Interlocked; oldest uncovered absolute sample, -1 = nothing pending
+        int _failures;                // Interlocked
+        volatile string _lastError;
+        volatile bool _stopRequested;
+        long _deadlineMs;             // Interlocked; set before _stopRequested
+        bool _abandoned;              // under _commitLock: Stop has returned, no more store writes
+        bool _flushedForStop;         // under _commitLock
+        bool _stopDone, _stopResult;  // under _stopGate
+
+        public LiveTranscriber(ILiveAudio audio, IWhisperBackend backend, LiveStore store, LiveOptions o)
+        {
+            if (audio == null) throw new ArgumentNullException("audio");
+            if (backend == null) throw new ArgumentNullException("backend");
+            if (store == null) throw new ArgumentNullException("store");
+            if (o == null) throw new ArgumentNullException("o");
+            _audio = audio; _backend = backend; _store = store; _o = o;
+            _mode = NormalizeMode(o.LanguageMode);
+        }
+
+        public string LockedLanguage { get { lock (_langLock) return LockedLocked(); } }
+        public string LanguageLabel { get { lock (_langLock) return LabelLocked(); } }
+        public int ConsecutiveFailures { get { return Interlocked.CompareExchange(ref _failures, 0, 0); } }
+        public string LastError { get { return _lastError; } }
+
+        public double DelaySeconds
+        {
+            get
+            {
+                long oldest = Interlocked.Read(ref _oldest);
+                if (oldest < 0) return 0.0;
+                long avail;
+                try { avail = _audio.Available; } catch (Exception) { return 0.0; }
+                double d = (avail - oldest) / (double)Rate;
+                return d > 0 ? d : 0.0;
+            }
+        }
+
+        public void Start()
+        {
+            lock (_stopGate)
+            {
+                if (_thread != null || _stopDone) return;
+                _store.SetLanguageLabel(LanguageLabel);
+                Thread t = new Thread(Run);
+                t.IsBackground = true;
+                t.Name = "LiveTranscriber";
+                _thread = t;
+                t.Start();
+            }
+        }
+
+        // Flushes the open utterance and drains queued commits for at most drainMs.
+        // Returns true when everything was committed. Safe to call twice and from any thread.
+        public bool Stop(int drainMs)
+        {
+            lock (_stopGate)
+            {
+                if (_stopDone) return _stopResult;
+                if (drainMs < 0) drainMs = 0;
+                Thread t = _thread;
+                bool complete;
+                if (t == null)
+                {
+                    lock (_commitLock) { _abandoned = true; }
+                    complete = true;
+                }
+                else
+                {
+                    Interlocked.Exchange(ref _deadlineMs, _clock.ElapsedMilliseconds + drainMs);
+                    _stopRequested = true;
+                    try { _wake.Set(); } catch (Exception) { }
+                    t.Join((int)Math.Min((long)drainMs + 250, int.MaxValue));
+                    lock (_commitLock)
+                    {
+                        _abandoned = true;
+                        complete = _flushedForStop && _queue.Count == 0;
+                    }
+                }
+                _stopResult = complete; _stopDone = true;
+                return complete;
+            }
+        }
+
+        public void Dispose() { Stop(0); }
+
+        public void SetLanguageMode(string mode)
+        {
+            string m = NormalizeMode(mode), label;
+            lock (_langLock)
+            {
+                if (m == _mode) return;
+                _mode = m; _langGen++;
+                if (m == "auto") { _autoLocked = null; _agreeLang = null; _agreeCount = 0; _autoSamples.Clear(); _autoTotal = 0; }
+                label = LabelLocked();
+            }
+            _store.SetLanguageLabel(label);
+        }
+
+        // ---------------- worker thread ----------------
+
+        void Run()
+        {
+            while (true)
+            {
+                if (_stopRequested && (_clock.ElapsedMilliseconds >= Interlocked.Read(ref _deadlineMs) || IsAbandoned())) break;
+                try
+                {
+                    if (!Step()) break;
+                }
+                catch (Exception ex)
+                {
+                    _lastError = "LiveTranscriber: " + ex.GetType().Name + ": " + ex.Message;
+                    try { _wake.WaitOne(IdleMs); } catch (Exception) { }
+                }
+            }
+            try { PublishOldest(false); } catch (Exception) { }
+        }
+
+        // One pass of the loop. Returns false when the thread should exit (only after Stop).
+        bool Step()
+        {
+            if (_stopRequested)
+            {
+                bool flushed;
+                lock (_commitLock) flushed = _flushedForStop;
+                if (!flushed)
+                {
+                    long target = _audio.Available;
+                    while (_cursor < target && ReadAudio(target)) { }
+                    SegmentEvent f = _seg.Flush();
+                    if (f != null) Enqueue(f);
+                    lock (_commitLock) _flushedForStop = true;
+                }
+                Pending head = PeekQueue();
+                if (head == null) return false;
+                ProcessCommit(head);
+                return true;
+            }
+
+            bool ended = _audio.Ended;          // read before Available: when ended, Available is final
+            long avail = _audio.Available;
+            ReadAudio(avail);
+            if (ended && _cursor >= avail)
+            {
+                SegmentEvent f = _seg.Flush();
+                if (f != null) Enqueue(f);
+            }
+
+            Pending p = PeekQueue();
+            if (p != null) { ProcessCommit(p); return true; }
+            if (PartialDue()) { SendPartial(); return true; }
+
+            PublishOldest(false);
+            _wake.WaitOne(IdleMs);
+            return true;
+        }
+
+        bool ReadAudio(long target)
+        {
+            bool any = false;
+            long limit = _cursor + MaxReadPerPass;
+            if (target > limit) target = limit;
+            while (_cursor < target)
+            {
+                int want = (int)Math.Min((long)_readBuf.Length, target - _cursor);
+                int n = _audio.Read(_cursor, _readBuf, want);
+                if (n <= 0) break;
+                if (n > want) n = want;
+                _cursor += n; any = true;
+                List<SegmentEvent> evs = _seg.Feed(_readBuf, n);
+                for (int i = 0; i < evs.Count; i++)
+                {
+                    SegmentEvent e = evs[i];
+                    if (e.Kind == SegmentKind.Start)
+                    {
+                        if (!_timing.ContainsKey(e.FromSample)) { Timing t = new Timing(); t.StartMs = _clock.ElapsedMilliseconds; _timing[e.FromSample] = t; }
+                    }
+                    else Enqueue(e);
+                }
+            }
+            return any;
+        }
+
+        void Enqueue(SegmentEvent e)
+        {
+            if (e.ToSample <= e.FromSample) { _timing.Remove(e.FromSample); return; }
+            Pending p = new Pending();
+            p.From = e.FromSample; p.To = e.ToSample; p.EmittedMs = _clock.ElapsedMilliseconds;
+            lock (_commitLock) _queue.Enqueue(p);
+        }
+
+        Pending PeekQueue() { lock (_commitLock) return _queue.Count > 0 ? _queue.Peek() : null; }
+
+        bool IsAbandoned() { lock (_commitLock) return _abandoned; }
+
+        bool PastDeadline() { return _stopRequested && _clock.ElapsedMilliseconds >= Interlocked.Read(ref _deadlineMs); }
+
+        bool PartialDue()
+        {
+            if (_o.PartialIntervalMs <= 0) return false;
+            long open = _seg.OpenFrom;
+            if (open < 0 || _cursor - open < MinOpenForPartial) return false;
+            if (_anyPartial && _clock.ElapsedMilliseconds - _lastPartialMs < _o.PartialIntervalMs) return false;
+            if (_partialFrom == open && _partialTo >= Math.Min(_cursor, open + MaxPartialSamples)) return false;
+            return true;
+        }
+
+        void SendPartial()
+        {
+            long from = _seg.OpenFrom;
+            int count = (int)Math.Min(_cursor - from, (long)MaxPartialSamples);
+            _lastPartialMs = _clock.ElapsedMilliseconds; _anyPartial = true;
+            int got;
+            short[] pcm = ReadClip(from, count, out got);
+            if (got <= 0) return;
+            int gen;
+            InferenceOptions opt = BuildOptions(got, out gen);
+            PublishOldest(true);
+            InferenceResult r = Call(pcm, got, opt);
+            if (r.Ok)
+            {
+                NoteSuccess();
+                _partialFrom = from; _partialTo = from + got;
+                string text = Filter(r.Text, Rms(pcm, got));
+                if (text != null)
+                {
+                    lock (_commitLock) { if (!_abandoned) _store.SetPartial(text); }
+                    Timing t;
+                    if (_timing.TryGetValue(from, out t) && t.FirstTextMs < 0) t.FirstTextMs = _clock.ElapsedMilliseconds;
+                }
+            }
+            else NoteFailure(r.Error);
+            PublishOldest(false);
+        }
+
+        void ProcessCommit(Pending p)
+        {
+            try
+            {
+                int got;
+                short[] pcm = ReadClip(p.From, (int)Math.Min(p.To - p.From, (long)MaxCommitSamples), out got);
+                string text = null, lang = null;
+                bool failed = false;
+                if (got <= 0) { failed = true; _lastError = "audio for the utterance at sample " + p.From.ToString(CultureInfo.InvariantCulture) + " is unavailable"; }
+                else
+                {
+                    int gen;
+                    InferenceOptions opt = BuildOptions(got, out gen);
+                    PublishOldest(true);
+                    InferenceResult r = Call(pcm, got, opt);
+                    if (!r.Ok)
+                    {
+                        NoteFailure(r.Error);
+                        if (!IsAbandoned() && !PastDeadline())
+                        {
+                            r = Call(pcm, got, opt);   // retry once
+                            if (!r.Ok) NoteFailure(r.Error);
+                        }
+                    }
+                    if (r.Ok)
+                    {
+                        NoteSuccess();
+                        text = Filter(r.Text, Rms(pcm, got));
+                        lang = r.LanguageCode;
+                        if (string.IsNullOrEmpty(lang) && opt.Language != "auto") lang = opt.Language;
+                        if (text != null) NoteLanguage(gen, opt.Language, r.LanguageCode, got);
+                    }
+                    else failed = true;
+                }
+
+                LiveLine line = null;
+                if (failed) line = MakeLine(p.From, FailedText, null);
+                else if (text != null) line = MakeLine(p.From, text, lang);
+                bool stored = false;
+                lock (_commitLock)
+                {
+                    if (!_abandoned)
+                    {
+                        if (line != null) { _store.Commit(line); stored = true; }
+                        else _store.SetPartial("");
+                    }
+                    if (_queue.Count > 0 && _queue.Peek() == p) _queue.Dequeue();
+                }
+                if (_partialFrom >= 0 && _partialFrom < p.To) { _partialFrom = -1; _partialTo = -1; }
+                if (stored && !failed)
+                {
+                    _committedTail = (_committedTail + " " + text).Trim();
+                    if (_committedTail.Length > PromptTail) _committedTail = _committedTail.Substring(_committedTail.Length - PromptTail);
+                }
+                if (stored) WriteMetric(p);
+            }
+            finally
+            {
+                lock (_commitLock) { if (_queue.Count > 0 && _queue.Peek() == p) _queue.Dequeue(); }
+                _timing.Remove(p.From);
+                PublishOldest(false);
+            }
+        }
+
+        LiveLine MakeLine(long from, string text, string lang)
+        {
+            LiveLine l = new LiveLine();
+            l.StartSample = from;
+            l.WallClock = _o.StartLocal.AddTicks(from * TimeSpan.TicksPerSecond / Rate);
+            l.Text = text; l.Lang = lang;
+            return l;
+        }
+
+        short[] ReadClip(long from, int count, out int got)
+        {
+            got = 0;
+            if (count <= 0) return new short[0];
+            short[] pcm = new short[count];
+            short[] tmp = null;
+            while (got < count)
+            {
+                int want = count - got, n;
+                if (got == 0) n = _audio.Read(from, pcm, want);
+                else
+                {
+                    if (tmp == null) tmp = new short[want];
+                    n = _audio.Read(from + got, tmp, want);
+                    if (n > 0) Array.Copy(tmp, 0, pcm, got, Math.Min(n, want));
+                }
+                if (n <= 0) break;
+                got += Math.Min(n, want);
+            }
+            return pcm;
+        }
+
+        InferenceResult Call(short[] pcm, int count, InferenceOptions opt)
+        {
+            InferenceResult r;
+            try { r = _backend.Transcribe(pcm, count, opt); }
+            catch (Exception ex) { r = new InferenceResult(); r.Ok = false; r.Error = ex.GetType().Name + ": " + ex.Message; }
+            if (r == null) { r = new InferenceResult(); r.Ok = false; r.Error = "backend returned no result"; }
+            return r;
+        }
+
+        void NoteSuccess() { Interlocked.Exchange(ref _failures, 0); }
+
+        void NoteFailure(string error)
+        {
+            Interlocked.Increment(ref _failures);
+            _lastError = string.IsNullOrEmpty(error) ? "backend failure" : error;
+        }
+
+        void PublishOldest(bool busy)
+        {
+            long oldest = long.MaxValue;
+            lock (_commitLock)
+            {
+                foreach (Pending p in _queue)
+                {
+                    long a = Uncovered(p.From, p.To);
+                    if (a >= 0 && a < oldest) oldest = a;
+                }
+            }
+            long open = _seg.OpenFrom;
+            if (open >= 0 && _cursor > open)
+            {
+                long a = Uncovered(open, _cursor);
+                if (a >= 0 && a < oldest) oldest = a;
+            }
+            if (busy && _cursor < oldest) oldest = _cursor;   // audio arriving while a request is in flight
+            Interlocked.Exchange(ref _oldest, oldest == long.MaxValue ? -1 : oldest);
+        }
+
+        // First sample of [a, b) not covered by the latest partial, or -1 when fully covered.
+        long Uncovered(long a, long b)
+        {
+            if (_partialFrom >= 0 && _partialFrom <= a && _partialTo > a) a = _partialTo;
+            return a < b ? a : -1;
+        }
+
+        // ---------------- language and prompt ----------------
+
+        static string NormalizeMode(string mode)
+        {
+            string m = (mode ?? "").Trim().ToLowerInvariant();
+            if (m.Length == 0 || m == "auto") return "auto";
+            if (m == "taglish") return "taglish";
+            return LangCodes.FromWhisperName(m);
+        }
+
+        string LockedLocked()
+        {
+            if (_mode == "auto") return _autoLocked;
+            if (_mode == "taglish") return "tl";
+            return _mode;
+        }
+
+        string LabelLocked()
+        {
+            if (_mode == "taglish") return "Taglish (tl)";
+            if (_mode == "auto")
+            {
+                if (_autoLocked == null) return "auto-detecting";
+                if (_autoLocked == "tl") return "Taglish (tl) · auto";
+                return LangName(_autoLocked) + " (" + _autoLocked + ") · auto";
+            }
+            return LangName(_mode) + " (" + _mode + ")";
+        }
+
+        static string LangName(string code)
+        {
+            switch (code)
+            {
+                case "en": return "English";
+                case "tl": return "Filipino";
+                case "es": return "Spanish";
+                case "ja": return "Japanese";
+                case "zh": return "Chinese";
+                case "ko": return "Korean";
+            }
+            return code;
+        }
+
+        InferenceOptions BuildOptions(int samples, out int gen)
+        {
+            string lang; bool taglish;
+            lock (_langLock)
+            {
+                gen = _langGen;
+                if (_mode == "taglish") { lang = "tl"; taglish = true; }
+                else if (_mode == "auto")
+                {
+                    if (_autoLocked == null) { lang = "auto"; taglish = false; }
+                    else { lang = _autoLocked; taglish = _autoLocked == "tl"; }
+                }
+                else { lang = _mode; taglish = false; }
+            }
+            InferenceOptions o = new InferenceOptions();
+            o.Language = lang;
+            o.AudioCtx = Math.Min(1500, (int)Math.Ceiling(samples / (double)Rate * 50.0) + 64);
+            o.Vad = true;
+            StringBuilder sb = new StringBuilder();
+            string vocab = (_o.Vocabulary ?? "").Trim();
+            if (vocab.Length > 0) sb.Append(vocab);
+            if (_committedTail.Length > 0) { if (sb.Length > 0) sb.Append(' '); sb.Append(_committedTail); }
+            if (taglish) { if (sb.Length > 0) sb.Append(' '); sb.Append(TaglishPrompt); }
+            o.Prompt = sb.ToString();
+            return o;
+        }
+
+        // Auto mode: lock after >= 15 s of committed speech, or 3 consecutive agreeing commits. "tl" locks as Taglish.
+        void NoteLanguage(int gen, string sent, string detected, int samples)
+        {
+            if (sent != "auto" || string.IsNullOrEmpty(detected)) return;
+            string label = null;
+            lock (_langLock)
+            {
+                if (gen != _langGen || _mode != "auto" || _autoLocked != null) return;
+                if (detected == _agreeLang) _agreeCount++; else { _agreeLang = detected; _agreeCount = 1; }
+                long have;
+                _autoSamples.TryGetValue(detected, out have);
+                _autoSamples[detected] = have + samples;
+                _autoTotal += samples;
+                string lockTo = null;
+                if (_agreeCount >= 3) lockTo = detected;
+                else if (_autoTotal >= 15L * Rate)
+                {
+                    long best = -1;
+                    foreach (KeyValuePair<string, long> kv in _autoSamples) if (kv.Value > best) { best = kv.Value; lockTo = kv.Key; }
+                }
+                if (lockTo != null) { _autoLocked = lockTo; label = LabelLocked(); }
+            }
+            if (label != null) _store.SetLanguageLabel(label);
+        }
+
+        // ---------------- filtering ----------------
+
+        static double Rms(short[] pcm, int count)
+        {
+            if (count <= 0) return 0.0;
+            double sum = 0;
+            for (int i = 0; i < count; i++) { double v = pcm[i] / 32768.0; sum += v * v; }
+            return Math.Sqrt(sum / count);
+        }
+
+        // Returns the text to store, or null to drop it.
+        static string Filter(string raw, double clipRms)
+        {
+            string t = (raw ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (t.Length == 0 || string.Equals(t, "[BLANK_AUDIO]", StringComparison.OrdinalIgnoreCase)) return null;
+            if (clipRms < 0.01)
+            {
+                string low = t.ToLowerInvariant();
+                for (int i = 0; i < Hallucinations.Length; i++) if (low.Contains(Hallucinations[i])) return null;
+            }
+            return CollapseRepeats(t);
+        }
+
+        // One word repeated more than 6 times in a row is collapsed to 3 occurrences.
+        static string CollapseRepeats(string t)
+        {
+            string[] w = t.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> outw = new List<string>(w.Length);
+            bool changed = false;
+            int i = 0;
+            while (i < w.Length)
+            {
+                string key = w[i].Trim(WordPunct).ToLowerInvariant();
+                int j = i + 1;
+                if (key.Length > 0) while (j < w.Length && w[j].Trim(WordPunct).ToLowerInvariant() == key) j++;
+                int run = j - i;
+                if (run > 6) { for (int k = 0; k < 3; k++) outw.Add(w[i + k]); changed = true; }
+                else for (int k = i; k < j; k++) outw.Add(w[k]);
+                i = j;
+            }
+            return changed ? string.Join(" ", outw.ToArray()) : t;
+        }
+
+        void WriteMetric(Pending p)
+        {
+            string path = _o.MetricsCsvPath;
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                long now = _clock.ElapsedMilliseconds;
+                Timing t;
+                long firstText = -1;
+                if (_timing.TryGetValue(p.From, out t)) firstText = (t.FirstTextMs >= 0 ? t.FirstTextMs : now) - t.StartMs;
+                bool header = !File.Exists(path) || new FileInfo(path).Length == 0;
+                string row = p.To.ToString(CultureInfo.InvariantCulture) + "," + (now - p.EmittedMs).ToString(CultureInfo.InvariantCulture) + "," + firstText.ToString(CultureInfo.InvariantCulture) + "\n";
+                File.AppendAllText(path, (header ? "utteranceEndSample,commitDelayMs,firstTextDelayMs\n" : "") + row, new UTF8Encoding(false));
+            }
+            catch (Exception) { }
+        }
+    }
 }
 '@
 }
