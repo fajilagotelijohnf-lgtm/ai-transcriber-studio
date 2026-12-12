@@ -75,7 +75,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -428,5 +428,169 @@ Check 'language survives a model refresh and is restored once at startup' {
  $script:recordingSessionActive=$false;$script:liveTranscriber=$null
 }
 
+# ---- Copy for AI / Copy audio (Task 10) ----
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class ClipHolder
+{
+    [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool CloseClipboard();
+    // Holds the clipboard open on another thread; returns once it is open.
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    public static void SendHotkey(IntPtr h) { SendMessage(h, 0x0312, new IntPtr(7), IntPtr.Zero); }
+    public static bool HoldFor(int ms)
+    {
+        ManualResetEvent opened = new ManualResetEvent(false); bool ok = false;
+        Thread t = new Thread(delegate() { for (int i = 0; i < 40 && !ok; i++) { ok = OpenClipboard(IntPtr.Zero); if (!ok) Thread.Sleep(50); } opened.Set(); if (ok) { Thread.Sleep(ms); CloseClipboard(); } });
+        t.IsBackground = true; t.Start(); opened.WaitOne(3000); return ok;
+    }
+}
+'@
+$script:copyFx=Join-Path $root 'tests\fixtures\live-session'
+$script:utf8=New-Object Text.UTF8Encoding($false)
+function New-CopyStore([string]$name){
+ $d=Join-Path $fixture $name
+ $i=New-Object AudioEngine.LiveSessionInfo;$i.StartLocal=[datetime]'2026-12-11 14:21:00';$i.Model='small';$i.LanguageLabel='Taglish (tl)';$i.Engine='whisper-server';$i.MasterWav='C:\rec\master.wav';$i.FinalTranscript=''
+ $s=New-Object AudioEngine.LiveStore($d,$i,(Join-Path $fixture "$name-ptr\current-session.json"))
+ foreach($l in [IO.File]::ReadAllText((Join-Path $script:copyFx 'transcript.md'),$script:utf8).Split("`n")){
+  $m=[regex]::Match($l,'^\[(\d\d:\d\d:\d\d)\] (.*)$');if(-not $m.Success){continue}
+  $x=New-Object AudioEngine.LiveLine;$x.WallClock=[datetime]::ParseExact('2026-12-11 '+$m.Groups[1].Value,'yyyy-MM-dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture);$x.Text=$m.Groups[2].Value;$x.Lang='tl';$s.Commit($x)
+ }
+ $s.SetPartial('so ang tanong ko lang is kung')
+ $script:liveStore=$s;$script:liveSessionDir=$d;$script:liveLatestSnapshot=''
+ $s
+}
+$script:copyNow=[datetime]'2026-12-11 14:41:05'
+function Use-ClipboardGuard([scriptblock]$Body){
+ $saved='';try{$saved=[Windows.Forms.Clipboard]::GetText()}catch{}
+ try{& $Body}finally{try{if($saved){[Windows.Forms.Clipboard]::SetText($saved)}else{[Windows.Forms.Clipboard]::Clear()}}catch{}}
+}
+$ctype=[AudioEngine.CoreAudio];$cflags=[Reflection.BindingFlags]'Static,NonPublic'
+function Set-CoreField($n,$v){$ctype.GetField($n,$cflags).SetValue($null,$v)}
+function Get-CoreField($n){$ctype.GetField($n,$cflags).GetValue($null)}
+function Open-CoreWav([string]$path){
+ $w=Get-CoreField '_wav';if($w){try{$w.Dispose()}catch{}}
+ [Array]::Clear((Get-CoreField '_tail'),0,(Get-CoreField '_tail').Length);Set-CoreField '_totalSamples' ([long]0);Set-CoreField '_lastExportEnd' ([long]0)
+ $fs=New-Object IO.FileStream($path,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,65536);$fs.Write((New-Object byte[] 44),0,44)
+ Set-CoreField '_wav' $fs;Set-CoreField '_wavPath' $path;Set-CoreField '_dataBytes' ([long]0)
+}
+function Write-CoreRamp([int]$seconds){
+ $write=$ctype.GetMethod('WriteSamples',$cflags);$n=16000*$seconds;$done=0
+ while($done -lt $n){$c=[Math]::Min(16000,$n-$done);$b=New-Object 'int16[]' $c;for($i=0;$i -lt $c;$i++){$b[$i]=[int16](($done+$i)%30000)};[void]$write.Invoke($null,[object[]]@(,[int16[]]$b)+@([int]$c));$done+=$c}
+}
+function Close-CoreWav{$w=Get-CoreField '_wav';if($w){try{$w.Dispose()}catch{}};Set-CoreField '_wav' $null;Set-CoreField '_wavPath' '';Set-CoreField '_totalSamples' ([long]0)}
+
+Check 'Copy for AI places golden text on clipboard' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-golden'
+  try{
+   $msg=Copy-ForAi -Minutes 5 -Now $script:copyNow
+   Require ($msg -eq 'Nakopya: huling 5 min') "msg [$msg]"
+   $got=[Windows.Forms.Clipboard]::GetText()
+   $want=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),$s.Partial,5,$script:copyNow)
+   Require ($got -ceq $want) "clipboard differs:`n$got"
+   Require ($got -ceq [IO.File]::ReadAllText((Join-Path $script:copyFx 'expected-last5.md'),$script:utf8)) 'not byte-equal to the golden fixture'
+   Require ($got.Contains('(ongoing '+[char]0x2014+' maaaring magbago)')) 'ongoing marker missing'
+   $msg=Copy-ForAi -Minutes 0 -Now $script:copyNow
+   Require ($msg -eq 'Nakopya: buong meeting') "msg0 [$msg]"
+   Require ([Windows.Forms.Clipboard]::GetText() -ceq [IO.File]::ReadAllText((Join-Path $script:copyFx 'expected-all.md'),$script:utf8)) 'whole meeting differs'
+  }finally{$s.Dispose()}
+ }
+}
+Check 'Copy for AI adds the latest snapshot image' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-image'
+  try{
+   $jpg=Join-Path $fixture 'snap.jpg';$bmp=New-Object Drawing.Bitmap 40,30;$bmp.Save($jpg,[Drawing.Imaging.ImageFormat]::Jpeg);$bmp.Dispose()
+   $script:liveLatestSnapshot=$jpg
+   $msg=Copy-ForAi -Minutes 15 -Now $script:copyNow
+   Require ($msg -eq 'Nakopya: huling 15 min + snapshot') "msg [$msg]"
+   Require ([Windows.Forms.Clipboard]::ContainsImage()) 'no image'
+   Require ([Windows.Forms.Clipboard]::GetText().StartsWith('# Live meeting transcript (huling 15 min)')) 'text lost beside image'
+   Require ([IO.File]::Exists($jpg)) 'snapshot file locked/deleted'
+   $script:liveLatestSnapshot=Join-Path $fixture 'missing.jpg'
+   $msg=Copy-ForAi -Minutes 15 -Now $script:copyNow
+   Require ($msg -eq 'Nakopya: huling 15 min') "missing image msg [$msg]"
+  }finally{$s.Dispose();$script:liveLatestSnapshot=''}
+ }
+}
+Check 'Copy for AI says so when there is no live session' {
+ $script:liveStore=$null
+ $msg=Copy-ForAi -Minutes 5
+ Require ($msg -eq 'Wala pang live transcript') "msg [$msg]"
+}
+Check 'Copy for AI reports busy clipboard instead of throwing' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-busy'
+  try{
+   Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
+   $msg=$null;try{$msg=Copy-ForAi -Minutes 5 -Now $script:copyNow}catch{throw "threw: $($_.Exception.Message)"}
+   Require ($msg -eq 'Clipboard busy, subukan ulit') "msg [$msg]"
+   Start-Sleep -Milliseconds 2200
+  }finally{$s.Dispose()}
+ }
+}
+Check 'Copy audio writes a valid wav and file drop' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-audio'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-master.wav');Write-CoreRamp 3
+   $msg=Copy-LiveAudio -Minutes 0
+   $list=[Windows.Forms.Clipboard]::GetFileDropList()
+   Require ($list.Count -eq 1) "drop list $($list.Count)"
+   $f=$list[0];Require ([IO.File]::Exists($f)) 'file missing'
+   Require ([IO.Path]::GetFileName($f) -match '^audio_full_\d{6}\.wav$') "name $f"
+   Require ([IO.Path]::GetDirectoryName($f) -eq $script:liveSessionDir) 'not in the session folder'
+   Require ($msg -eq ('Nakopya ang audio ('+[IO.Path]::GetFileName($f)+')')) "msg [$msg]"
+   $b=[IO.File]::ReadAllBytes($f)
+   Require ([Text.Encoding]::ASCII.GetString($b,0,4) -eq 'RIFF') 'no RIFF'
+   Require ($b.Length -eq 44+3*32000) "length $($b.Length)"
+   Require ([BitConverter]::ToInt16($b,44+2*16000) -eq 16000) 'sample data'
+   $msg=Copy-LiveAudio -Minutes 5
+   $f5=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   Require ([IO.Path]::GetFileName($f5) -match '^audio_last5min_\d{6}\.wav$') "name5 $f5"
+  }finally{Close-CoreWav;$s.Dispose()}
+ }
+}
+Check 'Copy audio streams long ranges byte-identically' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-stream'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-stream.wav');Write-CoreRamp 3
+   $script:CopyAudioSnapshotMaxSamples=16000   # force the streaming path
+   $null=Copy-LiveAudio -Minutes 0;$a=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   $script:CopyAudioSnapshotMaxSamples=16000*60*20
+   Start-Sleep -Milliseconds 1100
+   $null=Copy-LiveAudio -Minutes 0;$b=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   Require ($a -ne $b) 'same file name'
+   $ba=[IO.File]::ReadAllBytes($a);$bb=[IO.File]::ReadAllBytes($b)
+   Require ($ba.Length -eq $bb.Length) "len $($ba.Length) vs $($bb.Length)"
+   for($i=0;$i -lt $ba.Length;$i++){if($ba[$i] -ne $bb[$i]){throw "byte $i differs"}}
+  }finally{Close-CoreWav;$s.Dispose()}
+ }
+}
+Check 'Copy audio without a recording says so' {
+ $script:liveSessionDir='';$msg=Copy-LiveAudio -Minutes 0
+ Require ($msg -eq 'Wala pang live recording') "msg [$msg]"
+}
+
+Check 'hotkey window counts presses and reports conflicts' {
+ $blocks=[regex]::Matches($source,"Add-Type (?:-ReferencedAssemblies [^\r\n]+ )?-TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@")
+ Require ($blocks.Count -ge 2) 'second Add-Type block missing'
+ Require ($blocks[0].Groups[1].Value.Contains('namespace AudioEngine')) 'first block is not AudioEngine'
+ Require ($blocks[1].Groups[1].Value.Contains('namespace ScreenTools')) 'second block is not ScreenTools'
+ if(-not ('ScreenTools.HotkeyWindow' -as [type])){Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition $blocks[1].Groups[1].Value}
+ $a=New-Object ScreenTools.HotkeyWindow;$b=New-Object ScreenTools.HotkeyWindow
+ try{
+  Require ($a.Register(7,7,0x7A)) 'first register failed'   # Ctrl+Alt+Shift+F11
+  Require (-not $b.Register(7,7,0x7A)) 'duplicate register should fail'
+  Require ($a.TakePresses() -eq 0) 'phantom press'
+  [ClipHolder]::SendHotkey($a.Handle);[ClipHolder]::SendHotkey($a.Handle)
+  Require ($a.TakePresses() -eq 2) 'presses not counted'
+  Require ($a.TakePresses() -eq 0) 'presses not cleared'
+ }finally{$a.Dispose();$b.Dispose()}
+}
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"
 if($script:fail){exit 1}

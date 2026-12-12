@@ -115,6 +115,15 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 Update-AppLayout -WorkingArea $area
                 $sizeLabel = $label + (' / client {0}x{1}' -f $form.ClientSize.Width,$form.ClientSize.Height)
                 Check-Layout ($sizeLabel + ' live transcript remains reachable') { Assert-LayoutBody $pnlLive $cardFeed $txtLiveFeed $btnRecord $scale }
+                Check-Layout ($sizeLabel + ' copy buttons sit in the feed card below the log') {
+                    foreach ($b in @($btnCopyAi,$btnSnapshot,$btnCopyAudio)) {
+                        Require-Layout ($b.Parent -eq $cardFeed) 'Copy button is not inside the feed card'
+                        Require-Layout ($b.Top -ge $txtLiveFeed.Bottom + [Math]::Floor(8 * $scale)) 'Copy button overlaps the transcript log'
+                        Require-Layout ($b.Bottom -le $cardFeed.ClientSize.Height -and $b.Right -le $cardFeed.ClientSize.Width) 'Copy button is outside the feed card'
+                    }
+                    Require-Layout ($btnRecord.Right -le $btnCopyAi.Left -and $btnCopyAi.Right -le $btnSnapshot.Left -and $btnSnapshot.Right -le $btnCopyAudio.Left) 'Bottom-row buttons overlap'
+                    Require-Layout ($btnCopyAi.Width -ge [Math]::Floor(180 * $scale)) 'Copy for AI button is too narrow for its label'
+                }
                 Check-Layout ($sizeLabel + ' file status remains reachable') { Assert-LayoutBody $pnlFile $cardFileRun $txtStatus $btnStart $scale }
                 Check-Layout ($sizeLabel + ' resizing fills header width') { Require-Layout ($header.Width -eq $form.ClientSize.Width) 'Header width failed after resize' }
                 Check-Layout ($sizeLabel + ' recognition columns retain their right margin') {

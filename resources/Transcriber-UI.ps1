@@ -2518,6 +2518,65 @@ namespace AudioEngine
 '@
 }
 
+# Second block: needs System.Windows.Forms, so it stays out of the AudioEngine block.
+if (-not ([System.Management.Automation.PSTypeName]'ScreenTools.HotkeyWindow').Type) {
+Add-Type -ReferencedAssemblies 'System.Windows.Forms', 'System.Drawing' -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace ScreenTools
+{
+    // Message-only window that owns one global hotkey. WM_HOTKEY is counted in C#;
+    // the UI polls TakePresses() from a timer, so no script runs on the message path.
+    public sealed class HotkeyWindow : NativeWindow, IDisposable
+    {
+        const int WM_HOTKEY = 0x0312;
+        static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        int _presses;
+        int _id = -1;
+        bool _disposed;
+
+        public HotkeyWindow()
+        {
+            CreateParams cp = new CreateParams();
+            cp.Parent = HWND_MESSAGE;
+            CreateHandle(cp);
+        }
+
+        public bool Register(int id, uint modifiers, uint vk)
+        {
+            if (_disposed || Handle == IntPtr.Zero) return false;
+            if (_id >= 0) { UnregisterHotKey(Handle, _id); _id = -1; }
+            if (!RegisterHotKey(Handle, id, modifiers | 0x4000u, vk)) return false;   // MOD_NOREPEAT
+            _id = id;
+            return true;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY) Interlocked.Increment(ref _presses);
+            base.WndProc(ref m);
+        }
+
+        // Presses since the last call.
+        public int TakePresses() { return Interlocked.Exchange(ref _presses, 0); }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_id >= 0 && Handle != IntPtr.Zero) { UnregisterHotKey(Handle, _id); _id = -1; }
+            if (Handle != IntPtr.Zero) DestroyHandle();
+        }
+    }
+}
+'@
+}
+
 
 # ==============================================================================
 #  SETTINGS
@@ -2527,6 +2586,7 @@ $script:Settings = @{
     LiveModel = ''; FinalModel = ''; FileModel = ''; Language = 'auto'
     SaveFolder = [Environment]::GetFolderPath('Desktop'); Vocabulary = ''
     FileVocabulary = ''; SystemGain = 100; MicGain = 100
+    CopyMinutes = 5   # Copy for AI range: 0 = whole meeting
 }
 
 function Import-AppSettings {
@@ -3363,9 +3423,37 @@ $txtLiveFeed.Font = $FontMono
 $txtLiveFeed.BorderStyle = 'FixedSingle'
 $cardFeed.Controls.Add($txtLiveFeed)
 
-$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 520 - 68) -W ($CardW - 45) -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
+# Bottom row: Record stretches; the three copy buttons keep their width and hug the right edge.
+$rowW = $CardW - 45
+$wAudio = 100; $wSnap = 116; $wCopy = 208; $gap = 8
+$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 520 - 68) -W ($rowW - $wAudio - $wSnap - $wCopy - ($gap * 3)) -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
 $btnRecord.Anchor = 'Left,Right,Bottom'
 $cardFeed.Controls.Add($btnRecord)
+
+$copyMin = 5
+try { if ($script:Settings['CopyMinutes'] -is [int]) { $copyMin = [int]$script:Settings['CopyMinutes'] } } catch { }
+$copyBtnText = if ($copyMin -le 0) { 'Copy for AI (buong meeting) ' } else { 'Copy for AI ({0} min) ' -f $copyMin }
+$btnCopyAi = New-AppButton -Text ($copyBtnText + [char]0x25BE) -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 520 - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
+$btnCopyAi.Anchor = 'Right,Bottom'
+$cardFeed.Controls.Add($btnCopyAi)
+
+# Enabled by the snapshot task; until then it has nothing to capture.
+$btnSnapshot = New-AppButton -Text ([char]::ConvertFromUtf32(0x1F4F7) + ' Snapshot') -X (20 + $rowW - $wAudio - $wSnap - $gap) -Y ($ContentH - 520 - 68) -W $wSnap -H 46 -Kind 'Subtle' -Radius 10
+$btnSnapshot.Anchor = 'Right,Bottom'
+$btnSnapshot.Enabled = $false
+$cardFeed.Controls.Add($btnSnapshot)
+
+$btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 520 - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
+$btnCopyAudio.Anchor = 'Right,Bottom'
+$cardFeed.Controls.Add($btnCopyAudio)
+
+$mnuCopyAi = New-Object System.Windows.Forms.ContextMenuStrip
+foreach ($opt in @(@('Buong meeting', 0), @('Huling 5 min', 5), @('Huling 15 min', 15))) {
+    $mi = New-Object System.Windows.Forms.ToolStripMenuItem($opt[0])
+    $mi.Tag = [int]$opt[1]
+    [void]$mnuCopyAi.Items.Add($mi)
+}
+$btnCopyAi.ContextMenuStrip = $mnuCopyAi
 
 # ==============================================================================
 #  TAB 2 - FILE TRANSCRIBER
@@ -3988,6 +4076,168 @@ function Add-LiveChunkLine {
     Add-Line $txtLiveFeed ("[{0}]  {1}" -f (Get-Date -Format 'HH:mm:ss'), $Text)
 }
 
+# ---- Copy for AI / Copy audio / toast ---------------------------------------
+$script:CopyAudioSnapshotMaxSamples = 16000 * 60 * 20   # longer ranges stream to disk instead of buffering
+
+function Get-CopyRangeLabel {
+    param([int]$Minutes)
+    if ($Minutes -le 0) { return 'buong meeting' }
+    return 'huling {0} min' -f $Minutes
+}
+
+function Get-CopyButtonText {
+    param([int]$Minutes)
+    $r = if ($Minutes -le 0) { 'buong meeting' } else { '{0} min' -f $Minutes }
+    return 'Copy for AI (' + $r + ') ' + [char]0x25BE
+}
+
+# Borderless label over the feed card for 2.5 s.
+function Show-Toast {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text) -or $null -eq $cardFeed) { return }
+    if ($null -eq $script:toastLabel) {
+        $l = New-Object System.Windows.Forms.Label
+        $l.AutoSize = $false
+        $l.TextAlign = 'MiddleCenter'
+        $l.BackColor = $Theme.Navy
+        $l.ForeColor = [System.Drawing.Color]::White
+        $l.Font = $FontUISemi
+        $l.Visible = $false
+        $cardFeed.Controls.Add($l)
+        $script:toastLabel = $l
+        $t = New-Object System.Windows.Forms.Timer
+        $t.Interval = 2500
+        $t.Add_Tick({ $script:toastTimer.Stop(); $script:toastLabel.Visible = $false })
+        $script:toastTimer = $t
+    }
+    $l = $script:toastLabel
+    $l.Text = $Text
+    $size = [System.Windows.Forms.TextRenderer]::MeasureText($Text, $l.Font)
+    $w = [Math]::Min([int]($cardFeed.ClientSize.Width - 40), [int]($size.Width + 40))
+    $h = [int]($size.Height + 16)
+    $l.Size = [System.Drawing.Size]::new($w, $h)
+    $y = if ($null -ne $txtLiveFeed) { [int]($txtLiveFeed.Bottom - $h - 10) } else { 10 }
+    $l.Location = [System.Drawing.Point]::new([int](($cardFeed.ClientSize.Width - $w) / 2), $y)
+    $l.Visible = $true
+    $l.BringToFront()
+    $script:toastTimer.Stop(); $script:toastTimer.Start()
+}
+
+function Test-ClipboardBusy {
+    param($Err)
+    $ex = $Err.Exception
+    while ($null -ne $ex) {
+        if ($ex -is [System.Runtime.InteropServices.ExternalException]) { return $true }
+        $ex = $ex.InnerException
+    }
+    return $false
+}
+
+# Puts the live transcript (and the newest snapshot, if any) on the clipboard.
+# Returns the status text for the toast; never throws.
+function Copy-ForAi {
+    param([int]$Minutes = 5, $Now = $null)
+    $store = $script:liveStore
+    if ($null -eq $store) { return 'Wala pang live transcript' }
+    $bitmap = $null
+    try {
+        $nowLocal = if ($null -ne $Now) { [DateTime]$Now } else { [DateTime]::Now }
+        $text = [AudioEngine.LiveFormat]::ForAi($store.Info, $store.Lines(), [string]$store.Partial, $Minutes, $nowLocal)
+        $data = New-Object System.Windows.Forms.DataObject
+        $data.SetText($text, [System.Windows.Forms.TextDataFormat]::UnicodeText)
+        $withImage = $false
+        $snap = [string]$script:liveLatestSnapshot
+        if ($snap -and [IO.File]::Exists($snap)) {
+            try {
+                $ms = New-Object IO.MemoryStream(, [IO.File]::ReadAllBytes($snap))
+                try { $tmp = New-Object System.Drawing.Bitmap($ms); try { $bitmap = New-Object System.Drawing.Bitmap($tmp) } finally { $tmp.Dispose() } }
+                finally { $ms.Dispose() }
+                $data.SetImage($bitmap)
+                $withImage = $true
+            } catch { $withImage = $false }
+        }
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
+        $msg = 'Nakopya: ' + (Get-CopyRangeLabel $Minutes)
+        if ($withImage) { $msg += ' + snapshot' }
+        return $msg
+    } catch {
+        if (Test-ClipboardBusy $_) { return 'Clipboard busy, subukan ulit' }
+        return 'Hindi makopya: ' + $_.Exception.Message
+    } finally { if ($null -ne $bitmap) { $bitmap.Dispose() } }
+}
+
+# Streams [From, To) of the recording into a 16 kHz mono WAV without holding it all in memory.
+function Write-WavStream {
+    param([long]$From, [long]$To, [string]$Path)
+    $len = $To - $From
+    if ($len -le 0 -or $len -gt 1000000000) { return $false }
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read, 65536)
+    try {
+        $bw = New-Object IO.BinaryWriter($fs)
+        $dataBytes = [int]($len * 2)
+        $bw.Write([byte[]][char[]]'RIFF'); $bw.Write([int](36 + $dataBytes)); $bw.Write([byte[]][char[]]'WAVE')
+        $bw.Write([byte[]][char[]]'fmt '); $bw.Write([int]16); $bw.Write([int16]1); $bw.Write([int16]1)
+        $bw.Write([int]16000); $bw.Write([int]32000); $bw.Write([int16]2); $bw.Write([int16]16)
+        $bw.Write([byte[]][char[]]'data'); $bw.Write($dataBytes)
+        $buf = New-Object 'int16[]' 160000
+        $bytes = New-Object 'byte[]' 320000
+        $done = [long]0
+        while ($done -lt $len) {
+            $want = [int][Math]::Min(160000, $len - $done)
+            $n = [AudioEngine.CoreAudio]::ReadSamples($From + $done, $buf, $want)
+            if ($n -le 0) { return $false }
+            [Buffer]::BlockCopy($buf, 0, $bytes, 0, $n * 2)
+            $fs.Write($bytes, 0, $n * 2)
+            $done += $n
+        }
+        $bw.Flush()
+        return $true
+    } finally { $fs.Dispose() }
+}
+
+# Writes the last N minutes (0 = whole recording) into the session folder and
+# puts the file on the clipboard as a file drop. Returns the toast text.
+function Copy-LiveAudio {
+    param([int]$Minutes = 0)
+    $dir = [string]$script:liveSessionDir
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { return 'Wala pang live recording' }
+    $total = [AudioEngine.CoreAudio]::RecordedSamples
+    if ($total -le 0) { return 'Wala pang audio' }
+    $from = if ($Minutes -le 0) { [long]0 } else { [Math]::Max([long]0, $total - [long]$Minutes * 60 * 16000) }
+    $stamp = Get-Date -Format 'HHmmss'
+    $name = if ($Minutes -le 0) { "audio_full_$stamp.wav" } else { "audio_last${Minutes}min_$stamp.wav" }
+    $path = Join-Path $dir $name
+    $prevCursor = [System.Windows.Forms.Cursor]::Current
+    try {
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        $ok = if (($total - $from) -le $script:CopyAudioSnapshotMaxSamples) { [AudioEngine.CoreAudio]::SnapshotRange($from, $total, $path) }
+              else { Write-WavStream -From $from -To $total -Path $path }
+        if (-not $ok) { return 'Hindi makopya ang audio' }
+        $list = New-Object System.Collections.Specialized.StringCollection
+        [void]$list.Add($path)
+        $data = New-Object System.Windows.Forms.DataObject
+        $data.SetFileDropList($list)
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
+        return 'Nakopya ang audio (' + $name + ')'
+    } catch {
+        if (Test-ClipboardBusy $_) { return 'Clipboard busy, subukan ulit' }
+        return 'Hindi makopya ang audio: ' + $_.Exception.Message
+    } finally { [System.Windows.Forms.Cursor]::Current = $prevCursor }
+}
+
+function Set-CopyMinutes {
+    param([int]$Minutes)
+    $script:Settings.CopyMinutes = $Minutes
+    $btnCopyAi.Text = Get-CopyButtonText $Minutes
+    $btnCopyAi.Invalidate()
+    Export-AppSettings
+}
+
+function Invoke-CopyForAi {
+    param([int]$Minutes)
+    Show-Toast (Copy-ForAi -Minutes $Minutes)
+}
+
 function Reset-LiveFeed {
     $script:feedPartialStart = -1; $script:feedPartialText = ''
     $script:feedLineCount = 0; $script:feedVersion = -1; $script:feedStatusClock = $null
@@ -4553,6 +4803,47 @@ $feedTimer.Interval = 150
 $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
 
 # ==============================================================================
+#  COPY FOR AI / COPY AUDIO / CTRL+ALT+C
+# ==============================================================================
+# Left-click on the main part copies with the last-used range; the arrow part
+# and right-click open the range menu. Choosing a range copies immediately.
+$script:copyArrowHit = $false
+$btnCopyAi.Add_MouseDown({
+    param($s, $e)
+    $script:copyArrowHit = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $e.X -ge ($s.Width - [int](34 * [Math]::Max(1.0, $script:UiScale))))
+})
+$btnCopyAi.Add_MouseUp({
+    param($s, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right -and $e.X -ge 0 -and $e.X -lt $s.Width -and $e.Y -ge 0 -and $e.Y -lt $s.Height) { $mnuCopyAi.Show($s, 0, $s.Height) }
+})
+$btnCopyAi.Add_Click({
+    if ($script:copyArrowHit) { $script:copyArrowHit = $false; $mnuCopyAi.Show($btnCopyAi, 0, $btnCopyAi.Height); return }
+    Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes)
+})
+foreach ($mi in $mnuCopyAi.Items) {
+    $mi.Add_Click({
+        param($s, $e)
+        $m = [int]$s.Tag
+        Set-CopyMinutes $m
+        Invoke-CopyForAi -Minutes $m
+    })
+}
+$btnCopyAudio.Add_Click({ Show-Toast (Copy-LiveAudio -Minutes ([int]$script:Settings.CopyMinutes)) })
+
+# Global hotkey: WM_HOTKEY is counted by a C# message-only window; this UI timer
+# polls it, so no script ever runs on the message path. It runs for the whole
+# app lifetime (the last session can be copied after Stop).
+$script:hotkeyWindow = $null
+$hotkeyTimer = New-Object System.Windows.Forms.Timer
+$hotkeyTimer.Interval = 150
+$hotkeyTimer.Add_Tick({
+    if ($script:uiBusy -or $null -eq $script:hotkeyWindow) { return }
+    try {
+        if ($script:hotkeyWindow.TakePresses() -gt 0) { Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes) }
+    } catch { }
+})
+
+# ==============================================================================
 #  RECORD BUTTON
 # ==============================================================================
 $btnRecord.Add_Click({
@@ -5071,7 +5362,8 @@ $form.Add_FormClosing({
         catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[warning] ' + $_.Exception.Message); return }
     }
     if ($script:fileBusy) { $script:cancelRequested = $true }
-    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop() } catch { }
+    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop() } catch { }
+    try { if ($null -ne $script:hotkeyWindow) { $script:hotkeyWindow.Dispose(); $script:hotkeyWindow = $null } } catch { }
     if ($null -ne $script:modelManagerProcess) { $script:modelManagerProcess.Dispose() }
     try { [AudioEngine.CoreAudio]::StopMonitor() } catch { }
     try { if ([AudioEngine.CoreAudio]::IsRecording) { [AudioEngine.CoreAudio]::StopRecording() } } catch { }
@@ -5110,6 +5402,14 @@ $form.Add_FormClosing({
 })
 
 $form.Add_Shown({ Update-AppLayout -ConstrainWindow })
+$form.Add_Shown({
+    try {
+        $script:hotkeyWindow = New-Object ScreenTools.HotkeyWindow
+        # MOD_ALT 1 | MOD_CONTROL 2, virtual key 'C'
+        if (-not $script:hotkeyWindow.Register(1, 3, 0x43)) { Show-Toast 'Ctrl+Alt+C ginagamit na ng ibang app' }
+    } catch { }
+    $hotkeyTimer.Start()
+})
 $form.ResumeLayout($true)
 Update-AppLayout -ConstrainWindow
 $form.Add_Resize({ Update-AppLayout })
