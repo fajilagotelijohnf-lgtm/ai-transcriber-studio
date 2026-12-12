@@ -2535,6 +2535,12 @@ function Import-AppSettings {
             $raw = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             foreach ($p in $raw.PSObject.Properties) {
                 if (-not $script:Settings.ContainsKey($p.Name)) { continue }
+                if ($p.Name -eq 'Language') {
+                    # The old combo saved item text; anything that is not a current code is auto.
+                    $code = if ($p.Value -is [string]) { $p.Value.Trim().ToLowerInvariant() } else { '' }
+                    $script:Settings.Language = if (@('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko') -contains $code) { $code } else { 'auto' }
+                    continue
+                }
                 $expected = $script:Settings[$p.Name]
                 if ($expected -is [bool] -and $p.Value -isnot [bool]) { continue }
                 if ($expected -is [string] -and ($p.Value -isnot [string] -or $p.Value.Length -gt 32768)) { continue }
@@ -2549,7 +2555,7 @@ function Export-AppSettings {
     $temp = $SettingsPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     try {
         [IO.File]::WriteAllText($temp, ([pscustomobject]$script:Settings | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($true)))
-        if ([IO.File]::Exists($SettingsPath)) { [IO.File]::Replace($temp, $SettingsPath, $null) }
+        if ([IO.File]::Exists($SettingsPath)) { [IO.File]::Replace($temp, $SettingsPath, [NullString]::Value) }   # a plain $null becomes '' and throws
         else { [IO.File]::Move($temp, $SettingsPath) }
     } catch { }
     finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
@@ -3294,7 +3300,8 @@ $cardRec.Controls.Add($cmbFinalModel)
 
 $cardRec.Controls.Add((New-FieldLabel 'Language' (20 + ($colW + 12) * 2) 58))
 $cmbLang = New-AppCombo -X (20 + ($colW + 12) * 2) -Y 76 -W $colW
-[void]$cmbLang.Items.AddRange(@('Auto detect', 'English', 'Filipino / Tagalog', 'Spanish', 'Japanese', 'Chinese', 'Korean'))
+$script:LangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')   # same order as the items
+[void]$cmbLang.Items.AddRange(@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))
 $cmbLang.SelectedIndex = 0
 $cardRec.Controls.Add($cmbLang)
 
@@ -3573,6 +3580,7 @@ function Remove-FeedPartial {
 
 function Get-LangCode($Combo) {
     switch ("$($Combo.SelectedItem)") {
+        'Taglish (Tagalog + English)' { 'taglish' }
         'English'            { 'en' }
         'Filipino / Tagalog' { 'tl' }
         'Spanish'            { 'es' }
@@ -3591,10 +3599,20 @@ function Get-SelectedModel($Combo) {
 }
 
 # English-only models cannot auto-detect; asking them to would degrade output.
+# whisper-cli has no Taglish mode: it is Tagalog (tl) there.
 function Resolve-Language {
     param($Model, [string]$Requested)
     if ($null -ne $Model -and $Model.IsEnglishOnly) { return 'en' }
+    if ($Requested -eq 'taglish') { return 'tl' }
     return $Requested
+}
+
+# The language whisper-cli gets for the final pass and the fallback chunks:
+# the language the live session locked, else the one selected in the combo.
+function Get-FinalPassLanguage {
+    param($Model, [string]$Locked, [string]$Selected)
+    $requested = if (-not [string]::IsNullOrWhiteSpace($Locked)) { $Locked } else { $Selected }
+    return (Resolve-Language -Model $Model -Requested $requested)
 }
 
 function Build-WhisperArgs {
@@ -3682,6 +3700,21 @@ function Get-LiveLanguageLabel {
     if ($Mode -eq 'taglish') { return 'Taglish (tl)' }
     $name = if ($names.ContainsKey($Mode)) { $names[$Mode] } else { $Mode }
     return "$name ($Mode)"
+}
+
+# $cmbLang changed: push it to the live engine (server mode), or to the chunk path (fallback).
+function Update-LiveLanguage {
+    $mode = Get-LiveLanguageMode -Model $script:liveModel -Language (Get-LangCode $cmbLang)
+    $t = $script:liveTranscriber
+    if ($null -ne $t) {
+        try { $t.SetLanguageMode($mode) } catch { }
+        return
+    }
+    if ($script:liveEngine -eq 'fallback') {
+        # The user's choice replaces the language locked before the fallback.
+        $script:liveLockedLanguage = $null
+    }
+    $script:liveLanguageMode = $mode
 }
 
 function Get-LiveModelName {
@@ -4133,9 +4166,15 @@ function Format-Transcript {
         }
     }
     $avg = if ($totalTokens -gt 0) { [Math]::Round($confSum / $totalTokens, 3) } else { 0 }
+    # whisper.cpp reports the language it detected (or was told) in result.language.
+    $detected = ''
+    if ($json.PSObject.Properties.Name -contains 'result' -and $null -ne $json.result -and $json.result.PSObject.Properties.Name -contains 'language') {
+        $detected = ([string]$json.result.language).Trim()
+    }
     return [pscustomobject]@{
         Lines = $lines; LowConfidence = $lowConf; Corrected = $corrected
         AvgConfidence = $avg; TokenCount = $totalTokens
+        Language = $detected
         Header = $Header
     }
 }
@@ -4330,6 +4369,8 @@ function Update-ModelCombos {
     Pick $cmbLiveModel  ([string]$script:Settings.LiveModel)  2
     Pick $cmbFinalModel ([string]$script:Settings.FinalModel) 3
     Pick $cmbModel      ([string]$script:Settings.FileModel)  3
+    $langIndex = [Array]::IndexOf($script:LangCodes, ([string]$script:Settings.Language))
+    $cmbLang.SelectedIndex = if ($langIndex -ge 0) { $langIndex } else { 0 }
 }
 
 # ==============================================================================
@@ -4481,8 +4522,7 @@ $liveTimer.Add_Tick({
         $script:chunkStartSample = [long][Math]::Max(0, [AudioEngine.CoreAudio]::RecordedSamples - $chunkSamples)
         $script:chunkBase = Join-Path $script:tempDir ('ats_live_' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
         # Use the language the server engine locked before it fell back, not per-chunk auto.
-        $requested = if ($script:liveLockedLanguage) { $script:liveLockedLanguage } else { Get-LangCode $cmbLang }
-        $lang = Resolve-Language -Model $model -Requested $requested
+        $lang = Get-FinalPassLanguage -Model $model -Locked $script:liveLockedLanguage -Selected (Get-LangCode $cmbLang)
         $script:chunkLang = $lang
         $args = Build-WhisperArgs -ModelPath $model.Path -AudioPath $chunk -OutBase $script:chunkBase `
                                   -Lang $lang -Prompt $txtLiveKeywords.Text -Threads $script:Threads -Realtime
@@ -4618,6 +4658,12 @@ $btnRecord.Add_Click({
     # engine commits the open utterance, drains its queue with the still-running
     # server for up to 10 s, and then the server is killed.
     $liveDrained = $true
+    # Remember what the live session locked: Stop-LiveEngine disposes the transcriber.
+    $finalLocked = $script:liveLockedLanguage
+    if ($null -ne $script:liveTranscriber) { try { $l = $script:liveTranscriber.LockedLanguage; if ($l) { $finalLocked = [string]$l } } catch { } }
+    $liveLabel = ''
+    if ($null -ne $script:liveStore) { try { $liveLabel = [string]$script:liveStore.Info.LanguageLabel } catch { } }
+    if ($null -ne $script:liveTranscriber) { try { $liveLabel = [string]$script:liveTranscriber.LanguageLabel } catch { } }
     try { $liveDrained = [bool](Stop-LiveEngine -DrainMs 10000) }
     catch { $liveDrained = $false; Add-Line $txtLiveFeed "[warning] Live engine: $($_.Exception.Message)" }
     try { Update-LiveFeed -Force } catch { }
@@ -4684,7 +4730,7 @@ $btnRecord.Add_Click({
                 if($script:cancelRequested){throw 'Cancelled by user.'}
                 $finalJob = New-OutputJob -Directory ([IO.Path]::GetDirectoryName($script:masterWav)) -BaseName ([IO.Path]::GetFileNameWithoutExtension($script:masterWav))
                 $outBase = $finalJob.OutBase
-                $lang = Resolve-Language -Model $model -Requested (Get-LangCode $cmbLang)
+                $lang = Get-FinalPassLanguage -Model $model -Locked $finalLocked -Selected (Get-LangCode $cmbLang)
                 $args = Build-WhisperArgs -ModelPath $model.Path -AudioPath $prepared -OutBase $outBase `
                                           -Lang $lang -Prompt $txtLiveKeywords.Text -Threads $script:Threads -ShowProgress
 
@@ -4712,6 +4758,10 @@ $btnRecord.Add_Click({
                         "Language      : $lang"
                     )
                     $res = Format-Transcript -JsonPath $jsonPath -Vocabulary $vocab -Header $header
+                    if ($liveLabel) {
+                        $shown = if ($res.Language) { $res.Language } else { $lang }
+                        $res.Header = @($res.Header | ForEach-Object { if ($_ -like 'Language      :*') { "Language      : $shown (live: $liveLabel)" } else { $_ } })
+                    }
                     $txtPath = $outBase + '_Transcript.txt'
                     Save-Transcript -Result $res -Path $txtPath
                     $finalTranscriptPath = $txtPath
@@ -4961,6 +5011,7 @@ $btnRefreshDev.Add_Click({ Update-DeviceLists; Sync-MicMonitor })
 $chkMic.Add_CheckedChanged({ Sync-MicMonitor })
 $chkSys.Add_CheckedChanged({ })
 $cmbInputDev.Add_SelectedIndexChanged({ Sync-MicMonitor })
+$cmbLang.Add_SelectedIndexChanged({ if ($script:recordingSessionActive) { Update-LiveLanguage } })
 
 # ==============================================================================
 #  ERROR HANDLING
@@ -5044,6 +5095,7 @@ $form.Add_FormClosing({
         $m = Get-SelectedModel $cmbLiveModel;  if ($m) { $script:Settings.LiveModel = $m.File }
         $m = Get-SelectedModel $cmbFinalModel; if ($m) { $script:Settings.FinalModel = $m.File }
         $m = Get-SelectedModel $cmbModel;      if ($m) { $script:Settings.FileModel = $m.File }
+        $script:Settings.Language       = Get-LangCode $cmbLang
         $script:Settings.SaveFolder     = $txtLiveDest.Text
         $script:Settings.Vocabulary     = $txtLiveKeywords.Text
         $script:Settings.FileVocabulary = $txtContext.Text

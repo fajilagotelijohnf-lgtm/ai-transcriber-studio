@@ -46,6 +46,8 @@ function Assert-RecordingSmoke([bool]$Condition,[string]$Message) { if (-not $Co
         Copy-Item -LiteralPath (Join-Path $ResultDir 'jfk.wav') -Destination $master
         $masterHash=(Get-FileHash -LiteralPath $master -Algorithm SHA256).Hash
         $script:masterWav=$master
+        # Never rewrite the owner's real current-session.json from a smoke run.
+        $script:LivePointerPath=Join-Path $ResultDir 'current-session.json'
         # New app versions already own a private session directory. Legacy
         # reproduction versions used the shared temp root, so isolate those.
         if ((Split-Path -Leaf $script:tempDir) -notlike 'AITranscriber-*') {

@@ -75,7 +75,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -384,5 +384,28 @@ Check 'record handler wires the engine in spec 5.3 order' {
 }
 
 $form.Dispose()
+Check 'language combo offers the eight modes and file combo is unchanged' {
+ $src=$source
+ Require ($src.Contains("@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean')")) 'live language items wrong'
+ Require ($src.Contains("$cmbLang.Add_SelectedIndexChanged(")) 'combo change not wired'
+ Require ($src.Contains("$script:LangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')")) 'LangCodes not defined in item order'
+ Require ($src.Contains('$script:Settings.Language       = Get-LangCode $cmbLang')) 'language not saved on close'
+}
+Check 'changing the language combo drives the live transcriber, else the fallback path' {
+ $cmbLang=New-Object Windows.Forms.ComboBox;[void]$cmbLang.Items.AddRange(@('Auto detect (lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English'))
+ $script:modeCalls=New-Object Collections.ArrayList
+ $fake=New-Object psobject;$fake|Add-Member ScriptMethod SetLanguageMode {param($m)[void]$script:modeCalls.Add($m)}
+ $script:liveModel=$model;$script:liveTranscriber=$fake;$script:liveEngine='server'
+ $cmbLang.SelectedIndex=1;Update-LiveLanguage
+ $cmbLang.SelectedIndex=3;Update-LiveLanguage
+ Require (($script:modeCalls -join ',') -eq 'taglish,en') "calls: $($script:modeCalls -join ',')"
+ $script:modeCalls.Clear();$script:liveTranscriber=$null;$script:liveEngine='fallback';$script:liveLockedLanguage='tl'
+ $cmbLang.SelectedIndex=3;Update-LiveLanguage
+ Require ($script:modeCalls.Count -eq 0) 'SetLanguageMode called without a transcriber'
+ Require ($null -eq $script:liveLockedLanguage) 'fallback kept the old lock'
+ Require ((Get-FinalPassLanguage -Model $model -Locked $script:liveLockedLanguage -Selected (Get-LangCode $cmbLang)) -eq 'en') 'chunk path language not updated'
+ $script:liveLockedLanguage=$null
+}
+
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"
 if($script:fail){exit 1}
