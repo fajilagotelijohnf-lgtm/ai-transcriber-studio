@@ -136,13 +136,15 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     }
                 }
                 Check-Layout ($sizeLabel + ' snapshot row fits the Audio Sources card and the cards stack without overlap') {
-                    foreach ($c in @($chkSnap,$cmbSnapTarget)) {
+                    foreach ($c in @($chkSnap,$cmbSnapTarget,$chkScreenRec)) {
                         Require-Layout ($c.Parent -eq $cardSrc) 'Snapshot control is not inside the Audio Sources card'
                         Require-Layout ($c.Top -ge $lblSrcHint.Bottom) 'Snapshot control overlaps the sources hint'
                         Require-Layout ($c.Bottom -le $cardSrc.ClientSize.Height) 'Snapshot control extends below its card'
                     }
                     Require-Layout ($cmbSnapTarget.Left -ge $chkSnap.Right) 'Snapshot target overlaps its checkbox'
-                    Require-Layout ($cmbSnapTarget.Right -le $cardSrc.ClientSize.Width - [Math]::Floor(16 * $scale)) 'Snapshot target is clipped by the card edge'
+                    Require-Layout ($chkScreenRec.Left -ge $cmbSnapTarget.Right) ('Screen recording checkbox overlaps the snapshot target: ' + $chkScreenRec.Bounds + ' vs ' + $cmbSnapTarget.Bounds + ' in ' + $cardSrc.ClientSize)
+                    Require-Layout ($chkScreenRec.Right -le $cardSrc.ClientSize.Width - [Math]::Floor(16 * $scale)) 'Screen recording checkbox is clipped by the card edge'
+                    Require-Layout ($cmbSnapTarget.Width -ge [Math]::Floor(240 * $scale)) ('Snapshot target too narrow: ' + $cmbSnapTarget.Width)
                     Require-Layout ($cardRec.Top -ge $cardSrc.Bottom) 'Recognition card overlaps Audio Sources'
                     Require-Layout ($cardFeed.Top -ge $cardRec.Bottom) 'Feed card overlaps Recognition'
                 }

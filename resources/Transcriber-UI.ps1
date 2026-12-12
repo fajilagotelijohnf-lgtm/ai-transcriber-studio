@@ -120,8 +120,40 @@ namespace AudioEngine
         volatile bool _outputClosed=true, _errorClosed=true;
 
         public string Error = "";
+        StreamWriter _in;
+        readonly object _inLock = new object();
 
         public bool Start(string exe, string args, string workDir, bool redirect)
+        {
+            return StartCore(exe, args, workDir, redirect, false);
+        }
+
+        // Like Start(..., true), plus a redirected stdin for WriteInput (FFmpeg's 'q').
+        public bool StartWithInput(string exe, string args, string workDir)
+        {
+            return StartCore(exe, args, workDir, true, true);
+        }
+
+        // Writes to the child's stdin. False when stdin was not redirected, the
+        // child has exited or the pipe is closed. Never blocks on a full pipe for
+        // the few bytes it is used for.
+        public bool WriteInput(string text)
+        {
+            lock (_inLock)
+            {
+                if (_in == null || _p == null) return false;
+                try
+                {
+                    if (_p.HasExited) return false;
+                    _in.Write(text);
+                    _in.Flush();
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
+        bool StartCore(string exe, string args, string workDir, bool redirect, bool input)
         {
             try
             {
@@ -138,6 +170,7 @@ namespace AudioEngine
                     psi.StandardOutputEncoding = Encoding.UTF8;
                     psi.StandardErrorEncoding = Encoding.UTF8;
                 }
+                if (input) psi.RedirectStandardInput = true;
                 _p = new Process();
                 _p.StartInfo = psi;
                 if (redirect)
@@ -150,6 +183,7 @@ namespace AudioEngine
                 }
                 if (!_p.Start()) { Error = "Process failed to start."; return false; }
                 if (redirect) { _p.BeginOutputReadLine(); _p.BeginErrorReadLine(); }
+                if (input) { lock (_inLock) { _in = _p.StandardInput; _in.AutoFlush = true; } }
                 _started = true;
                 return true;
             }
@@ -198,8 +232,94 @@ namespace AudioEngine
 
         public void Dispose()
         {
+            lock (_inLock) { try { if (_in != null) _in.Dispose(); } catch { } _in = null; }
             try { if (_p != null) _p.Dispose(); } catch { }
             _p = null;
+        }
+    }
+
+    // Finds the first FFmpeg argument line that exits 0 (the screen encoder
+    // probe). Runs on its own background thread; the UI polls IsDone from a
+    // WinForms timer, tests call Wait.
+    public sealed class EncoderProbe
+    {
+        readonly string _exe;
+        readonly string[] _args;
+        readonly int _timeoutMs;
+        readonly StringBuilder _log = new StringBuilder();
+        Thread _thread;
+        volatile bool _done;
+        volatile bool _cancel;
+        volatile int _result = -1;
+        ProcRunner _current;
+
+        public EncoderProbe(string exe, string[] argLines, int timeoutMs)
+        {
+            _exe = exe;
+            _args = argLines ?? new string[0];
+            _timeoutMs = timeoutMs > 0 ? timeoutMs : 10000;
+        }
+
+        public bool IsDone { get { return _done; } }
+        public int Result { get { return _result; } }   // index into the argument lines, -1 = none worked
+        public string Log { get { lock (_log) { return _log.ToString(); } } }
+
+        public void Start()
+        {
+            if (_thread != null) return;
+            _thread = new Thread(Run);
+            _thread.IsBackground = true;
+            _thread.Name = "EncoderProbe";
+            _thread.Start();
+        }
+
+        public bool Wait(int ms)
+        {
+            Thread t = _thread;
+            return t == null || t.Join(ms);
+        }
+
+        public void Cancel()
+        {
+            _cancel = true;
+            ProcRunner r = _current;
+            if (r != null) r.Kill();
+        }
+
+        void Note(string s) { lock (_log) { if (_log.Length < 16384) _log.AppendLine(s); } }
+
+        void Run()
+        {
+            try
+            {
+                for (int i = 0; i < _args.Length && !_cancel; i++)
+                {
+                    if (RunOne(_args[i])) { _result = i; return; }
+                }
+            }
+            catch (Exception ex) { Note(ex.Message); }
+            finally { _done = true; }
+        }
+
+        bool RunOne(string args)
+        {
+            var r = new ProcRunner();
+            _current = r;
+            try
+            {
+                if (!r.Start(_exe, args, null, true)) { Note("start: " + r.Error); return false; }
+                var sw = Stopwatch.StartNew();
+                while (!r.HasExited)
+                {
+                    if (_cancel || sw.ElapsedMilliseconds > _timeoutMs) { r.Kill(); Note("timed out: " + args); return false; }
+                    Thread.Sleep(15);
+                }
+                int code = r.ExitCode;
+                string err = r.DrainError().Trim();
+                Note(args + " -> exit " + code + (err.Length > 0 ? ": " + (err.Length > 400 ? err.Substring(0, 400) : err) : ""));
+                return code == 0;
+            }
+            finally { _current = null; r.Dispose(); }
         }
     }
 
@@ -2867,6 +2987,114 @@ namespace ScreenTools
             return EscapeFilterValue(EscapeFilterValue(re.ToString()));
         }
     }
+
+    // DXGI output enumeration for FFmpeg ddagrab. ddagrab's output_idx is the
+    // index passed to IDXGIAdapter::EnumOutputs on the adapter of its D3D11
+    // device, and with no device given FFmpeg creates that device on the
+    // default adapter (EnumAdapters index 0). Neither Screen.AllScreens nor
+    // EnumDisplayDevices promise that order, so a monitor is matched by its GDI
+    // device name (\\.\DISPLAYn), which DXGI_OUTPUT_DESC.DeviceName reports too.
+    // Raw vtable calls keep this free of COM interface declarations.
+    public static class DxgiOutputs
+    {
+        [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct OutputDesc
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            public int Left, Top, Right, Bottom;
+            public int AttachedToDesktop;
+            public int Rotation;
+            public IntPtr Monitor;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumFn(IntPtr self, uint index, out IntPtr item);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int DescFn(IntPtr self, out OutputDesc desc);
+
+        // IUnknown (3) + IDXGIObject (4): IDXGIFactory::EnumAdapters, IDXGIAdapter::EnumOutputs and IDXGIOutput::GetDesc are all slot 7.
+        const int Slot = 7;
+        static readonly Guid IID_IDXGIFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+
+        static T Method<T>(IntPtr obj) where T : class
+        {
+            IntPtr vtbl = Marshal.ReadIntPtr(obj);
+            IntPtr fn = Marshal.ReadIntPtr(vtbl, Slot * IntPtr.Size);
+            return (T)(object)Marshal.GetDelegateForFunctionPointer(fn, typeof(T));
+        }
+
+        // Every output as (adapter, output, device name), in DXGI order.
+        static List3 Enumerate()
+        {
+            var result = new List3();
+            Guid iid = IID_IDXGIFactory1;
+            IntPtr factory;
+            if (CreateDXGIFactory1(ref iid, out factory) < 0 || factory == IntPtr.Zero) return result;
+            try
+            {
+                EnumFn enumAdapters = Method<EnumFn>(factory);
+                for (uint a = 0; a < 16; a++)
+                {
+                    IntPtr adapter;
+                    if (enumAdapters(factory, a, out adapter) < 0 || adapter == IntPtr.Zero) break;
+                    try
+                    {
+                        EnumFn enumOutputs = Method<EnumFn>(adapter);
+                        for (uint o = 0; o < 32; o++)
+                        {
+                            IntPtr output;
+                            if (enumOutputs(adapter, o, out output) < 0 || output == IntPtr.Zero) break;
+                            try
+                            {
+                                OutputDesc d;
+                                if (Method<DescFn>(output)(output, out d) >= 0) result.Add((int)a, (int)o, d.DeviceName ?? "");
+                            }
+                            finally { Marshal.Release(output); }
+                        }
+                    }
+                    finally { Marshal.Release(adapter); }
+                }
+            }
+            catch { }
+            finally { Marshal.Release(factory); }
+            return result;
+        }
+
+        sealed class List3
+        {
+            public readonly System.Collections.Generic.List<int> Adapters = new System.Collections.Generic.List<int>();
+            public readonly System.Collections.Generic.List<int> Outputs = new System.Collections.Generic.List<int>();
+            public readonly System.Collections.Generic.List<string> Names = new System.Collections.Generic.List<string>();
+            public void Add(int a, int o, string n) { Adapters.Add(a); Outputs.Add(o); Names.Add(n); }
+        }
+
+        // The output index of the monitor with this GDI device name (Screen.DeviceName)
+        // on its adapter, or -1 when no DXGI output has that name.
+        public static int FindOutput(string deviceName, out int adapter)
+        {
+            adapter = -1;
+            if (string.IsNullOrEmpty(deviceName)) return -1;
+            List3 all = Enumerate();
+            for (int i = 0; i < all.Names.Count; i++)
+            {
+                if (string.Equals(all.Names[i], deviceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    adapter = all.Adapters[i];
+                    return all.Outputs[i];
+                }
+            }
+            return -1;
+        }
+
+        // "adapter/output name" for each output, for logs.
+        public static string[] List()
+        {
+            List3 all = Enumerate();
+            string[] s = new string[all.Names.Count];
+            for (int i = 0; i < s.Length; i++) s[i] = all.Adapters[i] + "/" + all.Outputs[i] + " " + all.Names[i];
+            return s;
+        }
+    }
 }
 '@
 }
@@ -2882,6 +3110,7 @@ $script:Settings = @{
     FileVocabulary = ''; SystemGain = 100; MicGain = 100
     CopyMinutes = 5   # Copy for AI range: 0 = whole meeting
     UseSnapshots = $true; SnapshotTarget = 'monitor:0'   # monitor:<n> or window:<exe>|<title>
+    RecordScreen = $false   # spec 5.8: optional low-fps screen recording, off by default
 }
 
 function Import-AppSettings {
@@ -3669,11 +3898,20 @@ $cardSrc.Controls.Add($lblSrcHint)
 # Snapshots: one row under the audio sources. The target list is filled when the form is shown.
 $chkSnap = New-AppCheck -Text 'Snapshots' -X 20 -Y 280 -Checked ($script:Settings['UseSnapshots'] -ne $false)
 $cardSrc.Controls.Add($chkSnap)
-$cmbSnapTarget = New-AppCombo -X 140 -Y 278 -W ($CardW - 165)
+# Screen recording (spec 5.8, off by default) uses the same target as Snapshots,
+# so it sits at the right end of the same row. Fixed size from the measured
+# text: an auto-sized, right-anchored checkbox would grow to the left later.
+$chkScreenRec = New-AppCheck -Text 'I-record din ang screen (.mp4)' -X 0 -Y 280 -Checked ($script:Settings['RecordScreen'] -eq $true)
+$chkScreenRec.AutoSize = $false
+$chkScreenRec.Size = [System.Drawing.Size]::new($chkScreenRec.PreferredSize.Width + 4, 22)
+$chkScreenRec.Location = [System.Drawing.Point]::new($CardW - 25 - $chkScreenRec.Width, 280)
+$chkScreenRec.Anchor = 'Top,Right'
+$cmbSnapTarget = New-AppCombo -X 140 -Y 278 -W ($chkScreenRec.Left - 16 - 140)
 $cmbSnapTarget.Anchor = 'Top,Left,Right'
 [void]$cmbSnapTarget.Items.Add('Main monitor')
 $cmbSnapTarget.SelectedIndex = 0
 $cardSrc.Controls.Add($cmbSnapTarget)
+$cardSrc.Controls.Add($chkScreenRec)
 
 # ------------------------------------------------------------- recognition --
 $cardRec = New-Card -X 0 -Y 324 -W $CardW -H 224 -Title 'Recognition'
@@ -4599,6 +4837,376 @@ function Invoke-CopyForAi {
 }
 
 # ==============================================================================
+#  SCREEN RECORDING
+# ==============================================================================
+# Optional (spec 5.8, off by default). FFmpeg records the snapshot target at
+# 5 fps into Recording_<stamp>_screen.mkv (an mkv survives a crash). Nothing
+# here waits on the UI thread: the encoder probe runs on a C# thread and every
+# ffmpeg is launched and then polled by $screenTimer. At Stop, 'q' goes to
+# ffmpeg's stdin (killed after 5 s), in parallel with the live drain. Once the
+# final transcript is done the mkv is joined with the master WAV into
+# Recording_<stamp>.mp4, and the mkv is deleted only when that worked.
+# Low-delay settings (no B-frames, no queue) hand each frame to the muxer at once.
+$script:ScreenEncoders = @(
+    @{ Name = 'h264_qsv';   Args = '-c:v h264_qsv -preset veryfast -global_quality 30 -async_depth 1 -bf 0' }
+    @{ Name = 'h264_nvenc'; Args = '-c:v h264_nvenc -preset p1 -rc vbr -cq 32 -b:v 0 -zerolatency 1 -bf 0 -pix_fmt yuv420p' }
+    @{ Name = 'h264_amf';   Args = '-c:v h264_amf -quality speed -rc cqp -qp_i 30 -qp_p 30 -latency 1 -bf 0 -pix_fmt yuv420p' }
+    @{ Name = 'h264_mf';    Args = '-c:v h264_mf -b:v 1500k -pix_fmt nv12' }
+    @{ Name = 'libx264';    Args = '-c:v libx264 -preset ultrafast -tune zerolatency -crf 30 -pix_fmt yuv420p' }
+)
+$script:ScreenGop = '-g 50'   # a key frame every 10 s at 5 fps keeps a cut-off mkv seekable
+# One cluster per frame, flushed: by default the mkv muxer holds a whole cluster
+# in memory, so a crash or a kill lost everything (measured: 0 bytes after 4 s).
+# gfxcapture only delivers a frame when the window changes, and ffmpeg honours
+# 'q' only after the next frame, so a static window ends in the 5 s kill.
+$script:ScreenMkvOptions = '-flush_packets 1 -cluster_size_limit 1 -cluster_time_limit 0'
+$script:screenEncoder = $null  # $null = not probed yet; '' = nothing worked (cached for this app run)
+$script:screenProbe = $null
+$script:screenJobs = New-Object System.Collections.ArrayList
+$script:screenRec = $null       # the job of the running recording
+$script:screenSlowHintShown = $false
+$script:screenArgsNote = ''
+
+# The ffmpeg bundled next to the app wins over one on PATH (as for snapshots).
+function Get-ScreenFfmpeg {
+    $bundled = Join-Path $WhisperDir 'ffmpeg.exe'
+    if ([IO.File]::Exists($bundled)) { return $bundled }
+    return $script:FfmpegPath
+}
+
+function Get-ScreenNoEncoderText { return ('Walang gumaganang video encoder ' + [char]0x2014 + ' audio lang ang nire-record') }
+
+# One argument line per encoder, in the Global Constraints order: 0.1 s of black to the null muxer.
+function New-ScreenEncoderProbe {
+    param([string]$Ffmpeg)
+    $lines = [string[]]@($script:ScreenEncoders | ForEach-Object {
+        '-hide_banner -nostdin -loglevel error -f lavfi -i color=c=black:s=320x240:d=0.1 ' + $_.Args + ' ' + $script:ScreenGop + ' -f null -'
+    })
+    return [AudioEngine.EncoderProbe]::new($Ffmpeg, $lines, 15000)
+}
+
+function Complete-ScreenEncoderProbe {
+    param($Probe)
+    $i = [int]$Probe.Result
+    $script:screenEncoder = if ($i -ge 0 -and $i -lt $script:ScreenEncoders.Count) { [string]$script:ScreenEncoders[$i].Name } else { '' }
+    return $script:screenEncoder
+}
+
+# Blocking form (tests, scripts). The UI starts the same probe and polls it instead.
+function Get-ScreenEncoder {
+    if ($null -ne $script:screenEncoder) { return $script:screenEncoder }
+    $ff = Get-ScreenFfmpeg
+    if (-not $ff) { return '' }
+    $p = $script:screenProbe
+    if ($null -eq $p) { $p = New-ScreenEncoderProbe $ff; $p.Start() }
+    [void]$p.Wait(120000)
+    $script:screenProbe = $null
+    return (Complete-ScreenEncoderProbe $p)
+}
+
+# ddagrab's output_idx for a Screen.AllScreens index (ruling 21): the DXGI
+# output with the same device name on adapter 0, else 0 with a note to log.
+function Resolve-DdaOutput {
+    param([int]$ScreenIndex)
+    $screens = [System.Windows.Forms.Screen]::AllScreens
+    if ($ScreenIndex -lt 0 -or $ScreenIndex -ge $screens.Count) {
+        return [pscustomobject]@{ Index = 0; Note = ('Screen recording: monitor {0} not found; using ddagrab output_idx=0.' -f $ScreenIndex) }
+    }
+    $name = [string]$screens[$ScreenIndex].DeviceName
+    $adapter = -1; $idx = -1
+    try { $idx = [ScreenTools.DxgiOutputs]::FindOutput($name, [ref]$adapter) } catch { $idx = -1 }
+    if ($idx -ge 0 -and $adapter -eq 0) { return [pscustomobject]@{ Index = $idx; Note = '' } }
+    $why = if ($idx -lt 0) { 'is not a DXGI output' } else { 'is on graphics adapter {0} (ddagrab uses adapter 0)' -f $adapter }
+    return [pscustomobject]@{ Index = 0; Note = ('Screen recording: {0} {1}; using ddagrab output_idx=0.' -f $name, $why) }
+}
+
+function Get-ScreenRecordArgs {
+    param($Target, [string]$Encoder, [string]$OutPath)
+    $enc = $script:ScreenEncoders | Where-Object { $_.Name -eq $Encoder } | Select-Object -First 1
+    if ($null -eq $enc) { throw ('Unknown screen encoder: ' + $Encoder) }
+    $script:screenArgsNote = ''
+    if ($Target.Kind -eq 'window') {
+        $graph = 'gfxcapture=window_title=' + [ScreenTools.ScreenCapture]::GfxWindowTitleArg([string]$Target.Title) + ':max_framerate=5,hwdownload,format=bgra'
+    } else {
+        $dda = Resolve-DdaOutput -ScreenIndex ([int]$Target.Index)
+        $script:screenArgsNote = [string]$dda.Note
+        $graph = 'ddagrab=output_idx=' + $dda.Index + ':framerate=5,hwdownload,format=bgra'
+    }
+    # Wall-clock packet times make ffmpeg print the first frame's capture time as
+    # "start:" (the audio offset). stdin stays open for 'q'. The even crop keeps
+    # 4:2:0 encoders working with odd window sizes.
+    return ('-hide_banner -nostats -y -use_wallclock_as_timestamps 1 -f lavfi -i "' + $graph + '" -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" ' +
+            $enc.Args + ' ' + $script:ScreenGop + ' -an ' + $script:ScreenMkvOptions + ' "' + $OutPath + '"')
+}
+
+# The input's "start:" in seconds since 1970 (wall clock) as a UTC DateTime, else $null.
+function Get-ScreenStartUtc {
+    param([string]$Text)
+    $m = [regex]::Match([string]$Text, 'Duration: [^,\r\n]*, start: (\d+)(?:\.(\d+))?')
+    if (-not $m.Success) { return $null }
+    $whole = [long]$m.Groups[1].Value
+    if ($whole -lt 1000000000) { return $null }   # not a wall-clock time
+    $ticks = $whole * 10000000
+    if ($m.Groups[2].Success) { $ticks += [long](($m.Groups[2].Value + '0000000').Substring(0, 7)) }
+    return (New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).AddTicks($ticks)
+}
+
+# Starts the mux and returns its runner (never waits). OffsetSeconds = screen
+# start - audio start: the audio is shifted by its negative, so the sound heard
+# at the first video frame plays at t=0 (FFmpeg drops audio before 0; a
+# negative offset, screen first, starts the audio later).
+function Join-ScreenAndAudio {
+    param([string]$Video, [string]$Audio, [double]$OffsetSeconds, [string]$OutPath)
+    $ff = Get-ScreenFfmpeg
+    if (-not $ff) { throw 'FFmpeg not found' }
+    $its = (-$OffsetSeconds).ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)
+    $argLine = '-hide_banner -nostdin -nostats -loglevel error -y -protocol_whitelist file,pipe -i "' + $Video + '" ' +
+               '-protocol_whitelist file,pipe -itsoffset ' + $its + ' -i "' + $Audio + '" ' +
+               '-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 64k -movflags +faststart -f mp4 "' + $OutPath + '"'
+    $r = New-Object AudioEngine.ProcRunner
+    if (-not $r.Start($ff, $argLine, [IO.Path]::GetDirectoryName($OutPath), $true)) { $e = $r.Error; $r.Dispose(); throw ('Could not start ffmpeg: ' + $e) }
+    return $r
+}
+
+function New-ScreenJob {
+    param($Target, [string]$Dest, [string]$Stamp, [string]$Wav, [DateTime]$AudioStartUtc)
+    $label = if ($Target.Short) { [string]$Target.Short } else { 'Main monitor' }
+    return @{
+        State = 'new'; Target = $Target; Label = $label; Wav = $Wav; AudioStartUtc = $AudioStartUtc
+        Mkv = (Join-Path $Dest ('Recording_' + $Stamp + '_screen.mkv'))
+        Mp4 = (Join-Path $Dest ('Recording_' + $Stamp + '.mp4'))
+        Part = (Join-Path $Dest ('Recording_' + $Stamp + '.mp4.part'))
+        Runner = $null; Mux = $null; LaunchUtc = [DateTime]::MinValue; StartUtc = $null
+        StopClock = $null; Killed = $false; ExitCode = $null; Log = ''; Offset = 0.0
+    }
+}
+
+function Remove-ScreenJob {
+    param($Job)
+    [void]$script:screenJobs.Remove($Job)
+    if ($script:screenRec -eq $Job) { $script:screenRec = $null }
+    if ($null -ne $Job.Runner) { try { $Job.Runner.Kill(); $Job.Runner.Dispose() } catch { }; $Job.Runner = $null }
+    if ($null -ne $Job.Mux) { try { $Job.Mux.Kill(); $Job.Mux.Dispose() } catch { }; $Job.Mux = $null }
+}
+
+function Get-ScreenLogTail {
+    param($Job)
+    $lines = @(([string]$Job.Log -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 3)
+    return ($lines -join ' / ')
+}
+
+# Moves ffmpeg's stderr into the job and reads the wall-clock start once.
+function Read-ScreenLog {
+    param($Job)
+    if ($null -eq $Job.Runner) { return }
+    $e = $Job.Runner.DrainError()
+    if (-not $e) { return }
+    $text = [string]$Job.Log + $e
+    if ($null -eq $Job.StartUtc) { $t = Get-ScreenStartUtc $text; if ($null -ne $t) { $Job.StartUtc = $t } }
+    if ($text.Length -gt 8000) { $text = $text.Substring($text.Length - 8000) }
+    $Job.Log = $text
+}
+
+# Record start: called after audio capture started. Returns at once; a first
+# use starts the encoder probe and the capture follows when it is done.
+function Start-ScreenRecording {
+    param($Target, [string]$Dest, [string]$Stamp, [string]$Wav, [DateTime]$AudioStartUtc)
+    $script:screenRec = $null
+    $script:screenSlowHintShown = $false
+    if (-not $chkScreenRec.Checked -or $null -eq $Target) { return }
+    $ff = Get-ScreenFfmpeg
+    if (-not $ff -or ($null -ne $script:screenEncoder -and $script:screenEncoder -eq '')) {
+        Show-Toast (Get-ScreenNoEncoderText)
+        return
+    }
+    $job = New-ScreenJob -Target $Target -Dest $Dest -Stamp $Stamp -Wav $Wav -AudioStartUtc $AudioStartUtc
+    [void]$script:screenJobs.Add($job)
+    $script:screenRec = $job
+    if ($null -eq $script:screenEncoder) {
+        $job.State = 'probing'
+        if ($null -eq $script:screenProbe) { $script:screenProbe = New-ScreenEncoderProbe $ff; $script:screenProbe.Start() }
+    } else { Start-ScreenCapture $job }
+    if ($script:screenJobs.Count -gt 0 -or $null -ne $script:screenProbe) { $screenTimer.Start() }
+}
+
+function Start-ScreenCapture {
+    param($Job)
+    $r = $null
+    try {
+        $argLine = Get-ScreenRecordArgs -Target $Job.Target -Encoder $script:screenEncoder -OutPath $Job.Mkv
+        if ($script:screenArgsNote) { Add-Line $txtLiveFeed ('[warning] ' + $script:screenArgsNote) }
+        $r = New-Object AudioEngine.ProcRunner
+        if (-not $r.StartWithInput((Get-ScreenFfmpeg), $argLine, [IO.Path]::GetDirectoryName($Job.Mkv))) { throw $r.Error }
+    } catch {
+        if ($null -ne $r) { $r.Dispose() }
+        Remove-ScreenJob $Job
+        Show-Toast 'Hindi ma-record ang screen'
+        Add-Line $txtLiveFeed ('[warning] Screen recording could not start: ' + $_.Exception.Message)
+        return
+    }
+    $Job.Runner = $r
+    $Job.LaunchUtc = [DateTime]::UtcNow
+    $Job.State = 'recording'
+    Add-Line $txtLiveFeed ('Screen recording: {0}, 5 fps ({1})' -f $Job.Label, $script:screenEncoder)
+}
+
+# Stop: send 'q' and return. The 5 s grace, the kill and the mux run on $screenTimer.
+function Request-ScreenStop {
+    $job = $script:screenRec
+    $script:screenRec = $null
+    if ($null -eq $job) { return }
+    if ($job.State -eq 'probing') { Remove-ScreenJob $job; return }   # the probe still finishes and is cached
+    if ($job.State -eq 'recording') {
+        [void]$job.Runner.WriteInput('q')
+        $job.StopClock = [Diagnostics.Stopwatch]::StartNew()
+        $job.State = 'stopping'
+    } elseif ($job.State -eq 'exited') { $job.State = 'waitmux' }
+    $screenTimer.Start()
+}
+
+function Complete-ScreenCapture {
+    param($Job)
+    Read-ScreenLog $Job
+    $Job.ExitCode = $Job.Runner.ExitCode
+    try { $Job.Runner.Dispose() } catch { }
+    $Job.Runner = $null
+}
+
+function Start-ScreenMux {
+    param($Job)
+    $size = 0L
+    try { if ([IO.File]::Exists($Job.Mkv)) { $size = (New-Object IO.FileInfo($Job.Mkv)).Length } } catch { }
+    if ($size -le 0) {
+        Remove-Item -LiteralPath $Job.Mkv -Force -ErrorAction SilentlyContinue
+        Add-Line $txtLiveFeed '[warning] The screen recording produced no video.'
+        Remove-ScreenJob $Job; return
+    }
+    if (-not [IO.File]::Exists($Job.Wav)) {
+        Add-Line $txtLiveFeed ('[warning] No master audio to join. The screen recording is kept: ' + $Job.Mkv)
+        Remove-ScreenJob $Job; return
+    }
+    $start = $Job.StartUtc
+    if ($null -eq $start) {
+        $start = $Job.LaunchUtc
+        Add-Line $txtLiveFeed '[warning] Screen start time not reported by ffmpeg; aligned to the launch time.'
+    }
+    $Job.Offset = if ($Job.AudioStartUtc.Ticks -gt 0 -and $start.Ticks -gt 0) { ($start - $Job.AudioStartUtc).TotalSeconds } else { 0.0 }
+    Remove-Item -LiteralPath $Job.Part -Force -ErrorAction SilentlyContinue
+    try {
+        $Job.Mux = Join-ScreenAndAudio -Video $Job.Mkv -Audio $Job.Wav -OffsetSeconds $Job.Offset -OutPath $Job.Part
+        $Job.State = 'muxing'
+    } catch {
+        Add-Line $txtLiveFeed ('[warning] Could not join screen and audio (' + $_.Exception.Message + '). The screen recording is kept: ' + $Job.Mkv)
+        Remove-ScreenJob $Job
+    }
+}
+
+function Complete-ScreenMux {
+    param($Job)
+    $code = $Job.Mux.ExitCode
+    $err = ([string]$Job.Mux.DrainError()).Trim()
+    try { $Job.Mux.Dispose() } catch { }
+    $Job.Mux = $null
+    $ok = $code -eq 0
+    if ($ok) {
+        try {
+            if ((New-Object IO.FileInfo($Job.Part)).Length -le 0) { throw 'empty output' }
+            [IO.File]::Move($Job.Part, $Job.Mp4)
+        } catch { $ok = $false; if (-not $err) { $err = $_.Exception.Message } }
+    }
+    if ($ok) {
+        Remove-Item -LiteralPath $Job.Mkv -Force -ErrorAction SilentlyContinue
+        Add-Line $txtLiveFeed ('Screen recording saved: ' + $Job.Mp4)
+    } else {
+        Remove-Item -LiteralPath $Job.Part -Force -ErrorAction SilentlyContinue
+        $tail = (@(($err -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' / ')
+        Add-Line $txtLiveFeed ('[warning] Could not join screen and audio (exit ' + $code + ': ' + $tail + '). The screen recording is kept: ' + $Job.Mkv)
+    }
+    Remove-ScreenJob $Job
+}
+
+# $screenTimer tick (250 ms): only polls and launches, never waits.
+function Step-ScreenJobs {
+    $p = $script:screenProbe
+    if ($null -ne $p -and $p.IsDone) {
+        $script:screenProbe = $null
+        $enc = Complete-ScreenEncoderProbe $p
+        foreach ($job in @($script:screenJobs | Where-Object { $_.State -eq 'probing' })) {
+            if ($enc) { Start-ScreenCapture $job }
+            else {
+                Remove-ScreenJob $job
+                Show-Toast (Get-ScreenNoEncoderText)
+                Add-Line $txtLiveFeed '[warning] No video encoder worked (h264_qsv, h264_nvenc, h264_amf, h264_mf, libx264); recording audio only.'
+            }
+        }
+    }
+    foreach ($job in @($script:screenJobs)) {
+        if ($job.State -eq 'recording') {
+            Read-ScreenLog $job
+            if ($job.Runner.HasExited) {
+                Complete-ScreenCapture $job
+                $hasVideo = $false
+                try { $hasVideo = [IO.File]::Exists($job.Mkv) -and (New-Object IO.FileInfo($job.Mkv)).Length -gt 0 -and $null -ne $job.StartUtc } catch { }
+                if ($hasVideo) {
+                    $job.State = 'exited'
+                    Add-Line $txtLiveFeed ('[warning] Screen recording stopped early (ffmpeg exit {0}); what was recorded is kept.' -f $job.ExitCode)
+                } else {
+                    Remove-Item -LiteralPath $job.Mkv -Force -ErrorAction SilentlyContinue
+                    Show-Toast 'Hindi ma-record ang screen'
+                    Add-Line $txtLiveFeed ('[warning] Screen recording failed: ' + (Get-ScreenLogTail $job))
+                    Remove-ScreenJob $job
+                }
+            }
+        } elseif ($job.State -eq 'stopping') {
+            Read-ScreenLog $job
+            if ($job.Runner.HasExited) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
+            elseif (-not $job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 5) {
+                $job.Runner.Kill(); $job.Killed = $true
+                Add-Line $txtLiveFeed '[warning] Screen recorder did not stop within 5 s; it was ended.'
+            } elseif ($job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 8) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
+        } elseif ($job.State -eq 'waitmux') {
+            # Never compete with the final pass: the transcript comes first.
+            if (-not $script:finalizing) { Start-ScreenMux $job }
+        } elseif ($job.State -eq 'muxing') {
+            if ($job.Mux.HasExited) { Complete-ScreenMux $job }
+        }
+    }
+    if ($script:screenJobs.Count -eq 0 -and $null -eq $script:screenProbe) { $screenTimer.Stop() }
+}
+
+# App closing: 'q' (a short grace) then kill. The mkv stays, no mux.
+function Stop-ScreenRecording {
+    param([switch]$Closing)
+    $screenTimer.Stop()
+    if ($null -ne $script:screenProbe) { try { $script:screenProbe.Cancel() } catch { }; $script:screenProbe = $null }
+    $script:screenRec = $null
+    $running = New-Object System.Collections.ArrayList
+    foreach ($job in @($script:screenJobs)) {
+        if ($null -ne $job.Runner -and -not $job.Runner.HasExited) { [void]$job.Runner.WriteInput('q'); [void]$running.Add($job) }
+        if ($null -ne $job.Mux) { try { $job.Mux.Kill() } catch { } }
+    }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($job in $running) { $left = 1500 - [int]$clock.ElapsedMilliseconds; if ($left -gt 0) { $job.Runner.WaitForExit($left) } }
+    foreach ($job in @($script:screenJobs)) {
+        $hadMux = $null -ne $job.Mux
+        if ($hadMux) { try { $job.Mux.WaitForExit(1000) } catch { } }
+        Remove-ScreenJob $job
+        if ($hadMux) { Remove-Item -LiteralPath $job.Part -Force -ErrorAction SilentlyContinue }
+    }
+    $script:screenJobs.Clear()
+}
+
+# Spec 5.8: a slow live engine while the screen is recorded gets one hint per recording.
+function Update-ScreenSlowHint {
+    param([double]$Delay)
+    if ($Delay -le 15 -or $script:screenSlowHintShown) { return }
+    $job = $script:screenRec
+    if ($null -eq $job -or $job.State -ne 'recording') { return }
+    $script:screenSlowHintShown = $true
+    Show-Toast ('Bumabagal ang transcription ' + [char]0x2014 + ' subukang i-off ang screen recording.')
+}
+
+# ==============================================================================
 #  SNAPSHOTS
 # ==============================================================================
 # Every 5 s while recording, the chosen monitor or window is captured on the UI
@@ -4878,6 +5486,7 @@ function Update-LiveFeed {
         } catch { }
     }
     $delay = Get-LiveDelaySeconds
+    Update-ScreenSlowHint $delay
     if ($Force -or $null -eq $script:feedStatusClock -or $script:feedStatusClock.ElapsedMilliseconds -ge 1000) {
         $script:feedStatusClock = [Diagnostics.Stopwatch]::StartNew()
         $recording = [bool]($script:recordingSessionActive -and [AudioEngine.CoreAudio]::IsRecording)
@@ -5428,6 +6037,12 @@ $snapTimer.Add_Tick({ try { Invoke-SnapshotTick } catch { } })
 $snapJobTimer = New-Object System.Windows.Forms.Timer
 $snapJobTimer.Interval = 400
 $snapJobTimer.Add_Tick({ try { if (-not (Receive-SnapFallback)) { $snapJobTimer.Stop() } } catch { $snapJobTimer.Stop() } })
+# Screen recording jobs: probe, capture, q-and-wait and mux are all polled here.
+# Not gated on uiBusy: it only polls and launches, and must keep going while the
+# Stop handler pumps the live drain and the final pass.
+$screenTimer = New-Object System.Windows.Forms.Timer
+$screenTimer.Interval = 250
+$screenTimer.Add_Tick({ try { Step-ScreenJobs } catch { } })
 
 # ==============================================================================
 #  COPY FOR AI / COPY AUDIO / CTRL+ALT+C
@@ -5573,6 +6188,10 @@ $btnRecord.Add_Click({
         }
         $feedTimer.Start()
         Start-Snapshots
+        try {
+            Start-ScreenRecording -Target (Get-SnapEntry) -Dest $dest -Stamp $stamp -Wav $script:masterWav -AudioStartUtc ([AudioEngine.CoreAudio]::RecordingStartUtc)
+        } catch { Add-Line $txtLiveFeed ('[warning] Screen recording: ' + $_.Exception.Message) }
+        $chkScreenRec.Enabled = $false
         Update-LiveFeed -Force
         if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
         else { Set-Pill $pillLive 'RECORDING' 'rec' }
@@ -5585,6 +6204,9 @@ $btnRecord.Add_Click({
     try {
     $btnRecord.Enabled = $false
     $liveTimer.Stop(); $liveEngineTimer.Stop(); Stop-Snapshots
+    # 'q' to the screen recorder now; its 5 s grace and the mux run on $screenTimer
+    # while the live drain and the final pass pump the UI.
+    try { Request-ScreenStop } catch { }
     Set-Pill $pillLive 'FINALIZING' 'busy'
     Add-Line $txtLiveFeed ('-' * 70)
     Add-Line $txtLiveFeed 'Stopping Capture and Writing Master Audio'
@@ -5743,7 +6365,7 @@ $btnRecord.Add_Click({
     $btnRecord.Invalidate()
     $chkSys.Enabled = $true; $chkMic.Enabled = $true
     $cmbOutputDev.Enabled = $true; $cmbInputDev.Enabled = $true; $btnRefreshDev.Enabled = $true
-    $btnTabFile.Enabled = $true
+    $btnTabFile.Enabled = $true; $chkScreenRec.Enabled = $true
     Remove-Item -LiteralPath $script:chunkWav -Force -ErrorAction SilentlyContinue
     Sync-MicMonitor
     } finally {
@@ -6036,6 +6658,9 @@ $form.Add_FormClosing({
         }
     } catch { }
 
+    # Screen recorder: 'q' and a short grace, then kill; the mkv stays (no mux at close).
+    try { Stop-ScreenRecording -Closing } catch { }
+
     # Only this session's children. The old build killed every whisper-cli and
     # ffmpeg process on the machine, including other people's work.
     Stop-Children
@@ -6047,6 +6672,7 @@ $form.Add_FormClosing({
         $script:Settings.UseSystem    = [bool]$chkSys.Checked
         $script:Settings.UseMic       = [bool]$chkMic.Checked
         $script:Settings.UseSnapshots = [bool]$chkSnap.Checked
+        $script:Settings.RecordScreen = [bool]$chkScreenRec.Checked
         $se = Get-SnapEntry; if ($null -ne $se) { $script:Settings.SnapshotTarget = [string]$se.Key }
         $m = Get-SelectedModel $cmbLiveModel;  if ($m) { $script:Settings.LiveModel = $m.File }
         $m = Get-SelectedModel $cmbFinalModel; if ($m) { $script:Settings.FinalModel = $m.File }
