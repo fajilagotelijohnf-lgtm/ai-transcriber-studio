@@ -2839,7 +2839,7 @@ function New-AppButton {
         $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
         $tb = New-Object System.Drawing.SolidBrush($fore)
         if ($s.SplitArrow) {
-            $zoneW = [single]28
+            $zoneW = [single]((Get-SplitArrowZone $s.Width $s.Height).Width / $paintScale)   # same zone the click uses
             $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $paintW - $zoneW, $paintH), $sf)
             $g.DrawString([string][char]0x25BE, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new($paintW - $zoneW, 0, $zoneW, $paintH), $sf)
             $divPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(110, $fore), 1)
@@ -4853,22 +4853,34 @@ $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
 # ==============================================================================
 # Left-click on the main part copies with the last-used range; the arrow part
 # and right-click open the range menu. Choosing a range copies immediately.
-# The ContextMenuStrip itself opens on right-click. A left release inside the
-# arrow zone marks the coming Click as an arrow click; the flag is decided at
-# every release and consumed by Click, so keyboard Space/Enter always copies.
-$script:copyArrowHit = $false
-$btnCopyAi.Add_MouseUp({
-    param($s, $e)
-    $zone = Get-SplitArrowZone $s.Width $s.Height
-    $script:copyArrowHit = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $zone.Contains($e.X, $e.Y))
-})
-$btnCopyAi.Add_MouseLeave({ $script:copyArrowHit = $false })
-$btnCopyAi.Add_Click({
-    $arrow = $script:copyArrowHit
-    $script:copyArrowHit = $false
-    if ($arrow) { $mnuCopyAi.Show($btnCopyAi, 0, $btnCopyAi.Height); return }
-    Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes)
-})
+# The ContextMenuStrip itself opens on right-click. WinForms raises Click either
+# before or after MouseUp depending on the control, so the arrow decision is made
+# on MouseDown (left button, inside the arrow zone), consumed by Click and also
+# dropped on MouseLeave/KeyDown: keyboard activation and PerformClick always copy.
+function Show-CopyAiMenu {
+    param($Button)
+    $Button.ContextMenuStrip.Show($Button, 0, $Button.Height)
+}
+
+function Initialize-CopyAiButton {
+    param($Button)
+    $script:copyMouseDownInArrow = $false
+    $Button.Add_MouseDown({
+        param($s, $e)
+        $zone = Get-SplitArrowZone $s.Width $s.Height
+        $script:copyMouseDownInArrow = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $zone.Contains($e.X, $e.Y))
+    })
+    $Button.Add_MouseLeave({ $script:copyMouseDownInArrow = $false })
+    $Button.Add_KeyDown({ $script:copyMouseDownInArrow = $false })
+    $Button.Add_Click({
+        param($s, $e)
+        $arrow = $script:copyMouseDownInArrow
+        $script:copyMouseDownInArrow = $false
+        if ($arrow) { Show-CopyAiMenu $s; return }
+        Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes)
+    })
+}
+Initialize-CopyAiButton $btnCopyAi
 foreach ($mi in $mnuCopyAi.Items) {
     $mi.Add_Click({
         param($s, $e)

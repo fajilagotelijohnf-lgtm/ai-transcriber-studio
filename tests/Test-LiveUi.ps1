@@ -75,7 +75,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -439,6 +439,7 @@ public static class ClipHolder
     [DllImport("user32.dll", SetLastError = true)] static extern bool CloseClipboard();
     // Holds the clipboard open on another thread; returns once it is open.
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    public static void Mouse(IntPtr h, int msg, int x, int y) { SendMessage(h, msg, new IntPtr(msg == 0x201 ? 1 : 0), new IntPtr((y << 16) | (x & 0xFFFF))); }
     public static void SendHotkey(IntPtr h) { SendMessage(h, 0x0312, new IntPtr(7), IntPtr.Zero); }
     public static bool HoldFor(int ms)
     {
@@ -622,6 +623,30 @@ Check 'failed or busy audio copies leave no orphan wav' {
    Start-Sleep -Milliseconds 2200
   }finally{Close-CoreWav;$s.Dispose()}
  }
+}
+Check 'copy button: arrow zone opens the menu, main area and keyboard copy (real mouse messages)' {
+ $script:UiScale=1.0
+ $f=New-Object Windows.Forms.Form;$btn=New-Object Windows.Forms.Button;$btn.Size=New-Object Drawing.Size(250,46);$btn.Location=New-Object Drawing.Point(10,10)
+ $btn.ContextMenuStrip=New-Object Windows.Forms.ContextMenuStrip
+ $f.StartPosition='Manual';$f.Location=New-Object Drawing.Point(-3000,-3000);$f.ShowInTaskbar=$false;$f.Controls.Add($btn);$f.Show();$null=$btn.Handle   # Click only fires on a shown form
+ $script:copyLog=New-Object Collections.ArrayList
+ $script:Settings=@{CopyMinutes=5}
+ function script:Show-CopyAiMenu($Button){[void]$script:copyLog.Add('menu')}
+ function script:Invoke-CopyForAi([int]$Minutes){[void]$script:copyLog.Add("copy$Minutes")}
+ try{
+  Initialize-CopyAiButton $btn
+  $zone=Get-SplitArrowZone $btn.Width $btn.Height
+  $ax=$zone.Left+[int]($zone.Width/2);$mx=40;$y=23
+  function Click-At($x){[ClipHolder]::Mouse($btn.Handle,0x201,$x,$y);[ClipHolder]::Mouse($btn.Handle,0x202,$x,$y)}
+  Click-At $ax;Require (($script:copyLog -join ',') -eq 'menu') "arrow click: $($script:copyLog -join ',')"
+  $script:copyLog.Clear();$btn.PerformClick();Require (($script:copyLog -join ',') -eq 'copy5') "keyboard after arrow: $($script:copyLog -join ',')"
+  $script:copyLog.Clear();Click-At $mx;Require (($script:copyLog -join ',') -eq 'copy5') "main click: $($script:copyLog -join ',')"
+  $script:copyLog.Clear();Click-At $ax;Click-At $mx;Require (($script:copyLog -join ',') -eq 'menu,copy5') "arrow then main: $($script:copyLog -join ',')"
+  $script:copyLog.Clear();[ClipHolder]::Mouse($btn.Handle,0x201,$ax,$y);[ClipHolder]::Mouse($btn.Handle,0x2A3,0,0)   # WM_MOUSELEAVE: pressed in arrow, released elsewhere
+  $btn.PerformClick();Require (($script:copyLog -join ',') -eq 'copy5') "stale after leave: $($script:copyLog -join ',')"
+  $script:copyLog.Clear();$zone2=Get-SplitArrowZone 250 46;$script:UiScale=1.5;$z15=Get-SplitArrowZone 250 46;$script:UiScale=1.0
+  Require ($z15.Width -eq 42 -and $zone2.Width -eq 28) "zone scaling $($zone2.Width)/$($z15.Width)"
+ }finally{$f.Dispose();Remove-Item function:script:Show-CopyAiMenu,function:script:Invoke-CopyForAi -ErrorAction SilentlyContinue}
 }
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"
 if($script:fail){exit 1}
