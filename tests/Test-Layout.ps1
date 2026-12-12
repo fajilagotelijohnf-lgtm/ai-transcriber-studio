@@ -135,6 +135,17 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($tw -le $zone.Left - [Math]::Floor(8 * $scale)) ('Label overlaps the arrow zone: ' + $lbl)
                     }
                 }
+                Check-Layout ($sizeLabel + ' snapshot row fits the Audio Sources card and the cards stack without overlap') {
+                    foreach ($c in @($chkSnap,$cmbSnapTarget)) {
+                        Require-Layout ($c.Parent -eq $cardSrc) 'Snapshot control is not inside the Audio Sources card'
+                        Require-Layout ($c.Top -ge $lblSrcHint.Bottom) 'Snapshot control overlaps the sources hint'
+                        Require-Layout ($c.Bottom -le $cardSrc.ClientSize.Height) 'Snapshot control extends below its card'
+                    }
+                    Require-Layout ($cmbSnapTarget.Left -ge $chkSnap.Right) 'Snapshot target overlaps its checkbox'
+                    Require-Layout ($cmbSnapTarget.Right -le $cardSrc.ClientSize.Width - [Math]::Floor(16 * $scale)) 'Snapshot target is clipped by the card edge'
+                    Require-Layout ($cardRec.Top -ge $cardSrc.Bottom) 'Recognition card overlaps Audio Sources'
+                    Require-Layout ($cardFeed.Top -ge $cardRec.Bottom) 'Feed card overlaps Recognition'
+                }
                 Check-Layout ($sizeLabel + ' file status remains reachable') { Assert-LayoutBody $pnlFile $cardFileRun $txtStatus $btnStart $scale }
                 Check-Layout ($sizeLabel + ' resizing fills header width') { Require-Layout ($header.Width -eq $form.ClientSize.Width) 'Header width failed after resize' }
                 Check-Layout ($sizeLabel + ' recognition columns retain their right margin') {

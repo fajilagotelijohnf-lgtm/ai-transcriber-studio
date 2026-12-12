@@ -2573,6 +2573,281 @@ namespace ScreenTools
             if (Handle != IntPtr.Zero) DestroyHandle();
         }
     }
+
+    public sealed class WindowInfo { public IntPtr Handle; public string Title; public string ExeName; }
+
+    // Screen and window capture for the live snapshots. Everything here is
+    // synchronous and runs on the caller's thread; the UI never waits on FFmpeg.
+    public static class ScreenCapture
+    {
+        delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder sb, int max);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong32(IntPtr h, int index);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr64(IntPtr h, int index);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr proc, uint flags, System.Text.StringBuilder sb, ref int size);
+
+        const int GWL_EXSTYLE = -20;
+        const long WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000;
+        const uint GW_OWNER = 4, PW_RENDERFULLCONTENT = 2;
+
+        // The app's own main window, so the picker never offers it.
+        public static IntPtr OwnHandle = IntPtr.Zero;
+
+        static long ExStyle(IntPtr h)
+        {
+            return IntPtr.Size == 8 ? GetWindowLongPtr64(h, GWL_EXSTYLE).ToInt64() : (long)GetWindowLong32(h, GWL_EXSTYLE);
+        }
+
+        static string ExeOf(IntPtr h)
+        {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            if (pid == 0) return "";
+            IntPtr p = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+            if (p == IntPtr.Zero) return "";
+            try
+            {
+                System.Text.StringBuilder sb = new System.Text.StringBuilder(520);
+                int n = sb.Capacity;
+                if (!QueryFullProcessImageName(p, 0, sb, ref n)) return "";
+                return System.IO.Path.GetFileName(sb.ToString());
+            }
+            finally { CloseHandle(p); }
+        }
+
+        // Visible, titled, non-tool, un-owned, un-cloaked top-level windows, except OwnHandle.
+        public static WindowInfo[] ListWindows()
+        {
+            System.Collections.Generic.List<WindowInfo> res = new System.Collections.Generic.List<WindowInfo>();
+            EnumWindows(delegate (IntPtr h, IntPtr l)
+            {
+                try
+                {
+                    if (h == OwnHandle || !IsWindowVisible(h)) return true;
+                    int len = GetWindowTextLength(h);
+                    if (len <= 0) return true;
+                    long ex = ExStyle(h);
+                    if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
+                    if (GetWindow(h, GW_OWNER) != IntPtr.Zero && (ex & WS_EX_APPWINDOW) == 0) return true;
+                    int cloaked = 0;
+                    if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+                    RECT r; if (!GetWindowRect(h, out r)) return true;
+                    if (!IsIconic(h) && (r.Right - r.Left < 2 || r.Bottom - r.Top < 2)) return true;
+                    System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 2);
+                    GetWindowText(h, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    if (title.Length == 0 || title == "Program Manager") return true;
+                    WindowInfo w = new WindowInfo(); w.Handle = h; w.Title = title; w.ExeName = ExeOf(h);
+                    res.Add(w);
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+            return res.ToArray();
+        }
+
+        // Same exe (case-insensitive) with the same title, else the first window of that exe,
+        // else a window with the same title from any exe, else null.
+        public static WindowInfo FindWindow(WindowInfo[] list, string exe, string title)
+        {
+            if (list == null) return null;
+            WindowInfo firstExe = null;
+            if (!string.IsNullOrEmpty(exe))
+            {
+                foreach (WindowInfo w in list)
+                {
+                    if (string.Equals(w.ExeName, exe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (title != null && w.Title == title) return w;
+                        if (firstExe == null) firstExe = w;
+                    }
+                }
+                if (firstExe != null) return firstExe;
+            }
+            if (!string.IsNullOrEmpty(title)) foreach (WindowInfo w in list) if (w.Title == title) return w;
+            return null;
+        }
+
+        // PrintWindow with PW_RENDERFULLCONTENT. Null when the window is gone or minimized.
+        public static System.Drawing.Bitmap CaptureWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsIconic(hwnd)) return null;
+            RECT r; if (!GetWindowRect(hwnd, out r)) return null;
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            if (w < 2 || h < 2 || w > 16384 || h > 16384) return null;
+            System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            bool ok = false;
+            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                try { ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT); }
+                finally { g.ReleaseHdc(hdc); }
+            }
+            if (!ok) { bmp.Dispose(); return null; }
+            return bmp;
+        }
+
+        public static System.Drawing.Bitmap CaptureMonitor(int index)
+        {
+            Screen[] all = Screen.AllScreens;
+            if (index < 0 || index >= all.Length) return null;
+            System.Drawing.Rectangle b = all[index].Bounds;
+            if (b.Width < 1 || b.Height < 1) return null;
+            System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            try
+            {
+                using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                    g.CopyFromScreen(b.Location, System.Drawing.Point.Empty, b.Size);
+                return bmp;
+            }
+            catch { bmp.Dispose(); return null; }
+        }
+
+        // Samples a bitmap through one read-only lock, no copy of the pixel buffer.
+        static T WithLock<T>(System.Drawing.Bitmap b, Func<Func<int, int, int>, T> body)
+        {
+            System.Drawing.Imaging.BitmapData d = b.LockBits(new System.Drawing.Rectangle(0, 0, b.Width, b.Height),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                long baseAddr = d.Scan0.ToInt64(); int stride = d.Stride;
+                Func<int, int, int> luma = delegate (int x, int y)
+                {
+                    int v = Marshal.ReadInt32(new IntPtr(baseAddr + (long)y * stride + (long)x * 4));
+                    return (299 * ((v >> 16) & 255) + 587 * ((v >> 8) & 255) + 114 * (v & 255)) / 1000;
+                };
+                return body(luma);
+            }
+            finally { b.UnlockBits(d); }
+        }
+
+        // More than 98% of 1000 sampled pixels below luma 8. A null bitmap counts as black.
+        public static bool IsMostlyBlack(System.Drawing.Bitmap b)
+        {
+            if (b == null || b.Width < 1 || b.Height < 1) return true;
+            int w = b.Width, h = b.Height;
+            return WithLock<bool>(b, delegate (Func<int, int, int> luma)
+            {
+                int dark = 0, n = 0;
+                for (int j = 0; j < 25; j++)
+                    for (int i = 0; i < 40; i++)
+                    {
+                        if (luma((int)((i + 0.5) * w / 40.0), (int)((j + 0.5) * h / 25.0)) < 8) dark++;
+                        n++;
+                    }
+                return dark * 100.0 / n > 98.0;
+            });
+        }
+
+        // 64x36 grayscale, each cell the mean of a 4x4 sample grid.
+        public static byte[] Thumb(System.Drawing.Bitmap b)
+        {
+            byte[] t = new byte[64 * 36];
+            if (b == null || b.Width < 1 || b.Height < 1) return t;
+            int w = b.Width, h = b.Height;
+            return WithLock<byte[]>(b, delegate (Func<int, int, int> luma)
+            {
+                for (int ty = 0; ty < 36; ty++)
+                    for (int tx = 0; tx < 64; tx++)
+                    {
+                        int sum = 0;
+                        for (int sy = 0; sy < 4; sy++)
+                            for (int sx = 0; sx < 4; sx++)
+                                sum += luma((int)((tx + (sx + 0.5) / 4.0) * w / 64.0), (int)((ty + (sy + 0.5) / 4.0) * h / 36.0));
+                        t[ty * 64 + tx] = (byte)(sum / 16);
+                    }
+                return t;
+            });
+        }
+
+        // Mean absolute difference, 0..255. A missing or mismatched thumb is a full change.
+        public static double ThumbDiff(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length || a.Length == 0) return 255.0;
+            long s = 0;
+            for (int i = 0; i < a.Length; i++) s += Math.Abs(a[i] - b[i]);
+            return s / (double)a.Length;
+        }
+
+        // Save when the picture changed (diff above 6.0) or 120 s have passed since the last save.
+        public static bool ShouldSave(double diff, double secondsSinceLastSave)
+        {
+            return diff > 6.0 || secondsSinceLastSave >= 120.0;
+        }
+
+        public static void SaveJpeg(System.Drawing.Bitmap b, string path, int maxWidth, long quality)
+        {
+            string dir = System.IO.Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+            System.Drawing.Bitmap scaled = null;
+            try
+            {
+                System.Drawing.Image src = b;
+                if (maxWidth > 0 && b.Width > maxWidth)
+                {
+                    int h = Math.Max(1, (int)Math.Round(b.Height * (double)maxWidth / b.Width));
+                    scaled = new System.Drawing.Bitmap(maxWidth, h, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(scaled))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(b, new System.Drawing.Rectangle(0, 0, maxWidth, h));
+                    }
+                    src = scaled;
+                }
+                System.Drawing.Imaging.ImageCodecInfo codec = null;
+                foreach (System.Drawing.Imaging.ImageCodecInfo c in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
+                    if (c.MimeType == "image/jpeg") { codec = c; break; }
+                if (codec == null) { src.Save(path, System.Drawing.Imaging.ImageFormat.Jpeg); return; }
+                using (System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1))
+                {
+                    ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                    src.Save(path, codec, ep);
+                }
+            }
+            finally { if (scaled != null) scaled.Dispose(); }
+        }
+
+        // Backslash-escapes the characters an FFmpeg filter argument treats specially.
+        public static string EscapeFilterValue(string s)
+        {
+            if (s == null) return "";
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            foreach (char c in s)
+            {
+                if ("\\':,[];=".IndexOf(c) >= 0) sb.Append('\\');
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        // The window_title= value for gfxcapture: the title as a literal regex, then filter-escaped twice.
+        // A double quote cannot be passed on the command line, so it becomes a one-character wildcard.
+        public static string GfxWindowTitleArg(string title)
+        {
+            if (title == null) title = "";
+            System.Text.StringBuilder re = new System.Text.StringBuilder();
+            foreach (char c in title)
+            {
+                if (c == '"') { re.Append('.'); continue; }
+                if ("\\^$.|?*+()[]{}".IndexOf(c) >= 0) re.Append('\\');
+                re.Append(c);
+            }
+            // Two levels: the filtergraph parser unescapes once, then the filter's option parser again.
+            return EscapeFilterValue(EscapeFilterValue(re.ToString()));
+        }
+    }
 }
 '@
 }
@@ -2587,6 +2862,7 @@ $script:Settings = @{
     SaveFolder = [Environment]::GetFolderPath('Desktop'); Vocabulary = ''
     FileVocabulary = ''; SystemGain = 100; MicGain = 100
     CopyMinutes = 5   # Copy for AI range: 0 = whole meeting
+    UseSnapshots = $true; SnapshotTarget = 'monitor:0'   # monitor:<n> or window:<exe>|<title>
 }
 
 function Import-AppSettings {
@@ -3200,7 +3476,7 @@ function Start-Child {
 # ==============================================================================
 $M      = 24
 $FormW  = 1060
-$FormH  = 980
+$FormH  = 1020
 $CardW  = $FormW - ($M * 2) - 16
 $HeadH  = 78
 $TabH   = 60
@@ -3332,7 +3608,7 @@ $contentViewport.Controls.Add($pnlFile)
 # ==============================================================================
 #  TAB 1 - LIVE RECORDER
 # ==============================================================================
-$cardSrc = New-Card -X 0 -Y 0 -W $CardW -H 272 -Title 'Audio Sources'
+$cardSrc = New-Card -X 0 -Y 0 -W $CardW -H 312 -Title 'Audio Sources'
 $cardSrc.Anchor = 'Top,Left,Right'
 $pnlLive.Controls.Add($cardSrc)
 
@@ -3371,8 +3647,17 @@ $lblSrcHint.ForeColor = $Theme.InkMuted
 $lblSrcHint.BackColor = $Theme.Surface
 $cardSrc.Controls.Add($lblSrcHint)
 
+# Snapshots: one row under the audio sources. The target list is filled when the form is shown.
+$chkSnap = New-AppCheck -Text 'Snapshots' -X 20 -Y 280 -Checked ($script:Settings['UseSnapshots'] -ne $false)
+$cardSrc.Controls.Add($chkSnap)
+$cmbSnapTarget = New-AppCombo -X 140 -Y 278 -W ($CardW - 165)
+$cmbSnapTarget.Anchor = 'Top,Left,Right'
+[void]$cmbSnapTarget.Items.Add('Main monitor')
+$cmbSnapTarget.SelectedIndex = 0
+$cardSrc.Controls.Add($cmbSnapTarget)
+
 # ------------------------------------------------------------- recognition --
-$cardRec = New-Card -X 0 -Y 284 -W $CardW -H 224 -Title 'Recognition'
+$cardRec = New-Card -X 0 -Y 324 -W $CardW -H 224 -Title 'Recognition'
 $cardRec.Anchor = 'Top,Left,Right'
 $pnlLive.Controls.Add($cardRec)
 
@@ -3406,7 +3691,7 @@ $txtLiveKeywords.Anchor = 'Top,Left,Right'
 $cardRec.Controls.Add($txtLiveKeywords)
 
 # ---------------------------------------------------------------- transcript --
-$cardFeed = New-Card -X 0 -Y 520 -W $CardW -H ($ContentH - 520) -Title ''
+$cardFeed = New-Card -X 0 -Y 560 -W $CardW -H ($ContentH - 560) -Title ''
 $cardFeed.Anchor = 'Top,Left,Right,Bottom'
 $pnlLive.Controls.Add($cardFeed)
 
@@ -3438,7 +3723,7 @@ $cardFeed.Controls.Add($lblDuration)
 # ReadOnly for the instant they remove text.
 $txtLiveFeed = New-Object System.Windows.Forms.RichTextBox
 $txtLiveFeed.Location = [System.Drawing.Point]::new(20, 56)
-$txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - 520 - 134)
+$txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - 560 - 134)
 $txtLiveFeed.Anchor = 'Top,Left,Right,Bottom'
 $txtLiveFeed.Multiline = $true
 $txtLiveFeed.ScrollBars = 'Vertical'
@@ -3455,25 +3740,25 @@ $rowW = $CardW - 45
 $gap = 8
 $wRecord = [int][Math]::Round($rowW * 0.40)   # Record is 40% of the row
 $wAudio = 120; $wSnap = 150; $wCopy = $rowW - $wRecord - $wAudio - $wSnap - ($gap * 3)
-$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 520 - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
+$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 560 - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
 $btnRecord.Anchor = 'Left,Right,Bottom'
 $cardFeed.Controls.Add($btnRecord)
 
 $copyMin = 5
 try { if ($script:Settings['CopyMinutes'] -is [int]) { $copyMin = [int]$script:Settings['CopyMinutes'] } } catch { }
 $copyBtnText = if ($copyMin -le 0) { 'Copy for AI (buong meeting)' } else { 'Copy for AI ({0} min)' -f $copyMin }
-$btnCopyAi = New-AppButton -Text $copyBtnText -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 520 - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
+$btnCopyAi = New-AppButton -Text $copyBtnText -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 560 - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
 $btnCopyAi.Anchor = 'Right,Bottom'
 $btnCopyAi.SplitArrow = $true
 $cardFeed.Controls.Add($btnCopyAi)
 
-# Enabled by the snapshot task; until then it has nothing to capture.
-$btnSnapshot = New-AppButton -Text ([char]::ConvertFromUtf32(0x1F4F7) + ' Snapshot') -X (20 + $rowW - $wAudio - $wSnap - $gap) -Y ($ContentH - 520 - 68) -W $wSnap -H 46 -Kind 'Subtle' -Radius 10
+# Enabled while a live session is recording. Plain text: the camera emoji draws as a box in GDI+ and GDI.
+$btnSnapshot = New-AppButton -Text 'Snapshot' -X (20 + $rowW - $wAudio - $wSnap - $gap) -Y ($ContentH - 560 - 68) -W $wSnap -H 46 -Kind 'Subtle' -Radius 10
 $btnSnapshot.Anchor = 'Right,Bottom'
 $btnSnapshot.Enabled = $false
 $cardFeed.Controls.Add($btnSnapshot)
 
-$btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 520 - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
+$btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 560 - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
 $btnCopyAudio.Anchor = 'Right,Bottom'
 $cardFeed.Controls.Add($btnCopyAudio)
 
@@ -3651,6 +3936,13 @@ $script:liveSessionDir      = ''
 $script:liveServerRestarts  = 0
 $script:liveLockedLanguage  = $null
 $script:liveLatestSnapshot  = ''
+$script:snapTargets         = @()     # parallel to $cmbSnapTarget.Items: Kind, Index, Exe, Title, Hwnd, Key, Label
+$script:snapActive          = $false
+$script:snapThumb           = $null
+$script:snapLastSave        = [DateTime]::MinValue
+$script:snapFails           = 0
+$script:snapToastShown      = $false
+$script:snapJob             = $null   # pending one-frame FFmpeg gfxcapture: Runner, Png, Started, Force, Clipboard
 $script:chunkStartSample    = [long]0
 $script:LiveVadFile         = 'ggml-silero-v6.2.0.bin'
 $script:LiveServerLoadTimeoutMs = 15000
@@ -4284,6 +4576,230 @@ function Invoke-CopyForAi {
     Show-Toast (Copy-ForAi -Minutes $Minutes)
 }
 
+# ==============================================================================
+#  SNAPSHOTS
+# ==============================================================================
+# Every 5 s while recording, the chosen monitor or window is captured on the UI
+# thread (about 70 ms at 1080p). A frame is written to <session>\snapshots only
+# when it changed (thumb diff > 6) or 120 s have passed. A black window capture
+# falls back to a one-frame FFmpeg gfxcapture run that is only ever polled.
+function Get-SnapKey($Entry) {
+    if ($Entry.Kind -eq 'monitor') { return 'monitor:' + $Entry.Index }
+    return 'window:' + $Entry.Exe + '|' + $Entry.Title
+}
+
+function Update-SnapTargets {
+    param([string]$SelectKey)
+    if ([string]::IsNullOrEmpty($SelectKey) -and $cmbSnapTarget.SelectedIndex -ge 0 -and $cmbSnapTarget.SelectedIndex -lt $script:snapTargets.Count) {
+        $SelectKey = $script:snapTargets[$cmbSnapTarget.SelectedIndex].Key
+    }
+    $entries = New-Object Collections.ArrayList
+    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = 0; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main monitor'; Short = 'Main monitor' })
+    if ($screens.Count -gt 1) {
+        for ($i = 1; $i -lt $screens.Count; $i++) {
+            [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = $i; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:' + $i; Label = ('Monitor {0}{1}' -f ($i + 1), [char]0x2026); Short = ('Monitor {0}' -f ($i + 1)) })
+        }
+    }
+    try {
+        foreach ($w in [ScreenTools.ScreenCapture]::ListWindows()) {
+            $title = [string]$w.Title
+            $shown = if ($title.Length -gt 70) { $title.Substring(0, 70) + [char]0x2026 } else { $title }
+            $short = if ($title.Length -gt 40) { $title.Substring(0, 40) + [char]0x2026 } else { $title }
+            $e = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = [string]$w.ExeName; Title = $title; Hwnd = $w.Handle; Key = ''; Label = ($shown + ' ' + [char]0x2014 + ' ' + $w.ExeName); Short = $short }
+            $e.Key = Get-SnapKey $e
+            [void]$entries.Add($e)
+        }
+    } catch { }
+    $pick = 0
+    if ($SelectKey) {
+        $hit = -1
+        for ($i = 0; $i -lt $entries.Count; $i++) { if ($entries[$i].Key -eq $SelectKey) { $hit = $i; break } }
+        if ($hit -lt 0 -and $SelectKey.StartsWith('window:')) {
+            # Re-match a saved window by exe, then by title; otherwise the main monitor.
+            $rest = $SelectKey.Substring(7); $bar = $rest.IndexOf('|')
+            $exe = if ($bar -ge 0) { $rest.Substring(0, $bar) } else { $rest }
+            $ttl = if ($bar -ge 0) { $rest.Substring($bar + 1) } else { '' }
+            $found = [ScreenTools.ScreenCapture]::FindWindow([ScreenTools.WindowInfo[]]@([ScreenTools.ScreenCapture]::ListWindows()), $exe, $ttl)
+            if ($null -ne $found) { for ($i = 0; $i -lt $entries.Count; $i++) { if ($entries[$i].Kind -eq 'window' -and $entries[$i].Hwnd -eq $found.Handle) { $hit = $i; break } } }
+        }
+        if ($hit -ge 0) { $pick = $hit }
+    }
+    $script:snapTargets = @($entries)
+    $script:snapRebuilding = $true
+    try {
+        $cmbSnapTarget.BeginUpdate()
+        $cmbSnapTarget.Items.Clear()
+        foreach ($e in $entries) { [void]$cmbSnapTarget.Items.Add($e.Label) }
+        $cmbSnapTarget.SelectedIndex = $pick
+        $cmbSnapTarget.EndUpdate()
+        $cmbSnapTarget.DropDownWidth = [Math]::Max($cmbSnapTarget.Width, 520)
+    } finally { $script:snapRebuilding = $false }
+}
+
+function Get-SnapEntry {
+    $i = $cmbSnapTarget.SelectedIndex
+    if ($i -ge 0 -and $i -lt $script:snapTargets.Count) { return $script:snapTargets[$i] }
+    return $null
+}
+
+function Get-SnapLabel {
+    $e = Get-SnapEntry
+    if ($null -eq $e) { return 'Main monitor' }
+    return [string]$e.Short
+}
+
+# Captures the selected target. Returns the bitmap, or $null when the window is
+# gone or minimized (the caller counts that as a failed tick).
+function Get-SnapBitmap {
+    $e = Get-SnapEntry
+    if ($null -eq $e) { return $null }
+    if ($e.Kind -eq 'monitor') { return [ScreenTools.ScreenCapture]::CaptureMonitor([int]$e.Index) }
+    $bmp = [ScreenTools.ScreenCapture]::CaptureWindow($e.Hwnd)
+    if ($null -eq $bmp) {
+        # The handle may be stale (window re-created): look the window up again.
+        $w = [ScreenTools.ScreenCapture]::FindWindow([ScreenTools.WindowInfo[]]@([ScreenTools.ScreenCapture]::ListWindows()), $e.Exe, $e.Title)
+        if ($null -ne $w) { $e.Hwnd = $w.Handle; $bmp = [ScreenTools.ScreenCapture]::CaptureWindow($w.Handle) }
+    }
+    return $bmp
+}
+
+function Get-SnapPath {
+    $dir = Join-Path $script:liveSessionDir 'snapshots'
+    $base = 'snap_' + (Get-Date).ToString('HHmmss')
+    $path = Join-Path $dir ($base + '.jpg')
+    $n = 2
+    while ([IO.File]::Exists($path)) { $path = Join-Path $dir ('{0}_{1}.jpg' -f $base, $n); $n++ }
+    return $path
+}
+
+# Writes the frame when it changed, 120 s have passed, or $Force. Returns the path or ''.
+function Save-Snapshot {
+    param($Bitmap, [bool]$Force)
+    $thumb = [ScreenTools.ScreenCapture]::Thumb($Bitmap)
+    $diff = [ScreenTools.ScreenCapture]::ThumbDiff($script:snapThumb, $thumb)
+    $age = if ($script:snapLastSave -eq [DateTime]::MinValue) { 1e9 } else { ([DateTime]::Now - $script:snapLastSave).TotalSeconds }
+    if (-not $Force -and -not [ScreenTools.ScreenCapture]::ShouldSave($diff, $age)) { return '' }
+    $path = Get-SnapPath
+    [ScreenTools.ScreenCapture]::SaveJpeg($Bitmap, $path, 1600, 80)
+    $script:snapThumb = $thumb
+    $script:snapLastSave = [DateTime]::Now
+    $script:liveLatestSnapshot = $path
+    return $path
+}
+
+function Set-SnapshotClipboard([string]$Path) {
+    $bitmap = $null
+    try {
+        $ms = New-Object IO.MemoryStream(, [IO.File]::ReadAllBytes($Path))
+        try { $tmp = New-Object System.Drawing.Bitmap($ms); try { $bitmap = New-Object System.Drawing.Bitmap($tmp) } finally { $tmp.Dispose() } }
+        finally { $ms.Dispose() }
+        [System.Windows.Forms.Clipboard]::SetImage($bitmap)
+        return $true
+    } catch { return $false }
+    finally { if ($null -ne $bitmap) { $bitmap.Dispose() } }
+}
+
+function Register-SnapFailure {
+    $script:snapFails++
+    if ($script:snapFails -ge 3 -and -not $script:snapToastShown) {
+        $script:snapToastShown = $true
+        Show-Toast ('Hindi ma-capture ang ' + (Get-SnapLabel))
+    }
+}
+function Register-SnapSuccess { $script:snapFails = 0; $script:snapToastShown = $false }
+
+function Start-SnapFallback {
+    param($Entry, [bool]$Force, [bool]$Clipboard)
+    if (-not $script:FfmpegPath -or $Entry.Kind -ne 'window') { return $false }
+    $png = Join-Path $script:tempDir 'snap_gfx.png'
+    Remove-Item -LiteralPath $png -Force -ErrorAction SilentlyContinue
+    $graph = 'gfxcapture=window_title=' + [ScreenTools.ScreenCapture]::GfxWindowTitleArg([string]$Entry.Title) + ':max_framerate=5,hwdownload,format=bgra'
+    $argLine = '-hide_banner -loglevel error -y -f lavfi -i "' + $graph + '" -frames:v 1 "' + $png + '"'
+    try { $runner = Start-Child -FilePath $script:FfmpegPath -Arguments $argLine -Redirect } catch { return $false }
+    $script:snapJob = @{ Runner = $runner; Png = $png; Started = [DateTime]::Now; Force = $Force; Clipboard = $Clipboard }
+    return $true
+}
+
+# Polls the FFmpeg fallback. Returns $true while it is still running.
+function Receive-SnapFallback {
+    $job = $script:snapJob
+    if ($null -eq $job) { return $false }
+    $runner = $job.Runner
+    $timedOut = ([DateTime]::Now - $job.Started).TotalSeconds -gt 15
+    # gfxcapture can linger after writing its one frame: a PNG that opens exclusively is complete.
+    $ready = $false
+    if (-not $runner.HasExited -and [IO.File]::Exists($job.Png)) {
+        try { $fs = [IO.File]::Open($job.Png, 'Open', 'Read', 'None'); try { $ready = $fs.Length -gt 0 } finally { $fs.Dispose() } } catch { }
+    }
+    if (-not $runner.HasExited -and -not $timedOut -and -not $ready) { return $true }
+    $script:snapJob = $null
+    $wasRunning = -not $runner.HasExited
+    if ($wasRunning) { $runner.Kill() }
+    $ok = $false
+    if (($ready -or ($runner.HasExited -and $runner.ExitCode -eq 0)) -and [IO.File]::Exists($job.Png)) {
+        $bmp = $null
+        try {
+            $ms = New-Object IO.MemoryStream(, [IO.File]::ReadAllBytes($job.Png))
+            try { $tmp = New-Object System.Drawing.Bitmap($ms); try { $bmp = New-Object System.Drawing.Bitmap($tmp) } finally { $tmp.Dispose() } }
+            finally { $ms.Dispose() }
+            if (-not [ScreenTools.ScreenCapture]::IsMostlyBlack($bmp)) {
+                $path = Save-Snapshot -Bitmap $bmp -Force $job.Force
+                $ok = $true
+                if ($job.Clipboard -and $path) { Show-Toast $(if (Set-SnapshotClipboard $path) { 'Snapshot na-save at nakopya' } else { 'Clipboard busy, subukan ulit' }) }
+            }
+        } catch { } finally { if ($null -ne $bmp) { $bmp.Dispose() } }
+    }
+    Remove-Item -LiteralPath $job.Png -Force -ErrorAction SilentlyContinue
+    if ($ok) { Register-SnapSuccess } else { Register-SnapFailure }
+    return $false
+}
+
+function Invoke-SnapshotTick {
+    param([switch]$Manual)
+    if (-not $script:recordingSessionActive -or [string]::IsNullOrEmpty($script:liveSessionDir)) { return }
+    if ($script:snapJob) { if (Receive-SnapFallback) { return } }
+    $e = Get-SnapEntry
+    if ($null -eq $e) { return }
+    $bmp = Get-SnapBitmap
+    try {
+        if ($null -eq $bmp) {
+            # Gone or minimized: skip quietly; one toast after three misses in a row.
+            Register-SnapFailure
+            if ($Manual) { Show-Toast ('Hindi ma-capture ang ' + (Get-SnapLabel)) }
+            return
+        }
+        if ($e.Kind -eq 'window' -and [ScreenTools.ScreenCapture]::IsMostlyBlack($bmp)) {
+            if (-not (Start-SnapFallback -Entry $e -Force ([bool]$Manual) -Clipboard ([bool]$Manual))) {
+                Register-SnapFailure
+                if ($Manual) { Show-Toast ('Hindi ma-capture ang ' + (Get-SnapLabel)) }
+            }
+            return
+        }
+        Register-SnapSuccess
+        $path = Save-Snapshot -Bitmap $bmp -Force ([bool]$Manual)
+        if ($Manual -and $path) { Show-Toast $(if (Set-SnapshotClipboard $path) { 'Snapshot na-save at nakopya' } else { 'Snapshot na-save (clipboard busy)' }) }
+    } finally { if ($null -ne $bmp) { $bmp.Dispose() } }
+}
+
+function Start-Snapshots {
+    $script:snapThumb = $null; $script:snapLastSave = [DateTime]::MinValue
+    $script:snapFails = 0; $script:snapToastShown = $false
+    if ($null -ne $script:snapJob) { try { $script:snapJob.Runner.Kill() } catch { }; $script:snapJob = $null }
+    $btnSnapshot.Enabled = $true
+    if (-not $chkSnap.Checked) { $script:snapActive = $false; return }
+    $script:snapActive = $true
+    $snapTimer.Start()
+    try { Invoke-SnapshotTick } catch { }
+}
+
+function Stop-Snapshots {
+    $snapTimer.Stop()
+    $script:snapActive = $false
+    if ($null -ne $script:snapJob) { try { $script:snapJob.Runner.Kill() } catch { }; $script:snapJob = $null }
+    $btnSnapshot.Enabled = $false
+}
+
 function Reset-LiveFeed {
     $script:feedPartialStart = -1; $script:feedPartialText = ''
     $script:feedLineCount = 0; $script:feedVersion = -1; $script:feedStatusClock = $null
@@ -4341,9 +4857,11 @@ function Update-LiveFeed {
     }
 
     if ($null -eq $lblStreamInfo) { return }
-    if ($script:liveEngine -eq 'fallback') { $text = 'Live engine: basic (mas mabagal)'; $color = $Theme.InkMuted }
+    $snapText = if ($script:snapActive) { ' ' + [char]0xB7 + ' capturing ' + (Get-SnapLabel) } else { '' }
+    if ($script:liveEngine -eq 'fallback') { $text = 'Live engine: basic (mas mabagal)' + $snapText; $color = $Theme.InkMuted }
     elseif ($script:liveEngine -eq 'server') {
         $text = '{0} {1} {2} lang: {3} {2} delay ~{4} s' -f [char]0x25CF, $script:liveEngine, [char]0xB7, $store.Info.LanguageLabel, [int][Math]::Round($delay)
+        $text += $snapText
         $color = Get-LiveDelayColor $delay
     } else { return }
     if ($lblStreamInfo.Text -ne $text) { $lblStreamInfo.Text = $text }
@@ -4847,6 +5365,9 @@ $liveEngineTimer.Add_Tick({
 $feedTimer = New-Object System.Windows.Forms.Timer
 $feedTimer.Interval = 150
 $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
+$snapTimer = New-Object System.Windows.Forms.Timer
+$snapTimer.Interval = 5000
+$snapTimer.Add_Tick({ try { Invoke-SnapshotTick } catch { } })
 
 # ==============================================================================
 #  COPY FOR AI / COPY AUDIO / CTRL+ALT+C
@@ -4991,6 +5512,7 @@ $btnRecord.Add_Click({
             try { Switch-LiveFallback ('Live engine error: ' + $_.Exception.Message) } catch { }
         }
         $feedTimer.Start()
+        Start-Snapshots
         Update-LiveFeed -Force
         if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
         else { Set-Pill $pillLive 'RECORDING' 'rec' }
@@ -5002,7 +5524,7 @@ $btnRecord.Add_Click({
     $script:cancelRequested = $false
     try {
     $btnRecord.Enabled = $false
-    $liveTimer.Stop(); $liveEngineTimer.Stop()
+    $liveTimer.Stop(); $liveEngineTimer.Stop(); Stop-Snapshots
     Set-Pill $pillLive 'FINALIZING' 'busy'
     Add-Line $txtLiveFeed ('-' * 70)
     Add-Line $txtLiveFeed 'Stopping Capture and Writing Master Audio'
@@ -5368,6 +5890,18 @@ $chkMic.Add_CheckedChanged({ Sync-MicMonitor })
 $chkSys.Add_CheckedChanged({ })
 $cmbInputDev.Add_SelectedIndexChanged({ Sync-MicMonitor })
 $cmbLang.Add_SelectedIndexChanged({ if ($script:recordingSessionActive) { Update-LiveLanguage } })
+$btnSnapshot.Add_Click({ try { Invoke-SnapshotTick -Manual } catch { Show-Toast 'Hindi ma-capture ang snapshot' } })
+$chkSnap.Add_CheckedChanged({
+    if (-not $script:recordingSessionActive) { return }
+    if ($chkSnap.Checked) { Start-Snapshots } else { $snapTimer.Stop(); $script:snapActive = $false }
+})
+$cmbSnapTarget.Add_DropDown({ if (-not $script:recordingSessionActive) { try { Update-SnapTargets } catch { } } })
+$cmbSnapTarget.Add_SelectedIndexChanged({
+    if ($script:snapRebuilding) { return }
+    # A new target is saved at once, whatever the old thumb said.
+    $script:snapThumb = $null; $script:snapFails = 0; $script:snapToastShown = $false
+    if ($script:snapActive -and $script:recordingSessionActive) { try { Invoke-SnapshotTick } catch { } }
+})
 
 # ==============================================================================
 #  ERROR HANDLING
@@ -5394,6 +5928,8 @@ function Show-AppError($ex) {
 #  LIFECYCLE
 # ==============================================================================
 $form.Add_Shown({
+    try { [ScreenTools.ScreenCapture]::OwnHandle = $form.Handle } catch { }
+    try { Update-SnapTargets ([string]$script:Settings['SnapshotTarget']) } catch { }
     Update-ModelCombos
     Restore-LanguageSelection
     Update-DeviceLists
@@ -5423,7 +5959,7 @@ $form.Add_FormClosing({
         catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[warning] ' + $_.Exception.Message); return }
     }
     if ($script:fileBusy) { $script:cancelRequested = $true }
-    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop() } catch { }
+    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop(); Stop-Snapshots } catch { }
     try { if ($null -ne $script:hotkeyWindow) { $script:hotkeyWindow.Dispose(); $script:hotkeyWindow = $null } } catch { }
     if ($null -ne $script:modelManagerProcess) { $script:modelManagerProcess.Dispose() }
     try { [AudioEngine.CoreAudio]::StopMonitor() } catch { }
@@ -5450,6 +5986,8 @@ $form.Add_FormClosing({
         $script:Settings.InputDevice  = if ($cmbInputDev.SelectedItem)  { $cmbInputDev.SelectedItem.Id }  else { '' }
         $script:Settings.UseSystem    = [bool]$chkSys.Checked
         $script:Settings.UseMic       = [bool]$chkMic.Checked
+        $script:Settings.UseSnapshots = [bool]$chkSnap.Checked
+        $se = Get-SnapEntry; if ($null -ne $se) { $script:Settings.SnapshotTarget = [string]$se.Key }
         $m = Get-SelectedModel $cmbLiveModel;  if ($m) { $script:Settings.LiveModel = $m.File }
         $m = Get-SelectedModel $cmbFinalModel; if ($m) { $script:Settings.FinalModel = $m.File }
         $m = Get-SelectedModel $cmbModel;      if ($m) { $script:Settings.FileModel = $m.File }
