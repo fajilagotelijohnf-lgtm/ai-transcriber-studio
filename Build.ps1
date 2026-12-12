@@ -15,6 +15,7 @@ New-Item -ItemType Directory -Path $build -Force | Out-Null
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.cs' | ForEach-Object FullName)
 $common = @('/nologo','/platform:x64','/optimize+','/utf8output','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Net.Http.dll','/reference:System.Runtime.Serialization.dll','/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/reference:System.Management.dll')
 $common += '/reference:Microsoft.CSharp.dll'
+$common += '/reference:System.Web.Extensions.dll'
 $common += '/win32manifest:' + (Join-Path $root 'resources\app.manifest')
 $common += '/win32icon:' + (Join-Path $root 'resources\Transcriber.ico')
 foreach ($entry in @(@('Transcriber-UI.ps1','Transcriber'),@('dependencies.json','Catalog'),@('THIRD-PARTY-NOTICES.md','Notices'),@('Whisper-LICENSE.txt','WhisperLicense'))) {

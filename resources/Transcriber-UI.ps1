@@ -3864,6 +3864,9 @@ $tabStrip.Controls.AddRange(@($btnTabLive, $btnTabFile))
 $btnManageModels = New-AppButton -Text 'Download / Manage Models' -X ($FormW - $M - 230) -Y 14 -W 230 -H 34 -Kind 'Subtle' -Radius 9
 $btnManageModels.Anchor = 'Top,Right'
 $tabStrip.Controls.Add($btnManageModels)
+$btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - $M - 230 - 8 - 170) -Y 14 -W 170 -H 34 -Kind 'Subtle' -Radius 9
+$btnConnectAgent.Anchor = 'Top,Right'
+$tabStrip.Controls.Add($btnConnectAgent)
 
 # ------------------------------------------------------------------ panels --
 $ContentH = $FormH - $TopY - $M
@@ -4171,11 +4174,13 @@ function Update-AppLayout {
         $lblEngine.Bounds = [Drawing.Rectangle]::new([int]($form.ClientSize.Width-454*$scale),[int](22*$scale),[int](430*$scale),[int](34*$scale))
         $tabStrip.AutoScroll = $true
         $btnManageModels.Anchor = 'Top,Left'
+        $btnConnectAgent.Anchor = 'Top,Left'
         $tabStrip.AutoScrollPosition = [Drawing.Point]::Empty
         $btnTabLive.Bounds = [Drawing.Rectangle]::new($margin,[int](14*$scale),[int](190*$scale),[int](34*$scale))
         $btnTabFile.Bounds = [Drawing.Rectangle]::new([int](($M+198)*$scale),[int](14*$scale),[int](190*$scale),[int](34*$scale))
-        $managerX = [int][Math]::Max($btnTabFile.Right+16*$scale,$form.ClientSize.Width-$margin-230*$scale)
+        $managerX = [int][Math]::Max($btnTabFile.Right+(16+170+8)*$scale,$form.ClientSize.Width-$margin-230*$scale)
         $btnManageModels.Bounds = [Drawing.Rectangle]::new($managerX,[int](14*$scale),[int](230*$scale),[int](34*$scale))
+        $btnConnectAgent.Bounds = [Drawing.Rectangle]::new([int]($managerX-(170+8)*$scale),[int](14*$scale),[int](170*$scale),[int](34*$scale))
         $tabWidth = $btnManageModels.Right+$margin
         $tabHeight = [int]($TabH*$scale)
         if ($tabWidth -gt $form.ClientSize.Width) { $tabHeight += [Windows.Forms.SystemInformation]::HorizontalScrollBarHeight }
@@ -4764,7 +4769,11 @@ function Copy-ForAi {
         # the end of the recording, the same end Copy audio uses, not from the clock.
         if ($null -eq $Now -and ($store.Info.Finished -or -not [AudioEngine.CoreAudio]::IsRecording)) {
             $recorded = [AudioEngine.CoreAudio]::RecordedSamples
-            if ($recorded -gt 0) { $nowLocal = $store.Info.StartLocal.AddTicks([long]($recorded * 625)) }
+            if ($recorded -gt 0) {
+                # From the whole-second start that status.json carries, so MCP cuts at the same instant.
+                $start = $store.Info.StartLocal
+                $nowLocal = $start.AddTicks(-($start.Ticks % [TimeSpan]::TicksPerSecond)).AddTicks([long]($recorded * 625))
+            }
         }
         $text = [AudioEngine.LiveFormat]::ForAi($store.Info, $store.Lines(), [string]$store.Partial, $Minutes, $nowLocal)
         $data = New-Object System.Windows.Forms.DataObject
@@ -4870,6 +4879,96 @@ function Set-CopyMinutes {
 function Invoke-CopyForAi {
     param([int]$Minutes)
     Show-Toast (Copy-ForAi -Minutes $Minutes)
+}
+
+# ==============================================================================
+#  CONNECT AI AGENT
+# ==============================================================================
+# Spec 5.9: how to register `AITranscriber.exe --mcp` (read-only MCP server for the
+# live session) with Claude Code or Codex. $InstallDir is the app's own folder.
+function Get-AgentConnectText {
+    param([string]$InstallDir)
+    $exe = [IO.Path]::Combine($InstallDir.TrimEnd('\', '/'), 'AITranscriber.exe')
+    # TOML literal strings cannot hold an apostrophe; fall back to an escaped basic string.
+    $command = if ($exe.Contains("'")) { '"' + $exe.Replace('\', '\\').Replace('"', '\"') + '"' } else { "'" + $exe + "'" }
+    [pscustomobject]@{
+        Claude = 'claude mcp add ai-transcriber -- "' + $exe + '" --mcp'
+        Codex  = "[mcp_servers.ai-transcriber]`r`ncommand = $command`r`nargs = [`"--mcp`"]"
+    }
+}
+
+# Same clipboard call and busy handling as Copy-ForAi. Returns the status text; never throws.
+function Copy-AgentConnectText {
+    param([string]$Text)
+    try {
+        $data = New-Object System.Windows.Forms.DataObject
+        $data.SetText($Text, [System.Windows.Forms.TextDataFormat]::UnicodeText)
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
+        return 'Nakopya'
+    } catch {
+        if (Test-ClipboardBusy $_) { return 'Clipboard busy, subukan ulit' }
+        return 'Hindi makopya: ' + $_.Exception.Message
+    }
+}
+
+function New-ConnectAgentDialog {
+    param([string]$InstallDir)
+    $t = Get-AgentConnectText $InstallDir
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.SuspendLayout()
+    $dlg.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
+    $dlg.AutoScaleMode = 'Dpi'
+    $dlg.Text = 'Connect AI agent'
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
+    $dlg.ClientSize = [System.Drawing.Size]::new(800, 332)
+    if ($FontUI) { $dlg.Font = $FontUI }
+    $mono = if ($FontMono) { $FontMono } else { New-Object System.Drawing.Font('Consolas', 9.5) }
+    $intro = New-Object System.Windows.Forms.Label
+    $intro.Text = 'Let Claude Code or Codex read the live transcript, snapshot and audio of your recording. The agent starts AITranscriber.exe --mcp, which only reads the session files on this PC.'
+    $intro.Bounds = [System.Drawing.Rectangle]::new(14, 12, 772, 36)
+    $lblStatus = New-Object System.Windows.Forms.Label
+    $lblStatus.Bounds = [System.Drawing.Rectangle]::new(14, 262, 600, 22)
+    $lblStatus.Text = ''
+    $rows = @(
+        @{ Label = 'Claude Code: run this once in a terminal'; Text = $t.Claude; Top = 56; Height = 26 },
+        @{ Label = 'Codex: add this to %USERPROFILE%\.codex\config.toml'; Text = $t.Codex; Top = 122; Height = 78 }
+    )
+    foreach ($row in $rows) {
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = $row.Label
+        $lbl.Bounds = [System.Drawing.Rectangle]::new(14, $row.Top, 772, 20)
+        $box = New-Object System.Windows.Forms.TextBox
+        $box.ReadOnly = $true
+        $box.Multiline = $row.Height -gt 30
+        $box.WordWrap = $false
+        if ($box.Multiline) { $box.ScrollBars = 'Horizontal' }
+        $box.Font = $mono
+        $box.Bounds = [System.Drawing.Rectangle]::new(14, $row.Top + 22, 678, $row.Height)
+        $box.Text = $row.Text
+        $copy = New-Object System.Windows.Forms.Button
+        $copy.Text = 'Copy'
+        $copy.Bounds = [System.Drawing.Rectangle]::new(700, $row.Top + 20, 86, 30)
+        $copy.Tag = @{ Box = $box; Status = $lblStatus }
+        $copy.Add_Click({ $this.Tag.Status.Text = Copy-AgentConnectText $this.Tag.Box.Text })
+        $dlg.Controls.AddRange(@($lbl, $box, $copy))
+    }
+    $note = New-Object System.Windows.Forms.Label
+    $note.Text = 'Restart the agent afterwards. Repair, upgrade and uninstall stop a running AI Transcriber MCP server.'
+    $note.Bounds = [System.Drawing.Rectangle]::new(14, 232, 772, 22)
+    $close = New-Object System.Windows.Forms.Button
+    $close.Text = 'Close'
+    $close.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $close.Bounds = [System.Drawing.Rectangle]::new(700, 290, 86, 32)
+    $dlg.Controls.AddRange(@($intro, $note, $lblStatus, $close))
+    $dlg.AcceptButton = $close; $dlg.CancelButton = $close; $dlg.ActiveControl = $close
+    $dlg.ResumeLayout($false)
+    return $dlg
+}
+
+function Show-ConnectAgentDialog {
+    $dlg = New-ConnectAgentDialog $WhisperDir
+    try { [void]$dlg.ShowDialog($form) } finally { $dlg.Dispose() }
 }
 
 # ==============================================================================
@@ -6005,6 +6104,7 @@ $btnManageModels.Add_Click({
         $btnManageModels.Enabled = $false; $modelManagerTimer.Start()
     } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Manage Models', 'OK', 'Warning') }
 })
+$btnConnectAgent.Add_Click({ Show-ConnectAgentDialog })
 
 # ==============================================================================
 #  METER TIMER

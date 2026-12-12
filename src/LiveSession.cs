@@ -1,0 +1,248 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+namespace AITranscriberInstaller {
+ // Read-only view of a live session folder written by the app (LiveStore in
+ // resources\Transcriber-UI.ps1): status.json, transcript.md, snapshots\ and the
+ // master WAV next to the folder. FormatForAi is a port of AudioEngine.LiveFormat.ForAi
+ // and must stay byte-identical to it (golden files in tests\fixtures\live-session).
+ public static class LiveSession {
+  public const string NoSession = "Walang naka-record na session pa.";
+  const string EndMarker = "--- tapos na ang recording ---";
+  const string FinalPrefix = "Final transcript: ";
+  const long TicksPerSample = 625;          // 10^7 / 16000
+  static readonly CultureInfo En = new CultureInfo("en-US");
+  static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
+
+  sealed class Line { public DateTime WallClock; public string Text; }
+  sealed class State {
+   public string Dir; public DateTime Start; public bool Recording, Finished; public DateTime? Updated;
+   public string Language = "", Model = "", Partial = "", FinalTranscript = "", MasterWav = "", LatestSnapshot = "";
+   public List<Line> Lines = new List<Line>();
+  }
+
+  public static string DefaultPointerPath() {
+   string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+   if (string.IsNullOrEmpty(local)) local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+   return Path.Combine(local, "AITranscriberStudio", "current-session.json");
+  }
+
+  public static string ResolveSessionDir(string pointerPath) {
+   try {
+    if (string.IsNullOrEmpty(pointerPath) || !File.Exists(pointerPath)) return null;
+    var json = ParseObject(ReadText(pointerPath));
+    string dir = json == null ? null : Str(json, "sessionDir");
+    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+    return dir;
+   } catch (Exception e) {
+    if (e is IOException || e is UnauthorizedAccessException || e is ArgumentException || e is InvalidOperationException || e is NotSupportedException) return null;
+    throw;
+   }
+  }
+
+  // The raw status.json text (get_session_info).
+  public static string ReadStatusText(string sessionDir) { return ReadText(Path.Combine(sessionDir, "status.json")); }
+
+  public static string FormatForAi(string sessionDir, int lastMinutes, DateTime nowLocal) {
+   State s = Load(sessionDir);
+   DateTime now = nowLocal;
+   if (s.Finished || !s.Recording) {
+    // After Stop "last N min" is cut from the end of the recording, as Copy for AI
+    // does (whole-second session start + recorded samples / 16000 s).
+    long samples;
+    string wav = MasterWavPath(s);
+    if (wav != null && (samples = WavSamples(new FileInfo(wav).Length)) > 0) now = s.Start.AddTicks(samples * TicksPerSample);
+    else if (wav == null && s.Updated.HasValue) now = s.Updated.Value;
+   }
+   DateTime partialTime = (s.Recording && !s.Finished && s.Updated.HasValue) ? s.Updated.Value : now;
+   return Format(s, lastMinutes, now, partialTime);
+  }
+
+  // Port of LiveFormat.ForAi; the ongoing line carries partialTime (status.json "updated").
+  static string Format(State s, int lastMinutes, DateTime nowLocal, DateTime partialTime) {
+   StringBuilder sb = new StringBuilder(4096);
+   string range = lastMinutes <= 0 ? "buong meeting" : "huling " + lastMinutes.ToString(CultureInfo.InvariantCulture) + " min";
+   sb.Append("# Live meeting transcript (").Append(range).Append(") — ").Append(nowLocal.ToString("h:mm tt", En)).Append('\n');
+   sb.Append("Language: ").Append(s.Language).Append(" · Model: ").Append(s.Model).Append(" · live ASR, maaaring may mali\n");
+   sb.Append('\n');
+   DateTime cutoff = lastMinutes <= 0 || (nowLocal - DateTime.MinValue).TotalMinutes <= lastMinutes ? DateTime.MinValue : nowLocal.AddMinutes(-lastMinutes);
+   int count = 0;
+   foreach (Line l in s.Lines) {
+    if (l.WallClock < cutoff) continue;
+    sb.Append('[').Append(l.WallClock.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] ").Append(l.Text).Append('\n');
+    count++;
+   }
+   if (!string.IsNullOrEmpty(s.Partial)) {
+    sb.Append('[').Append(partialTime.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] (ongoing — maaaring magbago) ").Append(s.Partial).Append('\n');
+    count++;
+   }
+   if (count == 0) {
+    if (s.Lines.Count > 0 && lastMinutes > 0) sb.Append("(walang bagong nasabi sa huling ").Append(lastMinutes.ToString(CultureInfo.InvariantCulture)).Append(" min)\n");
+    else sb.Append("(wala pang nasasabi)\n");
+   }
+   if (s.Finished) sb.Append("Status: tapos na ang recording — final transcript: ").Append(s.FinalTranscript).Append('\n');
+   return sb.ToString();
+  }
+
+  public static string LatestSnapshot(string sessionDir) {
+   string fromStatus = null;
+   try { fromStatus = Load(sessionDir).LatestSnapshot; } catch (Exception) { }   // best effort: fall back to the folder
+   if (!string.IsNullOrEmpty(fromStatus) && File.Exists(fromStatus)) return fromStatus;
+   string dir = Path.Combine(sessionDir, "snapshots");
+   if (!Directory.Exists(dir)) return null;
+   string best = null; DateTime bestTime = DateTime.MinValue;
+   foreach (string f in Directory.GetFiles(dir, "*.jpg")) {
+    DateTime t = File.GetLastWriteTimeUtc(f);
+    if (best == null || t > bestTime || (t == bestTime && string.CompareOrdinal(f, best) > 0)) { best = f; bestTime = t; }
+   }
+   return best;
+  }
+
+  public static byte[] ReadShared(string path) {
+   for (int attempt = 0; ; attempt++) {
+    try {
+     using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+      var ms = new MemoryStream();
+      fs.CopyTo(ms);
+      return ms.ToArray();
+     }
+    } catch (Exception e) {
+     // status.json is replaced atomically (File.Replace); a reader can hit the swap.
+     if (!(e is IOException || e is UnauthorizedAccessException) || attempt >= 5) throw;
+     Thread.Sleep(40);
+    }
+   }
+  }
+
+  // Writes the last N minutes of the master WAV (16 kHz mono PCM) into the session
+  // folder, like Copy audio, and returns its path. The master WAV may still be
+  // recording (zero header, growing): its data is everything after byte 44.
+  public static string WriteAudioClip(string sessionDir, int lastMinutes) {
+   if (lastMinutes < 1) throw new ArgumentOutOfRangeException("lastMinutes", "last_minutes must be at least 1.");
+   State s = Load(sessionDir);
+   string wav = MasterWavPath(s);
+   if (wav == null) throw new FileNotFoundException("Walang audio file ang session na ito.");
+   FileStream src = null;
+   for (int attempt = 0; src == null; attempt++) {
+    try { src = new FileStream(wav, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16); }
+    catch (IOException) { if (attempt >= 5) throw; Thread.Sleep(40); }
+   }
+   using (src) {
+    long total = WavSamples(src.Length);
+    if (total <= 0) throw new InvalidOperationException("Wala pang audio.");
+    long from = Math.Max(0L, total - (long)lastMinutes * 60L * 16000L);
+    long dataBytes = (total - from) * 2;
+    if (dataBytes > int.MaxValue - 36) throw new InvalidOperationException("Masyadong mahaba ang audio clip.");
+    string stamp = DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture);
+    string baseName = "audio_last" + lastMinutes.ToString(CultureInfo.InvariantCulture) + "min_" + stamp;
+    string path = Path.Combine(sessionDir, baseName + ".wav");
+    for (int n = 2; File.Exists(path); n++) path = Path.Combine(sessionDir, baseName + "_" + n.ToString(CultureInfo.InvariantCulture) + ".wav");
+    bool complete = false;
+    try {
+     using (var dst = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16)) {
+      var w = new BinaryWriter(dst);
+      w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write((int)(36 + dataBytes)); w.Write(Encoding.ASCII.GetBytes("WAVE"));
+      w.Write(Encoding.ASCII.GetBytes("fmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
+      w.Write(16000); w.Write(32000); w.Write((short)2); w.Write((short)16);
+      w.Write(Encoding.ASCII.GetBytes("data")); w.Write((int)dataBytes);
+      w.Flush();
+      src.Position = 44 + from * 2;
+      byte[] buf = new byte[1 << 16];
+      long left = dataBytes;
+      while (left > 0) {
+       int r = src.Read(buf, 0, (int)Math.Min(buf.Length, left));
+       if (r <= 0) throw new IOException("The master WAV ended early.");
+       dst.Write(buf, 0, r);
+       left -= r;
+      }
+     }
+     complete = true;
+     return path;
+    } finally {
+     if (!complete) { try { File.Delete(path); } catch (Exception) { } }   // never leave a truncated wav behind
+    }
+   }
+  }
+
+  static long WavSamples(long fileLength) { return Math.Max(0L, (fileLength - 44) / 2); }
+
+  // status.json "masterWav", else the app's naming: <dest>\Recording_<stamp>_live <-> <dest>\Recording_<stamp>.wav
+  static string MasterWavPath(State s) {
+   if (!string.IsNullOrEmpty(s.MasterWav) && File.Exists(s.MasterWav)) return s.MasterWav;
+   string dir = s.Dir.TrimEnd('\\', '/');
+   string name = Path.GetFileName(dir), parent = Path.GetDirectoryName(dir);
+   if (parent != null && name.EndsWith("_live", StringComparison.OrdinalIgnoreCase)) {
+    string derived = Path.Combine(parent, name.Substring(0, name.Length - 5) + ".wav");
+    if (File.Exists(derived)) return derived;
+   }
+   return null;
+  }
+
+  static State Load(string sessionDir) {
+   var s = new State { Dir = sessionDir };
+   var st = ParseObject(ReadStatusText(sessionDir));
+   if (st == null) throw new InvalidDataException("status.json is not a JSON object.");
+   DateTime start;
+   if (!TryTime(Str(st, "sessionStart"), out start)) throw new InvalidDataException("status.json has no sessionStart.");
+   s.Start = start;
+   DateTime updated;
+   if (TryTime(Str(st, "updated"), out updated)) s.Updated = updated;
+   s.Recording = true.Equals(Get(st, "recording"));
+   s.Finished = true.Equals(Get(st, "finished"));
+   s.Language = Str(st, "language") ?? ""; s.Model = Str(st, "model") ?? "";
+   s.Partial = Str(st, "partial") ?? ""; s.FinalTranscript = Str(st, "finalTranscript") ?? "";
+   s.MasterWav = Str(st, "masterWav") ?? ""; s.LatestSnapshot = Str(st, "latestSnapshot") ?? "";
+   string md = Path.Combine(sessionDir, "transcript.md");
+   if (File.Exists(md)) ParseTranscript(ReadText(md), s);
+   if (s.Finished) s.Partial = "";
+   return s;
+  }
+
+  // transcript.md: 3 header lines, "[HH:mm:ss] text" lines, then once finished a blank
+  // line, the end marker, an optional note and "Final transcript: <path>" lines (Finish
+  // is repeatable, so later calls may append more of those). Only complete lines count.
+  static void ParseTranscript(string text, State s) {
+   int end = text.LastIndexOf('\n');
+   if (end < 0) return;
+   string[] rows = text.Substring(0, end).Split('\n');
+   TimeSpan prev = s.Start.TimeOfDay; DateTime day = s.Start.Date;
+   bool closed = false; string finalFromMd = null;
+   for (int i = 0; i < rows.Length; i++) {
+    string row = rows[i].TrimEnd('\r');
+    if (closed) { if (row.StartsWith(FinalPrefix, StringComparison.Ordinal) && row.Length > FinalPrefix.Length) finalFromMd = row.Substring(FinalPrefix.Length); continue; }
+    if (row == EndMarker) { closed = true; continue; }
+    TimeSpan tod;
+    if (row.Length < 11 || row[0] != '[' || row[9] != ']' || row[10] != ' ' || !TimeSpan.TryParseExact(row.Substring(1, 8), "hh\\:mm\\:ss", CultureInfo.InvariantCulture, out tod)) continue;
+    if (tod < prev) day = day.AddDays(1);   // crossed midnight
+    prev = tod;
+    s.Lines.Add(new Line { WallClock = day + tod, Text = row.Substring(11) });
+   }
+   if (closed) s.Finished = true;
+   if (string.IsNullOrEmpty(s.FinalTranscript) && finalFromMd != null) s.FinalTranscript = finalFromMd;
+  }
+
+  static string ReadText(string path) {
+   string t = Utf8.GetString(ReadShared(path));
+   return t.Length > 0 && t[0] == '﻿' ? t.Substring(1) : t;
+  }
+
+  // Clock time as the app wrote it ("yyyy-MM-ddTHH:mm:sszzz", local with offset).
+  static bool TryTime(string iso, out DateTime value) {
+   DateTimeOffset dto;
+   value = DateTime.MinValue;
+   if (string.IsNullOrEmpty(iso) || !DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.None, out dto)) return false;
+   value = dto.DateTime;
+   return true;
+  }
+
+  internal static Dictionary<string, object> ParseObject(string json) {
+   return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json) as Dictionary<string, object>;
+  }
+  static object Get(Dictionary<string, object> d, string key) { object v; return d.TryGetValue(key, out v) ? v : null; }
+  static string Str(Dictionary<string, object> d, string key) { return Get(d, key) as string; }
+ }
+}

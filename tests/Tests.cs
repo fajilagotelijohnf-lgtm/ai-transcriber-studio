@@ -21,6 +21,7 @@ public partial class InstallerTests {
    if(args.Contains("all") || args.Contains("windows-integration") || args.Contains("removal")) TestWindows();
    if(args.Contains("all") || args.Contains("audit")) TestAudit();
    if(args.Contains("all") || args.Contains("permissions")) TestPermissions();
+   if(args.Contains("all") || args.Contains("mcp")) TestMcp();
    Console.WriteLine("RESULT "+passed+" passed"); return 0;
   } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
  }

@@ -157,6 +157,12 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 Check-Layout ($sizeLabel + ' tab actions remain separate and reachable') {
                     Require-Layout ($btnTabFile.Left -ge $btnTabLive.Right) 'Live and File tab buttons overlap'
                     Require-Layout ($btnManageModels.Left -ge $btnTabFile.Right) 'Model manager overlaps the File tab button'
+                    Require-Layout ($btnConnectAgent.Parent -eq $tabStrip) 'Connect AI agent is not in the tab strip'
+                    Require-Layout ($btnConnectAgent.Left -ge $btnTabFile.Right + [Math]::Floor(8 * $scale)) 'Connect AI agent overlaps the File tab button'
+                    Require-Layout ($btnManageModels.Left -ge $btnConnectAgent.Right + [Math]::Floor(4 * $scale)) 'Connect AI agent overlaps the model manager'
+                    Require-Layout ($btnConnectAgent.Top -eq $btnManageModels.Top -and $btnConnectAgent.Height -eq $btnManageModels.Height) 'Connect AI agent is not aligned with the model manager'
+                    $tw = [Windows.Forms.TextRenderer]::MeasureText($btnConnectAgent.Text, $btnConnectAgent.Font).Width
+                    Require-Layout ($tw -le $btnConnectAgent.Width - [Math]::Floor(12 * $scale)) ('Connect AI agent label does not fit: ' + $tw + ' in ' + $btnConnectAgent.Width)
                     if ($btnManageModels.Right -gt $tabStrip.ClientSize.Width) {
                         Require-Layout ($tabStrip.AutoScroll -and $tabStrip.AutoScrollMinSize.Width -ge $btnManageModels.Right) 'Model manager is outside the tab strip with no scroll reachability'
                     }

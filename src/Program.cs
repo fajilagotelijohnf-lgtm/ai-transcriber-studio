@@ -11,6 +11,8 @@ using System.Windows.Forms;
 namespace AITranscriberInstaller {
  internal static class Program {
   [STAThread] public static int Main(string[] args) {
+   // MCP stdio server: before any WinForms/identity setup, never any UI (spec 5.9).
+   if(args.Length>0 && string.Equals(args[0],"--mcp",StringComparison.Ordinal)) return McpServer.Stdio();
    DesktopIdentity.Apply();Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
    try {
     if(!Environment.Is64BitOperatingSystem || Environment.OSVersion.Version.Major<10 || (Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")??Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE")??"").IndexOf("ARM",StringComparison.OrdinalIgnoreCase)>=0)throw new IOException("This setup supports Windows 10/11 on Intel or AMD 64-bit computers.");

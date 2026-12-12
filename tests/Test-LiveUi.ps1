@@ -75,7 +75,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -647,6 +647,67 @@ Check 'copy button: arrow zone opens the menu, main area and keyboard copy (real
   $script:copyLog.Clear();$zone2=Get-SplitArrowZone 250 46;$script:UiScale=1.5;$z15=Get-SplitArrowZone 250 46;$script:UiScale=1.0
   Require ($z15.Width -eq 42 -and $zone2.Width -eq 28) "zone scaling $($zone2.Width)/$($z15.Width)"
  }finally{$f.Dispose();Remove-Item function:script:Show-CopyAiMenu,function:script:Invoke-CopyForAi -ErrorAction SilentlyContinue}
+}
+Check 'Copy for AI after Stop cuts from the whole-second session start, like MCP' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-after-stop-frac'
+  try{
+   $s.Info.StartLocal=[datetime]'2026-12-11 14:21:00.600'   # status.json sessionStart keeps whole seconds only
+   Set-CoreField '_totalSamples' ([long](16000*(20*60+5)))
+   $s.Finish($null,$null);$s.Dispose()
+   $msg=Copy-ForAi -Minutes 5
+   $got=[Windows.Forms.Clipboard]::GetText()
+   Require ($got.Contains("`n[14:36:05] Eksaktong")) "cutoff not at 14:36:05 (whole-second start + recorded):`n$got"
+  }finally{Set-CoreField '_totalSamples' ([long]0)}
+ }
+}
+Check 'Connect AI agent texts name the install folder exactly' {
+ $t=Get-AgentConnectText 'C:\Program Files\AI Transcriber Studio'
+ Require ($t.Claude -ceq 'claude mcp add ai-transcriber -- "C:\Program Files\AI Transcriber Studio\AITranscriber.exe" --mcp') "claude [$($t.Claude)]"
+ Require ($t.Codex -ceq ("[mcp_servers.ai-transcriber]`r`ncommand = 'C:\Program Files\AI Transcriber Studio\AITranscriber.exe'`r`nargs = [`"--mcp`"]")) "codex [$($t.Codex)]"
+ $q=Get-AgentConnectText "C:\Users\O'Neil\AI Transcriber Studio\"
+ Require ($q.Claude -ceq "claude mcp add ai-transcriber -- `"C:\Users\O'Neil\AI Transcriber Studio\AITranscriber.exe`" --mcp") "trailing slash [$($q.Claude)]"
+ Require ($q.Codex.Contains('command = "C:\\Users\\O''Neil\\AI Transcriber Studio\\AITranscriber.exe"')) "apostrophe needs a TOML basic string [$($q.Codex)]"
+}
+Check 'Connect AI agent Copy uses the busy-clipboard handling' {
+ Use-ClipboardGuard {
+  $msg=Copy-AgentConnectText 'claude mcp add x'
+  Require ($msg -eq 'Nakopya') "msg [$msg]"
+  Require ([Windows.Forms.Clipboard]::GetText() -ceq 'claude mcp add x') 'clipboard text'
+  Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
+  $msg=$null;try{$msg=Copy-AgentConnectText 'y'}catch{throw "threw: $($_.Exception.Message)"}
+  Require ($msg -eq 'Clipboard busy, subukan ulit') "busy msg [$msg]"
+  Start-Sleep -Milliseconds 2200
+ }
+}
+Check 'Connect AI agent dialog shows both snippets read-only with Copy buttons' {
+ Use-ClipboardGuard {
+  $dir='C:\Program Files\AI Transcriber Studio'
+  $d=New-ConnectAgentDialog $dir
+  try{
+   $d.StartPosition='Manual';$d.Location=New-Object Drawing.Point(-3000,-3000);$d.ShowInTaskbar=$false;$d.Show()
+   Require ($d.Text -eq 'Connect AI agent') "title [$($d.Text)]"
+   $all=New-Object Collections.ArrayList;$stack=New-Object Collections.Stack;$stack.Push($d)
+   while($stack.Count){$c=$stack.Pop();[void]$all.Add($c);foreach($k in $c.Controls){$stack.Push($k)}}
+   $boxes=@($all|Where-Object{$_ -is [Windows.Forms.TextBox]}|Sort-Object Top)
+   $copies=@($all|Where-Object{$_ -is [Windows.Forms.Button] -and $_.Text -eq 'Copy'}|Sort-Object Top)
+   $t=Get-AgentConnectText $dir
+   Require ($boxes.Count -eq 2) "text boxes $($boxes.Count)"
+   Require ($boxes[0].ReadOnly -and $boxes[1].ReadOnly) 'text boxes must be read-only'
+   Require ($boxes[0].Text -ceq $t.Claude -and $boxes[1].Text -ceq $t.Codex) 'text box contents'
+   Require ($boxes[1].Multiline) 'Codex block must be multi-line'
+   Require ($copies.Count -eq 2) "copy buttons $($copies.Count)"
+   $copies[0].PerformClick();Require ([Windows.Forms.Clipboard]::GetText() -ceq $t.Claude) 'first Copy'
+   $copies[1].PerformClick();Require ([Windows.Forms.Clipboard]::GetText() -ceq $t.Codex) 'second Copy'
+   Require (@($all|Where-Object{$_ -is [Windows.Forms.Label] -and $_.Text -eq 'Nakopya'}).Count -eq 1) 'copy status not shown in the dialog'
+   foreach($b in @($boxes+$copies)){Require ($b.Right -le $d.ClientSize.Width -and $b.Bottom -le $d.ClientSize.Height) ('control outside the dialog: '+$b.Bounds)}
+  }finally{$d.Dispose()}
+ }
+}
+Check 'Connect AI agent button opens the dialog with the app install folder' {
+ Require ($source.Contains("New-AppButton -Text 'Connect AI agent'")) 'Connect AI agent button missing'
+ Require ($source -match '\$btnConnectAgent\.Add_Click\(\{\s*Show-ConnectAgentDialog\s*\}\)') 'click handler missing'
+ Require ($source -match 'function Show-ConnectAgentDialog \{[\s\S]*?New-ConnectAgentDialog \$WhisperDir[\s\S]*?ShowDialog\(\$form\)') 'dialog must use $WhisperDir (the install folder)'
 }
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"
 if($script:fail){exit 1}
