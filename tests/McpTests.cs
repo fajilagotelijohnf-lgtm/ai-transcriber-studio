@@ -221,6 +221,10 @@ public partial class InstallerTests {
   string tdir=McpSession(troot,tstamp,McpStatus("2026-12-11T14:21:00+08:00",false,false,"",Path.Combine(troot,"Recording_"+tstamp+".wav"),"","2026-12-11T14:41:07+08:00"),File.ReadAllText(Path.Combine(fx,"transcript.md"),Utf8NoBom),out tpointer);
   using(var fs=new FileStream(Path.Combine(troot,"Recording_"+tstamp+".wav"),FileMode.Create)){fs.SetLength(44+(long)(20*60+5)*32000);}
   Check(LiveSession.FormatForAi(tdir,5,new DateTime(2026,12,11,14,41,8))==golden5Stopped,"mcp stopped, final pass running matches golden (says so)");
+  // Ruling 32: the app rewrites status.json every few seconds during the final pass (heartbeat), so a
+  // stopped, unfinished session whose status.json is older than 30 s ended without finishing (crash).
+  Check(LiveSession.FormatForAi(tdir,5,new DateTime(2026,12,11,14,41,35))==golden5Stopped,"mcp stopped, status.json updated 28 s ago is still in the final pass");
+  Check(LiveSession.FormatForAi(tdir,5,new DateTime(2026,12,12,9,0,0))==golden5Stopped.Replace("Status: tumigil na ang recording — ginagawa pa ang final transcript\n","Status: huminto ang recording nang hindi inaasahan\n"),"mcp stopped with a stale status.json (crash during the final pass) says it stopped unexpectedly");
 
   // ---- crash: recording true but status.json not rewritten for > 30 s (it is rewritten every second while recording) ----
   string croot=Fixture(),cpointer,cstamp="20261211_142100_000_crash000";

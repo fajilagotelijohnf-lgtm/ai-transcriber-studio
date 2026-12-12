@@ -1891,6 +1891,10 @@ namespace AudioEngine
     {
         // Minimum gap between automatic status.json writes (tests set 0).
         public static int MinStatusIntervalMs = 1000;
+        // After Stop the UI thread can be busy for minutes (final pass, transcript formatting),
+        // so until Finish a thread-pool timer keeps status.json "updated" fresh: MCP reads an
+        // unfinished session whose status.json is older than 30 s as ended without finishing.
+        public static int HeartbeatMs = 2000;
 
         readonly object _lock = new object();      // in-memory state
         readonly object _fileLock = new object();  // serializes file writes
@@ -1905,6 +1909,8 @@ namespace AudioEngine
         long _lastStatusMs;
         bool _closed;
         bool _hasWrittenStatus;
+        System.Threading.Timer _heartbeat;
+        bool _disposed;
 
         public LiveStore(string sessionDir, LiveSessionInfo info, string pointerPath)
         {
@@ -1979,8 +1985,24 @@ namespace AudioEngine
                 _delay = delaySec; _snapshot = snap; _recording = recording;
                 _info.Stopped = !recording;
                 if (changed) _version++;
+                if (!recording && !_info.Finished && !_disposed && _heartbeat == null && HeartbeatMs > 0)
+                    _heartbeat = new System.Threading.Timer(Heartbeat, null, HeartbeatMs, HeartbeatMs);
             }
             WriteStatus(force);
+        }
+
+        // Thread-pool timer callback (C# only): rewrites status.json while stopped but not finished.
+        void Heartbeat(object state)
+        {
+            lock (_lock) { if (_disposed || _info.Finished || _recording) return; }
+            try { WriteStatus(false); } catch (Exception) { }
+        }
+
+        void StopHeartbeat()
+        {
+            System.Threading.Timer t;
+            lock (_lock) { t = _heartbeat; _heartbeat = null; }
+            if (t != null) t.Dispose();
         }
 
         public void Finish(string finalTranscriptPath, string note)
@@ -2004,14 +2026,17 @@ namespace AudioEngine
                 }
                 catch (IOException) { }
             }
+            StopHeartbeat();
             WriteStatus(true);
             WritePointer("finished");
         }
 
         public void Dispose()
         {
+            StopHeartbeat();
             lock (_lock)
             {
+                _disposed = true;
                 if (_writer != null) { try { _writer.Dispose(); } catch (IOException) { } _writer = null; }
             }
         }

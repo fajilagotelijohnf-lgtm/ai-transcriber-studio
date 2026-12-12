@@ -389,6 +389,28 @@ Check 'store marks the session stopped once status says not recording' {
   $s.UpdateStatus(0,'',$true);if($s.Info.Stopped){throw 'still stopped after recording=true'}
  }finally{$s.Dispose()}
 }
+Check 'status json updated keeps advancing during the final pass (heartbeat, no UI calls)' {
+ # Ruling 32: after Stop the UI thread can be busy for a long time (final pass, transcript
+ # formatting), so the store itself refreshes status.json until Finish; MCP calls an
+ # unfinished session whose status.json is older than 30 s crashed.
+ if([AudioEngine.LiveStore]::HeartbeatMs -le 0 -or [AudioEngine.LiveStore]::HeartbeatMs -gt 5000){throw "heartbeat $([AudioEngine.LiveStore]::HeartbeatMs) ms"}
+ $r=New-Store 'heartbeat';$s=$r[0];$sp=Join-Path $r[1] 'status.json'
+ $read={for($i=0;;$i++){try{return [IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json}catch{if($i -ge 20){throw};Start-Sleep -Milliseconds 25}}}
+ try{
+  $s.UpdateStatus(0,'',$false)
+  $j1=&$read
+  if($j1.recording -ne $false -or $j1.finished -ne $false){throw 'stopped status'}
+  $deadline=[DateTime]::UtcNow.AddSeconds(8);$j2=$j1
+  while([DateTime]::UtcNow -lt $deadline -and $j2.updated -eq $j1.updated){Start-Sleep -Milliseconds 250;$j2=&$read}
+  if($j2.updated -eq $j1.updated){throw "updated stayed $($j1.updated)"}
+  if($j2.recording -ne $false -or $j2.finished -ne $false){throw 'heartbeat changed the state'}
+  $s.Finish($null,$null)
+  $t=(Get-Item -LiteralPath $sp).LastWriteTimeUtc
+  Start-Sleep -Milliseconds ([AudioEngine.LiveStore]::HeartbeatMs+1500)
+  if((Get-Item -LiteralPath $sp).LastWriteTimeUtc -ne $t){throw 'status.json still rewritten after Finish'}
+  if((&$read).finished -ne $true){throw 'finished'}
+ }finally{$s.Dispose()}
+}
 Check 'fixture status.json matches store schema' {
  $j=[IO.File]::ReadAllText((Join-Path $liveFx 'status.json'),$enc)|ConvertFrom-Json
  $keys=$j.PSObject.Properties.Name -join ','

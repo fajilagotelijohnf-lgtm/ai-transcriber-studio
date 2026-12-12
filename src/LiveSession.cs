@@ -18,8 +18,9 @@ namespace AITranscriberInstaller {
   const string EndMarker = "--- tapos na ang recording ---";
   const string FinalPrefix = "Final transcript: ";
   const long TicksPerSample = 625;          // 10^7 / 16000
-  // status.json is rewritten every second while recording; older than this means the app
-  // ended without Stop (crash, End task, power loss).
+  // status.json is rewritten every second while recording, and every ~2 s after Stop until the
+  // final pass finishes (LiveStore heartbeat); older than this on an unfinished session means
+  // the app ended without finishing (crash, End task, power loss).
   const int StaleSeconds = 30;
   static readonly CultureInfo En = new CultureInfo("en-US");
   static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
@@ -64,9 +65,10 @@ namespace AITranscriberInstaller {
   public static string FormatForAi(string sessionDir, int lastMinutes, DateTime nowLocal) {
    State s = Load(sessionDir);
    DateTime now = nowLocal;
-   if (s.Recording && !s.Finished && s.Updated.HasValue && (nowLocal - s.Updated.Value).TotalSeconds > StaleSeconds) {
-    // Not recording any more: cut from the WAV end and drop the frozen ongoing line (MCP only;
-    // Copy for AI runs inside the app, so it never sees this state).
+   if (!s.Finished && s.Updated.HasValue && (nowLocal - s.Updated.Value).TotalSeconds > StaleSeconds) {
+    // Recording or in the final pass, but the app stopped writing: it is gone. Cut from the WAV
+    // end and drop the frozen ongoing line (MCP only; Copy for AI runs inside the app, so it
+    // never sees this state).
     s.Recording = false; s.Crashed = true; s.Partial = "";
    }
    if (s.Finished || !s.Recording) {
