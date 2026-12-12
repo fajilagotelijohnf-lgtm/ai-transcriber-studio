@@ -1,11 +1,14 @@
 using System;
 using System.IO;
+using System.Diagnostics;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using AITranscriberInstaller;
 public partial class InstallerTests {
  static void TestWindows() {
+  TestProcessCleanup();
   Check(WindowsIntegration.Quote("a b")=="\"a b\"","Windows spaced argument quoted");
   Check(WindowsIntegration.Quote("C:\\folder with spaces\\")=="\"C:\\folder with spaces\\\\\"","Windows trailing backslash quoted");
   var psi=WindowsIntegration.AppStartInfo("C:\\folder with spaces\\日本語");
@@ -49,5 +52,35 @@ public partial class InstallerTests {
   Check(File.Exists(unrelated)&&File.ReadAllText(unrelated)=="keep","unrelated transcript survives removal");
   Check(!File.Exists(Path.Combine(dir,"whisper-cli.exe"))&&!File.Exists(Path.Combine(dir,"Transcriber-UI.ps1")),"app-owned files removed");
   Check(!File.Exists(Path.Combine(dir,"whisper-server.exe"))&&!File.Exists(Path.Combine(dir,"ggml-silero-v6.2.0.bin")),"whisper-server and VAD model removed on uninstall");
+ }
+
+ static Process StartCopy(string exe,string args){
+  if(!File.Exists(exe))File.Copy(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"cmd.exe"),exe);
+  var p=Process.Start(new ProcessStartInfo(exe,args){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true});
+  return p;
+ }
+ static void TestProcessCleanup() {
+  string root=Path.Combine(Path.GetTempPath(),"ats-proc-"+Guid.NewGuid().ToString("N")),other=Path.Combine(root,"other"),dir=Path.Combine(root,"inst");
+  Directory.CreateDirectory(other);Directory.CreateDirectory(dir);var started=new List<Process>();
+  try {
+   var mcp=StartCopy(Path.Combine(dir,"AITranscriber.exe"),"/k rem --mcp");started.Add(mcp);
+   System.Threading.Thread.Sleep(500);
+   Check(WindowsIntegration.EndMcpProcesses(dir+"\\")==1&&mcp.WaitForExit(3000),"mcp processes in install dir are ended");
+   var plain=StartCopy(Path.Combine(dir,"AITranscriber.exe"),"/k rem other");started.Add(plain);
+   var foreign=StartCopy(Path.Combine(other,"AITranscriber.exe"),"/k rem --mcp");started.Add(foreign);
+   System.Threading.Thread.Sleep(500);
+   Check(WindowsIntegration.EndMcpProcesses(dir)==0&&!plain.HasExited&&!foreign.HasExited,"non-mcp and other-folder processes are untouched");
+   var ws=StartCopy(Path.Combine(dir,"whisper-server.exe"),"/k rem x");started.Add(ws);
+   var grab=StartCopy(Path.Combine(dir,"ffmpeg.exe"),"/k rem gfxcapture");started.Add(grab);
+   var ff=StartCopy(Path.Combine(dir,"ffmpeg.exe"),"/k rem other");started.Add(ff);
+   var ows=StartCopy(Path.Combine(other,"whisper-server.exe"),"/k rem x");started.Add(ows);
+   System.Threading.Thread.Sleep(500);
+   Check(WindowsIntegration.EndRuntimeOrphans(dir)==2&&ws.WaitForExit(3000)&&grab.WaitForExit(3000),"runtime orphans in install dir are ended");
+   Check(!ff.HasExited&&!ows.HasExited&&!plain.HasExited,"other ffmpeg and other-folder whisper-server untouched");
+  }
+  finally {
+   foreach(var p in started){try{if(!p.HasExited)p.Kill();p.WaitForExit(3000);}catch{}p.Dispose();}
+   try{Directory.Delete(root,true);}catch{}
+  }
  }
 }

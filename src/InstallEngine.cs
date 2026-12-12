@@ -103,6 +103,7 @@ namespace AITranscriberInstaller {
      Log(log,"Version "+c.Version+"; destination: "+directory+"; setup executable: "+executable);
      bool runtimeValid=setup&&RuntimeVerified(directory,record,c);
      Report(progress,"Checking replacement access before downloads");
+     if(setup){int ended=WindowsIntegration.EndMcpProcesses(directory)+WindowsIntegration.EndRuntimeOrphans(directory);if(ended>0)Log(log,"Ended "+ended+" running AI Transcriber process(es) in the install directory");}
      Preflight(directory,record,c,selected,setup,runtimeValid,executable,log,token);
      string stageName=".ats-stage-"+Guid.NewGuid().ToString("N"); stage=SafePath(directory,stageName); System.IO.Directory.CreateDirectory(stage);
      using(var transaction=new PublicationTransaction(record)) {
