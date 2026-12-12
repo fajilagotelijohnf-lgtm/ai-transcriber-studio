@@ -22,12 +22,12 @@ Each recording gets a session folder, `<Save folder>\Recording_<stamp>_live\`. I
 
 - **Copy for AI** puts the live transcript (and the newest snapshot, if any) on the clipboard. Use the ▾ arrow to choose the whole meeting, the last 5 minutes, or the last 15 minutes. The global hotkey **Ctrl+Alt+C** does the same while another app is in front.
 - **Copy audio** saves the audio for the same range into the session folder and copies the file. **Snapshot** captures the screen or window you picked.
-- Optional screen recording is off by default. When it is on, the app also saves `Recording_<stamp>.mp4` next to the audio.
+- Optional screen recording is off by default. When it is on, the app also saves `Recording_<stamp>.mp4` next to the audio. Over a long meeting the sound in the mp4 can drift a few hundred milliseconds from the picture, because the audio follows the capture device's clock.
 
-To let Claude Code or Codex read the live session, click **Connect AI agent**. The dialog shows both commands with a Copy button. For Claude Code, run this once in a terminal (use your own install folder):
+To let Claude Code or Codex read the live session, click **Connect AI agent**. The dialog shows both commands with a Copy button. For Claude Code, run this once in a terminal (use your own install folder). `--scope user` makes the server available in every project; keep the quotes around `--` so PowerShell passes it on:
 
 ```powershell
-claude mcp add ai-transcriber -- "<install dir>\AITranscriber.exe" --mcp
+claude mcp add --scope user ai-transcriber "--" "<install dir>\AITranscriber.exe" --mcp
 ```
 
 For Codex, add this to `%USERPROFILE%\.codex\config.toml`:
@@ -38,7 +38,7 @@ command = '<install dir>\AITranscriber.exe'
 args = ["--mcp"]
 ```
 
-Restart the agent afterwards. The server is read-only and offers four tools: `get_live_transcript`, `get_session_info`, `get_latest_snapshot`, and `get_audio_clip`.
+Restart the agent afterwards. The server reads the session files and offers four tools: `get_live_transcript`, `get_session_info`, `get_latest_snapshot`, and `get_audio_clip`. Each `get_audio_clip` call saves the requested clip as a new WAV in the session folder.
 
 ## Build and test
 

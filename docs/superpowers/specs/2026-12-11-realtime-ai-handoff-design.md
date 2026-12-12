@@ -256,7 +256,7 @@ The detailed survey is in the session notes. These are the points that bind the 
   - It must skip WinForms setup and must **never** show a MessageBox. Errors go to stderr or JSON-RPC errors.
   - It must not take the install or session leases (it must not block setup or uninstall).
   - `AITranscriber.exe` is a GUI-subsystem exe. The builder must confirm that redirected stdio works when Claude Code or Codex launch it. If it doesn't, ship a tiny console-subsystem companion exe and add it to the allow-lists.
-- It is **read-only**. It reads `current-session.json` and that session's folder. No network.
+- It reads `current-session.json` and that session's folder; the only files it writes are the WAV clips `get_audio_clip` saves in that folder. No network.
 - **Tools**
   - `get_live_transcript(last_minutes?)`: same markdown as Copy for AI, including the ongoing line. With no argument it returns the whole session. When nothing is recording, it returns the most recent session (final transcript if available) and says so.
   - `get_session_info()`: the status.json content.
@@ -267,7 +267,7 @@ The detailed survey is in the session notes. These are the points that bind the 
   - end them before publishing or removing files. They are read-only and stateless, and the agent restarts them on its next call.
   Add installer tests for this.
 - In the app, a **"Connect AI agent"** help dialog shows and copies:
-  - `claude mcp add ai-transcriber -- "<install dir>\AITranscriber.exe" --mcp`
+  - `claude mcp add --scope user ai-transcriber "--" "<install dir>\AITranscriber.exe" --mcp`
   - the equivalent Codex `config.toml` snippet.
 
 ### 5.10 Fallback

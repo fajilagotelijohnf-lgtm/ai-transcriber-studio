@@ -216,7 +216,8 @@ namespace AITranscriberInstaller {
     if(!extracted.Add(output)) throw new IOException("Duplicate runtime archive entry.");
     string path=SafePath(stage,output); using(var input=entry.Open()) using(var target=File.Create(path)) input.CopyTo(target);
    }
-   if(!File.Exists(SafePath(stage,ffmpeg?"ffmpeg.exe":"whisper-cli.exe"))) throw new IOException("The runtime archive does not contain the required executable.");
+   foreach(string required in ffmpeg?new[]{"ffmpeg.exe"}:new[]{"whisper-cli.exe","whisper-server.exe"})
+    if(!File.Exists(SafePath(stage,required))) throw new IOException("The runtime archive does not contain the required executable "+required+".");
   }
   public static ModelState[] GetModelStates(string directory,Catalog c) {
    directory=NormalizeDirectory(directory);
