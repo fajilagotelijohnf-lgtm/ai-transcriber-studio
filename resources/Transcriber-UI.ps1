@@ -182,6 +182,7 @@ namespace AudioEngine
                     { if (e.Data == null) _errorClosed=true; else { lock (_lock) { AppendBounded(_err,e.Data); } } };
                 }
                 if (!_p.Start()) { Error = "Process failed to start."; return false; }
+                ChildJob.Add(_p);   // dies with this process, even when the host is killed
                 if (redirect) { _p.BeginOutputReadLine(); _p.BeginErrorReadLine(); }
                 if (input) { lock (_inLock) { _in = _p.StandardInput; _in.AutoFlush = true; } }
                 _started = true;
@@ -1352,6 +1353,85 @@ namespace AudioEngine
                 for (int j = 0; j <= m; j++) d0[j] = d1[j];
             }
             return d0[m];
+        }
+    }
+
+    /// <summary>
+    /// One kill-on-close job object for every child the app starts (whisper-server,
+    /// whisper-cli, the screen, snapshot and mux FFmpeg). Its only handle lives in this
+    /// process, so when powershell.exe ends for any reason (crash, Task Manager, logoff)
+    /// Windows closes it and ends the children. Best effort: without a job the app
+    /// still works and FormClosing still stops its children.
+    /// </summary>
+    public static class ChildJob
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct BasicLimits
+        {
+            public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass, SchedulingClass;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct IoCounters { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ExtendedLimits
+        {
+            public BasicLimits Basic;
+            public IoCounters Io;
+            public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+        }
+        const int JobObjectExtendedLimitInformation = 9;
+        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimits info, uint length);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+
+        static readonly object _lock = new object();
+        static IntPtr _job;
+        static bool _tried;
+
+        // The job handle (IntPtr.Zero when it could not be created). Never closed while the app runs.
+        public static IntPtr Handle
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    if (_tried) return _job;
+                    _tried = true;
+                    try
+                    {
+                        IntPtr h = CreateJobObject(IntPtr.Zero, null);
+                        if (h == IntPtr.Zero) return IntPtr.Zero;
+                        ExtendedLimits info = new ExtendedLimits();
+                        info.Basic.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                        if (!SetInformationJobObject(h, JobObjectExtendedLimitInformation, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimits))))
+                        {
+                            CloseHandle(h);
+                            return IntPtr.Zero;
+                        }
+                        _job = h;
+                    }
+                    catch (Exception) { _job = IntPtr.Zero; }
+                    return _job;
+                }
+            }
+        }
+
+        public static bool Add(Process p)
+        {
+            try
+            {
+                IntPtr job = Handle;
+                return job != IntPtr.Zero && p != null && AssignProcessToJobObject(job, p.Handle);
+            }
+            catch (Exception) { return false; }
         }
     }
 

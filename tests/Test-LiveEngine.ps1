@@ -715,6 +715,47 @@ Check 'stop reports not drained when audio at the live edge cannot be read' {
  }finally{Close-Live $x}
 }
 
+# ---- kill-on-close job object: children die with the app's PowerShell host ----
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JobProbe
+{
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+}
+'@
+$ping=Join-Path $env:SystemRoot 'System32\PING.EXE'
+Check 'children started by ProcRunner are in the kill-on-close job' {
+ $r=New-Object AudioEngine.ProcRunner
+ try{
+  if(-not $r.Start($ping,'-n 30 127.0.0.1',$fixture,$true)){throw $r.Error}
+  $p=[Diagnostics.Process]::GetProcessById($r.Id)
+  $in=$false
+  if(-not [JobProbe]::IsProcessInJob($p.Handle,[AudioEngine.ChildJob]::Handle,[ref]$in)){throw 'IsProcessInJob failed'}
+  if(-not $in){throw 'child is not in the job'}
+  $r2=New-Object AudioEngine.ProcRunner
+  try{
+   if(-not $r2.StartWithInput($ping,'-n 30 127.0.0.1',$fixture)){throw $r2.Error}
+   $in=$false;[void][JobProbe]::IsProcessInJob(([Diagnostics.Process]::GetProcessById($r2.Id)).Handle,[AudioEngine.ChildJob]::Handle,[ref]$in)
+   if(-not $in){throw 'child with stdin is not in the job'}
+  }finally{$r2.Kill();$r2.Dispose()}
+ }finally{$r.Kill();$r.Dispose()}
+}
+Check 'a child dies when its host process is killed' {
+ $pidFile=Join-Path $fixture 'job-child.pid';$hostScript=Join-Path $fixture 'job-host.ps1'
+ [IO.File]::WriteAllText($hostScript,("Add-Type -Path '{0}'`n`$r=New-Object AudioEngine.ProcRunner`nif(`$r.Start('{1}','-n 120 127.0.0.1','{2}',`$true)){{[IO.File]::WriteAllText('{3}',[string]`$r.Id)}}`nStart-Sleep -Seconds 120`n" -f $engineDll,$ping,$fixture,$pidFile))
+ $h=Start-Process powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$hostScript`"") -WindowStyle Hidden -PassThru
+ $child=$null
+ try{
+  Wait-For {[IO.File]::Exists($pidFile) -and (Get-Item -LiteralPath $pidFile).Length -gt 0} 30000 'host started its child'
+  $child=Get-Process -Id ([int][IO.File]::ReadAllText($pidFile))
+  Stop-Process -Id $h.Id -Force
+  if(-not $child.WaitForExit(5000)){throw 'child outlived its killed host'}
+ }finally{
+  if(-not $h.HasExited){Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue}
+  if($null -ne $child -and -not $child.HasExited){try{$child.Kill()}catch{}}
+ }
+}
 }finally{
  try{[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}catch{}
  Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
