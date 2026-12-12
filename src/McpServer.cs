@@ -5,8 +5,8 @@ using System.IO;
 using System.Text;
 using System.Web.Script.Serialization;
 namespace AITranscriberInstaller {
- // `AITranscriber.exe --mcp`: a read-only MCP server over stdio (newline-delimited
- // JSON-RPC 2.0). Stateless: every request works without initialize. Never shows UI;
+ // `AITranscriber.exe --mcp`: an MCP server over stdio (newline-delimited JSON-RPC 2.0)
+ // that reads the current live session; get_audio_clip saves a WAV into its folder. Stateless: every request works without initialize. Never shows UI;
  // stdout carries JSON-RPC only, diagnostics go to stderr.
  public static class McpServer {
   public const string ServerName = "ai-transcriber", ServerVersion = "1.3.0", LatestProtocol = "2026-07-28";

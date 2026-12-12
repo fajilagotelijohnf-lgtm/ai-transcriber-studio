@@ -1298,7 +1298,8 @@ namespace AudioEngine
             }
             byte[] bytes = new byte[len * 2];
             Buffer.BlockCopy(buf, 0, bytes, 0, bytes.Length);
-            try { SaveWavFile(wavPath, bytes, SampleRate, 1, 16); }
+            // A new clip never replaces a file (MCP get_audio_clip writes the same names).
+            try { SaveWavFile(wavPath, bytes, SampleRate, 1, 16, true); }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
             return true;
@@ -1325,11 +1326,27 @@ namespace AudioEngine
 
         static void SaveWavFile(string path, byte[] pcm, int sampleRate, short channels, short bits)
         {
-            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
-            using (var bw = new BinaryWriter(fs))
+            SaveWavFile(path, pcm, sampleRate, channels, bits, false);
+        }
+
+        // createNew: fail if the file exists, and delete only a file this call created when writing fails.
+        static void SaveWavFile(string path, byte[] pcm, int sampleRate, short channels, short bits, bool createNew)
+        {
+            var fs = new FileStream(path, createNew ? FileMode.CreateNew : FileMode.Create, FileAccess.Write, FileShare.Read);
+            bool complete = false;
+            try
             {
-                WriteWavHeader(bw, pcm.Length, sampleRate, channels, bits);
-                bw.Write(pcm);
+                using (fs)
+                using (var bw = new BinaryWriter(fs))
+                {
+                    WriteWavHeader(bw, pcm.Length, sampleRate, channels, bits);
+                    bw.Write(pcm);
+                }
+                complete = true;
+            }
+            finally
+            {
+                if (createNew && !complete) { try { File.Delete(path); } catch (Exception) { } }
             }
         }
 
@@ -1793,6 +1810,7 @@ namespace AudioEngine
     {
         public DateTime StartLocal; public string Model; public string LanguageLabel; public string Engine;
         public string MasterWav; public string FinalTranscript; public bool Finished;
+        public bool Stopped;   // capture has stopped (status.json recording:false); the final pass may still run
     }
 
     public static class LiveFormat
@@ -1858,7 +1876,13 @@ namespace AudioEngine
                 if (lines != null && lines.Length > 0 && lastMinutes > 0) sb.Append("(walang bagong nasabi sa huling ").Append(lastMinutes.ToString(CultureInfo.InvariantCulture)).Append(" min)\n");
                 else sb.Append("(wala pang nasasabi)\n");
             }
-            if (info.Finished) sb.Append("Status: tapos na ang recording \u2014 final transcript: ").Append(info.FinalTranscript).Append('\n');
+            // Same status lines as LiveSession.Format (MCP); keep both byte-identical.
+            if (info.Finished)
+            {
+                if (string.IsNullOrEmpty(info.FinalTranscript)) sb.Append("Status: tapos na ang recording\n");
+                else sb.Append("Status: tapos na ang recording \u2014 final transcript: ").Append(info.FinalTranscript).Append('\n');
+            }
+            else if (info.Stopped) sb.Append("Status: tumigil na ang recording \u2014 ginagawa pa ang final transcript\n");
             return sb.ToString();
         }
     }
@@ -1953,6 +1977,7 @@ namespace AudioEngine
                 bool changed = _delay != delaySec || _snapshot != snap || _recording != recording;
                 force = _recording != recording || _snapshot != snap;
                 _delay = delaySec; _snapshot = snap; _recording = recording;
+                _info.Stopped = !recording;
                 if (changed) _version++;
             }
             WriteStatus(force);
@@ -1964,7 +1989,7 @@ namespace AudioEngine
             {
                 _info.Finished = true;
                 if (!string.IsNullOrEmpty(finalTranscriptPath)) _info.FinalTranscript = finalTranscriptPath;
-                _recording = false;
+                _recording = false; _info.Stopped = true;
                 _partial = "";
                 _version++;
                 try
@@ -4928,7 +4953,7 @@ function Write-WavStream {
     param([long]$From, [long]$To, [string]$Path)
     $len = $To - $From
     if ($len -le 0 -or $len -gt 1000000000) { return $false }
-    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read, 65536)
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read, 65536)   # never replaces a clip
     $complete = $false
     try {
         $bw = New-Object IO.BinaryWriter($fs)
@@ -4967,15 +4992,21 @@ function Copy-LiveAudio {
     if ($total -le 0) { return 'Wala pang audio' }
     $from = if ($Minutes -le 0) { [long]0 } else { [Math]::Max([long]0, $total - [long]$Minutes * 60 * 16000) }
     $stamp = Get-Date -Format 'HHmmss'
-    $name = if ($Minutes -le 0) { "audio_full_$stamp.wav" } else { "audio_last${Minutes}min_$stamp.wav" }
+    $base = if ($Minutes -le 0) { "audio_full_$stamp" } else { "audio_last${Minutes}min_$stamp" }
+    # MCP get_audio_clip uses the same names in this folder: take a free one (_2, _3, ...)
+    # and create it new, so another writer's clip is never replaced or deleted.
+    $name = $base + '.wav'
+    for ($n = 2; [IO.File]::Exists((Join-Path $dir $name)); $n++) { $name = $base + '_' + $n + '.wav' }
     $path = Join-Path $dir $name
     $prevCursor = [System.Windows.Forms.Cursor]::Current
     $keep = $false
+    $written = $false
     try {
         [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
         $ok = if (($total - $from) -le $script:CopyAudioSnapshotMaxSamples) { [AudioEngine.CoreAudio]::SnapshotRange($from, $total, $path) }
               else { Write-WavStream -From $from -To $total -Path $path }
         if (-not $ok) { return 'Hindi makopya ang audio' }
+        $written = $true
         $list = New-Object System.Collections.Specialized.StringCollection
         [void]$list.Add($path)
         $data = New-Object System.Windows.Forms.DataObject
@@ -4988,7 +5019,7 @@ function Copy-LiveAudio {
         return 'Hindi makopya ang audio: ' + $_.Exception.Message
     } finally {
         [System.Windows.Forms.Cursor]::Current = $prevCursor
-        if (-not $keep) { try { [IO.File]::Delete($path) } catch { } }   # failed or busy: no orphan wav in the session folder
+        if ($written -and -not $keep) { try { [IO.File]::Delete($path) } catch { } }   # busy clipboard: no orphan wav (only our own file)
     }
 }
 
@@ -5017,15 +5048,17 @@ function Invoke-HotkeyTick {
 # ==============================================================================
 #  CONNECT AI AGENT
 # ==============================================================================
-# Spec 5.9: how to register `AITranscriber.exe --mcp` (read-only MCP server for the
-# live session) with Claude Code or Codex. $InstallDir is the app's own folder.
+# Spec 5.9: how to register `AITranscriber.exe --mcp` (MCP server that reads the live
+# session and saves requested audio clips into its folder) with Claude Code or Codex.
+# $InstallDir is the app's own folder. --scope user registers it for every project;
+# the quoted "--" survives the npm claude.ps1 shim, which drops a bare --.
 function Get-AgentConnectText {
     param([string]$InstallDir)
     $exe = [IO.Path]::Combine($InstallDir.TrimEnd('\', '/'), 'AITranscriber.exe')
     # TOML literal strings cannot hold an apostrophe; fall back to an escaped basic string.
     $command = if ($exe.Contains("'")) { '"' + $exe.Replace('\', '\\').Replace('"', '\"') + '"' } else { "'" + $exe + "'" }
     [pscustomobject]@{
-        Claude = 'claude mcp add ai-transcriber -- "' + $exe + '" --mcp'
+        Claude = 'claude mcp add --scope user ai-transcriber "--" "' + $exe + '" --mcp'
         Codex  = "[mcp_servers.ai-transcriber]`r`ncommand = $command`r`nargs = [`"--mcp`"]"
     }
 }
@@ -5058,7 +5091,7 @@ function New-ConnectAgentDialog {
     if ($FontUI) { $dlg.Font = $FontUI }
     $mono = if ($FontMono) { $FontMono } else { New-Object System.Drawing.Font('Consolas', 9.5) }
     $intro = New-Object System.Windows.Forms.Label
-    $intro.Text = 'Let Claude Code or Codex read the live transcript, snapshot and audio of your recording. The agent starts AITranscriber.exe --mcp, which only reads the session files on this PC.'
+    $intro.Text = 'Let Claude Code or Codex read the live transcript, snapshot and audio of your recording. The agent starts AITranscriber.exe --mcp, which reads the session files on this PC and saves the audio clips the agent asks for in the session folder.'
     $intro.Bounds = [System.Drawing.Rectangle]::new(14, 12, 772, 36)
     $lblStatus = New-Object System.Windows.Forms.Label
     $lblStatus.Bounds = [System.Drawing.Rectangle]::new(14, 262, 600, 22)

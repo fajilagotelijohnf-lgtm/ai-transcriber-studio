@@ -6,22 +6,27 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 namespace AITranscriberInstaller {
- // Read-only view of a live session folder written by the app (LiveStore in
+ // View of a live session folder written by the app (LiveStore in
  // resources\Transcriber-UI.ps1): status.json, transcript.md, snapshots\ and the
- // master WAV next to the folder. FormatForAi is a port of AudioEngine.LiveFormat.ForAi
- // and must stay byte-identical to it (golden files in tests\fixtures\live-session).
+ // master WAV next to the folder. It only reads them, except WriteAudioClip, which saves
+ // a clip into the session folder. Paths in status.json are used only inside that session.
+ // FormatForAi is a port of AudioEngine.LiveFormat.ForAi and must stay byte-identical to
+ // it (golden files in tests\fixtures\live-session).
  public static class LiveSession {
   public const string NoSession = "Walang naka-record na session pa.";
   const string EndMarker = "--- tapos na ang recording ---";
   const string FinalPrefix = "Final transcript: ";
   const long TicksPerSample = 625;          // 10^7 / 16000
+  // status.json is rewritten every second while recording; older than this means the app
+  // ended without Stop (crash, End task, power loss).
+  const int StaleSeconds = 30;
   static readonly CultureInfo En = new CultureInfo("en-US");
   static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
 
   sealed class Line { public DateTime WallClock; public string Text; }
   sealed class State {
-   public string Dir; public DateTime Start; public bool Recording, Finished; public DateTime? Updated;
-   public string Language = "", Model = "", Partial = "", FinalTranscript = "", MasterWav = "", LatestSnapshot = "";
+   public string Dir; public DateTime Start; public bool Recording, Finished, Crashed; public DateTime? Updated;
+   public string Language = "", Model = "", Partial = "", FinalTranscript = "", LatestSnapshot = "";
    public List<Line> Lines = new List<Line>();
   }
 
@@ -36,7 +41,8 @@ namespace AITranscriberInstaller {
     if (string.IsNullOrEmpty(pointerPath) || !File.Exists(pointerPath)) return null;
     var json = ParseObject(ReadText(pointerPath));
     string dir = json == null ? null : Str(json, "sessionDir");
-    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+    // Only a session folder (the app writes status.json first) is read or written into.
+    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir) || !File.Exists(Path.Combine(dir, "status.json"))) return null;
     return dir;
    } catch (Exception e) {
     if (e is IOException || e is UnauthorizedAccessException || e is ArgumentException || e is InvalidOperationException || e is NotSupportedException) return null;
@@ -50,6 +56,11 @@ namespace AITranscriberInstaller {
   public static string FormatForAi(string sessionDir, int lastMinutes, DateTime nowLocal) {
    State s = Load(sessionDir);
    DateTime now = nowLocal;
+   if (s.Recording && !s.Finished && s.Updated.HasValue && (nowLocal - s.Updated.Value).TotalSeconds > StaleSeconds) {
+    // Not recording any more: cut from the WAV end and drop the frozen ongoing line (MCP only;
+    // Copy for AI runs inside the app, so it never sees this state).
+    s.Recording = false; s.Crashed = true; s.Partial = "";
+   }
    if (s.Finished || !s.Recording) {
     // After Stop "last N min" is cut from the end of the recording, as Copy for AI
     // does (whole-second session start + recorded samples / 16000 s).
@@ -84,14 +95,19 @@ namespace AITranscriberInstaller {
     if (s.Lines.Count > 0 && lastMinutes > 0) sb.Append("(walang bagong nasabi sa huling ").Append(lastMinutes.ToString(CultureInfo.InvariantCulture)).Append(" min)\n");
     else sb.Append("(wala pang nasasabi)\n");
    }
-   if (s.Finished) sb.Append("Status: tapos na ang recording — final transcript: ").Append(s.FinalTranscript).Append('\n');
+   if (s.Finished) {
+    if (string.IsNullOrEmpty(s.FinalTranscript)) sb.Append("Status: tapos na ang recording\n");
+    else sb.Append("Status: tapos na ang recording — final transcript: ").Append(s.FinalTranscript).Append('\n');
+   }
+   else if (s.Crashed) sb.Append("Status: huminto ang recording nang hindi inaasahan\n");
+   else if (!s.Recording) sb.Append("Status: tumigil na ang recording — ginagawa pa ang final transcript\n");
    return sb.ToString();
   }
 
   public static string LatestSnapshot(string sessionDir) {
    string fromStatus = null;
    try { fromStatus = Load(sessionDir).LatestSnapshot; } catch (Exception) { }   // best effort: fall back to the folder
-   if (!string.IsNullOrEmpty(fromStatus) && File.Exists(fromStatus)) return fromStatus;
+   if (IsSessionSnapshot(sessionDir, fromStatus) && File.Exists(fromStatus)) return fromStatus;
    string dir = Path.Combine(sessionDir, "snapshots");
    if (!Directory.Exists(dir)) return null;
    string best = null; DateTime bestTime = DateTime.MinValue;
@@ -100,6 +116,17 @@ namespace AITranscriberInstaller {
     if (best == null || t > bestTime || (t == bestTime && string.CompareOrdinal(f, best) > 0)) { best = f; bestTime = t; }
    }
    return best;
+  }
+
+  // Only <sessionDir>\snapshots\*.jpg, compared as full paths, so "..", other folders,
+  // shares and device paths are never opened (or even probed) on status.json's word.
+  static bool IsSessionSnapshot(string sessionDir, string path) {
+   if (string.IsNullOrEmpty(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal)) return false;
+   try {
+    string full = Path.GetFullPath(path);
+    string dir = Path.GetFullPath(Path.Combine(sessionDir, "snapshots")).TrimEnd('\\') + "\\";
+    return full.StartsWith(dir, StringComparison.OrdinalIgnoreCase) && full.IndexOf('\\', dir.Length) < 0 && full.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase);
+   } catch (Exception) { return false; }
   }
 
   public static byte[] ReadShared(string path) {
@@ -170,16 +197,15 @@ namespace AITranscriberInstaller {
 
   static long WavSamples(long fileLength) { return Math.Max(0L, (fileLength - 44) / 2); }
 
-  // status.json "masterWav", else the app's naming: <dest>\Recording_<stamp>_live <-> <dest>\Recording_<stamp>.wav
+  // The app's master WAV is the session folder's sibling: <dest>\Recording_<stamp>_live <->
+  // <dest>\Recording_<stamp>.wav. status.json "masterWav" names that same file; any other
+  // path there is ignored.
   static string MasterWavPath(State s) {
-   if (!string.IsNullOrEmpty(s.MasterWav) && File.Exists(s.MasterWav)) return s.MasterWav;
    string dir = s.Dir.TrimEnd('\\', '/');
    string name = Path.GetFileName(dir), parent = Path.GetDirectoryName(dir);
-   if (parent != null && name.EndsWith("_live", StringComparison.OrdinalIgnoreCase)) {
-    string derived = Path.Combine(parent, name.Substring(0, name.Length - 5) + ".wav");
-    if (File.Exists(derived)) return derived;
-   }
-   return null;
+   if (parent == null || !name.EndsWith("_live", StringComparison.OrdinalIgnoreCase)) return null;
+   string derived = Path.Combine(parent, name.Substring(0, name.Length - 5) + ".wav");
+   return File.Exists(derived) ? derived : null;
   }
 
   static State Load(string sessionDir) {
@@ -195,7 +221,7 @@ namespace AITranscriberInstaller {
    s.Finished = true.Equals(Get(st, "finished"));
    s.Language = Str(st, "language") ?? ""; s.Model = Str(st, "model") ?? "";
    s.Partial = Str(st, "partial") ?? ""; s.FinalTranscript = Str(st, "finalTranscript") ?? "";
-   s.MasterWav = Str(st, "masterWav") ?? ""; s.LatestSnapshot = Str(st, "latestSnapshot") ?? "";
+   s.LatestSnapshot = Str(st, "latestSnapshot") ?? "";
    string md = Path.Combine(sessionDir, "transcript.md");
    if (File.Exists(md)) ParseTranscript(ReadText(md), s);
    if (s.Finished) s.Partial = "";

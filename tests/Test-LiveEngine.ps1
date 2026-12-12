@@ -305,6 +305,21 @@ Check 'empty session says wala pang nasasabi' {
  $g2=[AudioEngine.LiveFormat]::ForAi($i,(New-Object 'AudioEngine.LiveLine[]' 0),'',15,$liveNow)
  if(-not $g2.Contains('huling 15 min') -or -not $g2.EndsWith("Status: tapos na ang recording $dash final transcript: C:\x\final.txt`n")){throw $g2}
 }
+Check 'status lines: stopped matches golden, finished with and without a final transcript' {
+ $lines=Read-FixtureLines
+ $i=New-LiveInfo;$i.Stopped=$true
+ $got=[AudioEngine.LiveFormat]::ForAi($i,$lines,'',5,$liveNow)
+ $want=[IO.File]::ReadAllText((Join-Path $liveFx 'expected-stopped-last5.md'),$enc)
+ if($got -cne $want){throw "stopped differs from expected-stopped-last5.md`n$got"}
+ $last="[14:40:41] Sige, so recap natin: Jun ang bahala sa Android bug, Carla sa breakdown.`n"
+ $i.Finished=$true
+ $g=[AudioEngine.LiveFormat]::ForAi($i,$lines,'',5,$liveNow)
+ if(-not $g.EndsWith($last+"Status: tapos na ang recording`n")){throw "finished without a path`n$g"}
+ $i.FinalTranscript='C:\x\final.txt'
+ $g=[AudioEngine.LiveFormat]::ForAi($i,$lines,'',5,$liveNow)
+ if(-not $g.EndsWith($last+"Status: tapos na ang recording $dash final transcript: C:\x\final.txt`n")){throw "finished with a path`n$g"}
+ if(([AudioEngine.LiveFormat]::ForAi((New-LiveInfo),$lines,'',5,$liveNow)).Contains('Status:')){throw 'recording session has a status line'}
+}
 Check 'json escaping' {
  $j=[AudioEngine.LiveFormat]::Json("a`"b\c`n`r`t"+[char]1+[char]0x00f1)
  if($j -ne ('"a\"b\\c\n\r\t\u0001'+[char]0x00f1+'"')){throw $j}
@@ -366,11 +381,19 @@ Check 'pointer file tracks session' {
   if($j.finished -ne $true -or $j.recording -ne $false){throw 'status'}
  }finally{$s.Dispose()}
 }
+Check 'store marks the session stopped once status says not recording' {
+ $r=New-Store 'stopped';$s=$r[0]
+ try{
+  if($s.Info.Stopped){throw 'a new store is stopped'}
+  $s.UpdateStatus(0,'',$false);if(-not $s.Info.Stopped){throw 'not stopped after recording=false'}
+  $s.UpdateStatus(0,'',$true);if($s.Info.Stopped){throw 'still stopped after recording=true'}
+ }finally{$s.Dispose()}
+}
 Check 'fixture status.json matches store schema' {
  $j=[IO.File]::ReadAllText((Join-Path $liveFx 'status.json'),$enc)|ConvertFrom-Json
  $keys=$j.PSObject.Properties.Name -join ','
  if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
- foreach($f in 'transcript.md','status.json','expected-last5.md','expected-all.md'){$b=[IO.File]::ReadAllBytes((Join-Path $liveFx $f));if($b[0] -eq 0xEF){throw "BOM in $f"};if($b -contains 13){throw "CR in $f"}}
+ foreach($f in 'transcript.md','status.json','expected-last5.md','expected-all.md','expected-stopped-last5.md'){$b=[IO.File]::ReadAllBytes((Join-Path $liveFx $f));if($b[0] -eq 0xEF){throw "BOM in $f"};if($b -contains 13){throw "CR in $f"}}
 }
 Check 'window with lines but none inside says walang bagong nasabi' {
  $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:21:12';$l.Text='x'

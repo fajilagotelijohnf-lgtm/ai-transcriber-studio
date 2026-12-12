@@ -715,10 +715,10 @@ Check 'Copy for AI after Stop cuts from the whole-second session start, like MCP
 }
 Check 'Connect AI agent texts name the install folder exactly' {
  $t=Get-AgentConnectText 'C:\Program Files\AI Transcriber Studio'
- Require ($t.Claude -ceq 'claude mcp add ai-transcriber -- "C:\Program Files\AI Transcriber Studio\AITranscriber.exe" --mcp') "claude [$($t.Claude)]"
+ Require ($t.Claude -ceq 'claude mcp add --scope user ai-transcriber "--" "C:\Program Files\AI Transcriber Studio\AITranscriber.exe" --mcp') "claude [$($t.Claude)]"
  Require ($t.Codex -ceq ("[mcp_servers.ai-transcriber]`r`ncommand = 'C:\Program Files\AI Transcriber Studio\AITranscriber.exe'`r`nargs = [`"--mcp`"]")) "codex [$($t.Codex)]"
  $q=Get-AgentConnectText "C:\Users\O'Neil\AI Transcriber Studio\"
- Require ($q.Claude -ceq "claude mcp add ai-transcriber -- `"C:\Users\O'Neil\AI Transcriber Studio\AITranscriber.exe`" --mcp") "trailing slash [$($q.Claude)]"
+ Require ($q.Claude -ceq "claude mcp add --scope user ai-transcriber `"--`" `"C:\Users\O'Neil\AI Transcriber Studio\AITranscriber.exe`" --mcp") "trailing slash [$($q.Claude)]"
  Require ($q.Codex.Contains('command = "C:\\Users\\O''Neil\\AI Transcriber Studio\\AITranscriber.exe"')) "apostrophe needs a TOML basic string [$($q.Codex)]"
 }
 Check 'Connect AI agent Copy uses the busy-clipboard handling' {
@@ -739,6 +739,8 @@ Check 'Connect AI agent dialog shows both snippets read-only with Copy buttons' 
   try{
    $d.StartPosition='Manual';$d.Location=New-Object Drawing.Point(-3000,-3000);$d.ShowInTaskbar=$false;$d.Show()
    Require ($d.Text -eq 'Connect AI agent') "title [$($d.Text)]"
+   $intro=@($d.Controls|Where-Object{$_ -is [Windows.Forms.Label] -and $_.Text.Contains('--mcp')})
+   Require ($intro.Count -eq 1 -and -not $intro[0].Text.Contains('only reads') -and $intro[0].Text.Contains('saves the audio clips')) ('intro must say the server writes audio clips: '+$intro[0].Text)
    $all=New-Object Collections.ArrayList;$stack=New-Object Collections.Stack;$stack.Push($d)
    while($stack.Count){$c=$stack.Pop();[void]$all.Add($c);foreach($k in $c.Controls){$stack.Push($k)}}
    $boxes=@($all|Where-Object{$_ -is [Windows.Forms.TextBox]}|Sort-Object Top)
@@ -760,6 +762,48 @@ Check 'Connect AI agent button opens the dialog with the app install folder' {
  Require ($source.Contains("New-AppButton -Text 'Connect AI agent'")) 'Connect AI agent button missing'
  Require ($source -match '\$btnConnectAgent\.Add_Click\(\{\s*Show-ConnectAgentDialog\s*\}\)') 'click handler missing'
  Require ($source -match 'function Show-ConnectAgentDialog \{[\s\S]*?New-ConnectAgentDialog \$WhisperDir[\s\S]*?ShowDialog\(\$form\)') 'dialog must use $WhisperDir (the install folder)'
+}
+Check 'Copy for AI after Stop, before the final transcript, matches the stopped golden' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-stopped'
+  try{
+   $s.SetPartial('')
+   Set-CoreField '_totalSamples' ([long](16000*(20*60+5)))
+   $s.UpdateStatus(0,'',$false)   # Update-LiveFeed once capture stops: status.json says recording false
+   $msg=Copy-ForAi -Minutes 5
+   Require ($msg -eq 'Nakopya: huling 5 min') "msg [$msg]"
+   $got=[Windows.Forms.Clipboard]::GetText()
+   Require ($got -ceq [IO.File]::ReadAllText((Join-Path $script:copyFx 'expected-stopped-last5.md'),$script:utf8)) "differs from expected-stopped-last5.md:`n$got"
+   $s.Finish($null,$null)
+   $null=Copy-ForAi -Minutes 5
+   Require ([Windows.Forms.Clipboard]::GetText().EndsWith("Status: tapos na ang recording`n")) ('finished without a final path: '+[Windows.Forms.Clipboard]::GetText())
+  }finally{Set-CoreField '_totalSamples' ([long]0);$s.Dispose()}
+ }
+}
+Check 'Copy audio never overwrites or deletes another clip with the same name' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-collide'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-collide.wav');Write-CoreRamp 2
+   function script:Get-Date{param([string]$Format)'143005'}
+   $taken=Join-Path $script:liveSessionDir 'audio_last5min_143005.wav';[IO.File]::WriteAllBytes($taken,[byte[]](1,2,3))
+   $msg=Copy-LiveAudio -Minutes 5
+   $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   Require ([IO.Path]::GetFileName($f) -eq 'audio_last5min_143005_2.wav') "name [$f] msg [$msg]"
+   Require ($msg -eq 'Nakopya ang audio (audio_last5min_143005_2.wav)') "msg [$msg]"
+   Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'the existing clip was overwritten'
+   Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
+   $msg=Copy-LiveAudio -Minutes 5
+   Require ($msg -eq 'Clipboard busy, subukan ulit') "busy msg [$msg]"
+   Require ([IO.File]::Exists($taken) -and [IO.File]::Exists($f)) 'a busy copy deleted another clip'
+   Require (-not [IO.File]::Exists((Join-Path $script:liveSessionDir 'audio_last5min_143005_3.wav'))) 'a busy copy left its own wav'
+   Start-Sleep -Milliseconds 2200
+   $script:CopyAudioSnapshotMaxSamples=16000   # the streaming path picks a free name too
+   $msg=Copy-LiveAudio -Minutes 5
+   Require ($msg -eq 'Nakopya ang audio (audio_last5min_143005_3.wav)') "stream msg [$msg]"
+   Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'streaming copy overwrote the existing clip'
+  }finally{$script:CopyAudioSnapshotMaxSamples=16000*60*20;Remove-Item function:script:Get-Date -ErrorAction SilentlyContinue;Close-CoreWav;$s.Dispose()}
+ }
 }
 Check 'hotkey presses during a busy period copy at once and are never queued' {
  $script:hotkeyLog=New-Object Collections.ArrayList
