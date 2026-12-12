@@ -338,7 +338,7 @@ Check 'status json is atomic and parseable' {
   $ok,$bad=($res[0] -split ',')
   if([int]$bad -ne 0 -or [int]$ok -lt 1){throw "parse failures bad=$bad ok=$ok"}
   $j=[IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json
-  if($j.partial -ne $weird){throw "partial $($j.partial)"}
+  if($j.partial -ne $weird.Replace("`n",' ')){throw "partial $($j.partial)"}
   if([double]$j.delaySeconds -ne 20.0 -or $j.recording -ne $true -or $j.finished -ne $false){throw 'fields'}
   $keys=([IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json).PSObject.Properties.Name -join ','
   if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
@@ -352,7 +352,7 @@ Check 'pointer file tracks session' {
   $s.Finish('C:\x\final.txt','done')
   $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
   if($p.status -ne 'finished'){throw 'finished'}
-  $txt=[IO.File]::ReadAllText((Join-Path $r[1] 'transcript.md'),$enc)
+  $fs=New-Object IO.FileStream((Join-Path $r[1] 'transcript.md'),'Open','Read','ReadWrite');$txt=(New-Object IO.StreamReader($fs,$enc)).ReadToEnd();$fs.Dispose()
   if(-not $txt.Contains('C:\x\final.txt')){throw 'closing line'}
   $j=[IO.File]::ReadAllText((Join-Path $r[1] 'status.json'),$enc)|ConvertFrom-Json
   if($j.finished -ne $true -or $j.recording -ne $false){throw 'status'}
@@ -363,6 +363,34 @@ Check 'fixture status.json matches store schema' {
  $keys=$j.PSObject.Properties.Name -join ','
  if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
  foreach($f in 'transcript.md','status.json','expected-last5.md','expected-all.md'){$b=[IO.File]::ReadAllBytes((Join-Path $liveFx $f));if($b[0] -eq 0xEF){throw "BOM in $f"};if($b -contains 13){throw "CR in $f"}}
+}
+Check 'window with lines but none inside says walang bagong nasabi' {
+ $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:21:12';$l.Text='x'
+ $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),[AudioEngine.LiveLine[]]@($l),'',5,$liveNow)
+ if(-not $got.EndsWith("(walang bagong nasabi sa huling 5 min)`n")){throw $got}
+}
+Check 'line exactly at the cutoff is included' {
+ $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),(Read-FixtureLines),'',5,$liveNow)
+ if(-not $got.Contains('[14:36:05] Eksaktong') -or $got.Contains('[14:36:02]')){throw 'cutoff'}
+}
+Check 'finish is repeatable and freezes the store' {
+ $r=New-Store 'fin';$s=$r[0];$d=$r[1]
+ try{
+  $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:22:00.750';$l.Text='one';$s.Commit($l)
+  if($s.Lines()[0].WallClock.Millisecond -ne 0){throw 'not truncated'}
+  $s.SetPartial("  par`r`ntial ");if($s.Partial -ne 'par  tial'){throw "partial '$($s.Partial)'"}
+  $s.Finish($null,'drain incomplete');$s.Finish('C:\x\final.txt',$null)
+  $v=$s.Version;$tp=Join-Path $d 'transcript.md'
+  $before=(New-Object IO.StreamReader((New-Object IO.FileStream($tp,'Open','Read','ReadWrite')),$enc)).ReadToEnd()
+  $l2=New-Object AudioEngine.LiveLine;$l2.WallClock=[datetime]'2026-12-11 14:23:00';$l2.Text='late';$s.Commit($l2);$s.SetPartial('late partial')
+  $fs=New-Object IO.FileStream($tp,'Open','Read','ReadWrite');$after=(New-Object IO.StreamReader($fs,$enc)).ReadToEnd();$fs.Dispose()
+  if($after -ne $before){throw 'file changed after finish'}
+  if($s.Lines().Count -ne 1 -or $s.Partial -ne '' -or $s.Version -ne $v){throw 'state changed after finish'}
+  if(([regex]::Matches($after,'--- tapos na ang recording ---')).Count -ne 1){throw 'marker count'}
+  if(-not $after.Contains("drain incomplete`nFinal transcript: C:\x\final.txt`n")){throw $after}
+  $j=[IO.File]::ReadAllText((Join-Path $d 'status.json'),$enc)|ConvertFrom-Json
+  if($j.finalTranscript -ne 'C:\x\final.txt'){throw 'status final'}
+ }finally{$s.Dispose()}
 }
 Check 'store keeps 25000 lines and formats whole meeting under 500 ms' {
  $r=New-Store 'big';$s=$r[0]

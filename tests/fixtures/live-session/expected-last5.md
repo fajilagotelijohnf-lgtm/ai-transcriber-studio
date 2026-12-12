@@ -1,6 +1,7 @@
 # Live meeting transcript (huling 5 min) — 2:41 PM
 Language: Taglish (tl) · Model: small · live ASR, maaaring may mali
 
+[14:36:05] Eksaktong limang minuto na ang nakalipas, tama ba yan?
 [14:36:47] Para sa designer, may dalawang candidate na tayong naka-schedule bukas.
 [14:37:30] Great. Anything else sa hiring?
 [14:38:11] Wala na po, tapos na yung update ko.

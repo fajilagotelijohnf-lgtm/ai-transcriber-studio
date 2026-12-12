@@ -1653,7 +1653,11 @@ namespace AudioEngine
                 sb.Append('[').Append(nowLocal.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] (ongoing \u2014 maaaring magbago) ").Append(partial).Append('\n');
                 count++;
             }
-            if (count == 0) sb.Append("(wala pang nasasabi)\n");
+            if (count == 0)
+            {
+                if (lines != null && lines.Length > 0 && lastMinutes > 0) sb.Append("(walang bagong nasabi sa huling ").Append(lastMinutes.ToString(CultureInfo.InvariantCulture)).Append(" min)\n");
+                else sb.Append("(wala pang nasasabi)\n");
+            }
             if (info.Finished) sb.Append("Status: tapos na ang recording \u2014 final transcript: ").Append(info.FinalTranscript).Append('\n');
             return sb.ToString();
         }
@@ -1673,7 +1677,9 @@ namespace AudioEngine
         string _partial = "";
         double _delay; string _snapshot = ""; bool _recording = true;
         int _version;
-        long _lastStatusTick;
+        readonly Stopwatch _clock = Stopwatch.StartNew();
+        long _lastStatusMs;
+        bool _closed;
         bool _hasWrittenStatus;
 
         public LiveStore(string sessionDir, LiveSessionInfo info, string pointerPath)
@@ -1703,8 +1709,10 @@ namespace AudioEngine
             if (line == null) return;
             string text = (line.Text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
             line.Text = text;
+            line.WallClock = new DateTime(line.WallClock.Ticks - (line.WallClock.Ticks % TimeSpan.TicksPerSecond), line.WallClock.Kind);
             lock (_lock)
             {
+                if (_info.Finished) return;
                 _lines.Add(line);
                 _partial = "";
                 _version++;
@@ -1723,10 +1731,10 @@ namespace AudioEngine
 
         public void SetPartial(string text)
         {
-            if (text == null) text = "";
+            text = (text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
             lock (_lock)
             {
-                if (_partial == text) return;
+                if (_info.Finished || _partial == text) return;
                 _partial = text; _version++;
             }
         }
@@ -1755,7 +1763,7 @@ namespace AudioEngine
             lock (_lock)
             {
                 _info.Finished = true;
-                _info.FinalTranscript = finalTranscriptPath;
+                if (!string.IsNullOrEmpty(finalTranscriptPath)) _info.FinalTranscript = finalTranscriptPath;
                 _recording = false;
                 _partial = "";
                 _version++;
@@ -1763,12 +1771,10 @@ namespace AudioEngine
                 {
                     if (_writer != null)
                     {
-                        _writer.Write("\n--- tapos na ang recording ---\n");
+                        if (!_closed) { _writer.Write("\n--- tapos na ang recording ---\n"); _closed = true; }
                         if (!string.IsNullOrEmpty(note)) _writer.Write(note.Replace("\r", " ").Replace("\n", " ") + "\n");
                         if (!string.IsNullOrEmpty(finalTranscriptPath)) _writer.Write("Final transcript: " + finalTranscriptPath + "\n");
                         _writer.Flush();
-                        _writer.Dispose();
-                        _writer = null;
                     }
                 }
                 catch (IOException) { }
@@ -1789,12 +1795,14 @@ namespace AudioEngine
 
         void WriteStatus(bool force)
         {
+            lock (_fileLock)
+            {
             string json;
             lock (_lock)
             {
-                long now = Environment.TickCount;
-                if (!force && _hasWrittenStatus && unchecked(now - _lastStatusTick) < MinStatusIntervalMs) return;
-                _lastStatusTick = now; _hasWrittenStatus = true;
+                long now = _clock.ElapsedMilliseconds;
+                if (!force && _hasWrittenStatus && now - _lastStatusMs < MinStatusIntervalMs) return;
+                _lastStatusMs = now; _hasWrittenStatus = true;
                 bool locked = _info.LanguageLabel != null && !_info.LanguageLabel.StartsWith("auto", StringComparison.OrdinalIgnoreCase);
                 StringBuilder sb = new StringBuilder(512);
                 sb.Append("{\n");
@@ -1815,7 +1823,8 @@ namespace AudioEngine
                 sb.Append("}\n");
                 json = sb.ToString();
             }
-            try { lock (_fileLock) WriteAtomic(_statusPath, json); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            try { WriteAtomic(_statusPath, json); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
         }
 
         void WritePointer(string status)
