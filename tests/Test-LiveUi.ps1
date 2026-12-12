@@ -75,7 +75,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -405,6 +405,27 @@ Check 'changing the language combo drives the live transcriber, else the fallbac
  Require ($null -eq $script:liveLockedLanguage) 'fallback kept the old lock'
  Require ((Get-FinalPassLanguage -Model $model -Locked $script:liveLockedLanguage -Selected (Get-LangCode $cmbLang)) -eq 'en') 'chunk path language not updated'
  $script:liveLockedLanguage=$null
+}
+
+Check 'language survives a model refresh and is restored once at startup' {
+ $cmbLang=New-Object Windows.Forms.ComboBox;[void]$cmbLang.Items.AddRange(@('Auto detect (lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English'))
+ $script:LangCodes=@('auto','taglish','tl','en')
+ $cmbLiveModel=New-Object Windows.Forms.ComboBox;$cmbFinalModel=New-Object Windows.Forms.ComboBox;$cmbModel=New-Object Windows.Forms.ComboBox
+ $script:Settings=@{Language='taglish';LiveModel='';FinalModel='';FileModel=''}
+ $script:ModelCatalog=@()   # empty catalog: Update-ModelCombos returns early
+ Restore-LanguageSelection
+ Require ((Get-LangCode $cmbLang) -eq 'taglish') 'saved taglish not restored at startup'
+ $script:modeCalls=New-Object Collections.ArrayList
+ $fake=New-Object psobject;$fake|Add-Member ScriptMethod SetLanguageMode {param($m)[void]$script:modeCalls.Add($m)}
+ $script:liveTranscriber=$fake;$script:liveModel=$model;$script:recordingSessionActive=$true
+ $cmbLang.Add_SelectedIndexChanged({ if ($script:recordingSessionActive) { Update-LiveLanguage } })
+ $cmbLang.SelectedIndex=3
+ Require (($script:modeCalls -join ',') -eq 'en') "user change not applied: $($script:modeCalls -join ',')"
+ $script:modeCalls.Clear()
+ foreach($cat in @(@(),@($model))){ $script:ModelCatalog=$cat; Update-ModelCombos }
+ Require ((Get-LangCode $cmbLang) -eq 'en') 'refresh reverted the language selection'
+ Require ($script:modeCalls.Count -eq 0) 'refresh changed the live language'
+ $script:recordingSessionActive=$false;$script:liveTranscriber=$null
 }
 
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"

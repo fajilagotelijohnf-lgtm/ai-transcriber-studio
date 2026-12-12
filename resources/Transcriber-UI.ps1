@@ -4369,6 +4369,10 @@ function Update-ModelCombos {
     Pick $cmbLiveModel  ([string]$script:Settings.LiveModel)  2
     Pick $cmbFinalModel ([string]$script:Settings.FinalModel) 3
     Pick $cmbModel      ([string]$script:Settings.FileModel)  3
+}
+
+# Startup only. Never call this from a refresh: it would undo what the user picked since.
+function Restore-LanguageSelection {
     $langIndex = [Array]::IndexOf($script:LangCodes, ([string]$script:Settings.Language))
     $cmbLang.SelectedIndex = if ($langIndex -ge 0) { $langIndex } else { 0 }
 }
@@ -5039,6 +5043,7 @@ function Show-AppError($ex) {
 # ==============================================================================
 $form.Add_Shown({
     Update-ModelCombos
+    Restore-LanguageSelection
     Update-DeviceLists
     Show-Tab 'live'
     $vuTimer.Start()
