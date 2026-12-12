@@ -42,7 +42,14 @@ namespace AITranscriberInstaller {
     var json = ParseObject(ReadText(pointerPath));
     string dir = json == null ? null : Str(json, "sessionDir");
     // Only a session folder (the app writes status.json first) is read or written into.
-    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir) || !File.Exists(Path.Combine(dir, "status.json"))) return null;
+    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+    // The app swaps status.json with File.Replace about every second, and for a moment it
+    // can be missing: retry like ReadShared before calling the folder "no session".
+    string status = Path.Combine(dir, "status.json");
+    for (int attempt = 0; !File.Exists(status); attempt++) {
+     if (attempt >= 5) return null;
+     Thread.Sleep(40);
+    }
     return dir;
    } catch (Exception e) {
     if (e is IOException || e is UnauthorizedAccessException || e is ArgumentException || e is InvalidOperationException || e is NotSupportedException) return null;

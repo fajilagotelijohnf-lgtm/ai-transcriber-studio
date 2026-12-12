@@ -128,6 +128,21 @@ public partial class InstallerTests {
   File.WriteAllText(npointer,"{\"sessionDir\":\""+McpEsc(ndir)+"\",\"status\":\"recording\"}",Utf8NoBom);
   McpWav(Path.Combine(nroot,"Recording_x.wav"),70,true);
   Check(LiveSession.ResolveSessionDir(npointer)==null&&McpText(McpToolCall(npointer,"get_audio_clip","{\"last_minutes\":1}"))==LiveSession.NoSession&&Directory.GetFiles(ndir).Length==0,"mcp writes no audio clip into a folder without status.json");
+  // Ruling 30: the app swaps status.json with File.Replace about every second, and for a moment
+  // it can be missing; a session folder whose status.json comes back within the retries is a session.
+  string sroot30=Fixture(),spointer30=Path.Combine(sroot30,"current-session.json"),sdir30=Path.Combine(sroot30,"Recording_swap_live");Directory.CreateDirectory(sdir30);
+  File.WriteAllText(spointer30,"{\"sessionDir\":\""+McpEsc(sdir30)+"\",\"status\":\"recording\"}",Utf8NoBom);
+  var swap=new Thread(()=>{Thread.Sleep(60);File.WriteAllText(Path.Combine(sdir30,"status.json"),McpStatus("2026-12-11T14:21:00+08:00",true,false,"",Path.Combine(sroot30,"none.wav"),"","2026-12-11T14:22:10+08:00"),Utf8NoBom);});
+  swap.Start();
+  string resolved30=LiveSession.ResolveSessionDir(spointer30);swap.Join();
+  Check(resolved30==sdir30,"mcp status.json missing for a moment (atomic swap) still resolves the session");
+  File.Move(Path.Combine(sdir30,"status.json"),Path.Combine(sroot30,"status.moved"));
+  string sdirStatus=Path.Combine(sdir30,"status.json");
+  var swap3=new Thread(()=>{Thread.Sleep(60);File.Move(Path.Combine(sroot30,"status.moved"),sdirStatus);});
+  swap3.Start();
+  bool ok30;try{ok30=LiveSession.FormatForAi(sdir30,0,new DateTime(2026,12,11,14,22,10)).StartsWith("# Live meeting transcript (buong meeting)");}catch(FileNotFoundException){ok30=false;}
+  swap3.Join();
+  Check(ok30,"mcp FormatForAi rides out status.json missing for a moment");
 
   // ---- midnight ----
   string mroot=Fixture(),mpointer;
