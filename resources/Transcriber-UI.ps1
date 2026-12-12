@@ -4379,6 +4379,7 @@ $script:liveServerRestarts  = 0
 $script:liveLockedLanguage  = $null
 $script:liveLatestSnapshot  = ''
 $script:snapTargets         = @()     # parallel to $cmbSnapTarget.Items: Kind, Index, Exe, Title, Hwnd, Key, Label
+$script:snapSavedKey        = ''      # the user's pick (settings.json SnapshotTarget); a Main monitor fallback never replaces it
 $script:snapActive          = $false
 $script:snapThumb           = $null
 $script:snapLastSave        = [DateTime]::MinValue
@@ -5581,9 +5582,13 @@ function Get-SnapKey($Entry) {
 function Update-SnapTargets {
     param([string]$SelectKey)
     $fromCurrent = $false
-    if ([string]::IsNullOrEmpty($SelectKey) -and $cmbSnapTarget.SelectedIndex -ge 0 -and $cmbSnapTarget.SelectedIndex -lt $script:snapTargets.Count) {
-        $SelectKey = $script:snapTargets[$cmbSnapTarget.SelectedIndex].Key
-        $fromCurrent = $true
+    if ([string]::IsNullOrEmpty($SelectKey)) {
+        # A refresh (DropDown, Record start) retries the saved choice: its window may have opened since.
+        if ($script:snapSavedKey) { $SelectKey = [string]$script:snapSavedKey; $fromCurrent = $true }
+        elseif ($cmbSnapTarget.SelectedIndex -ge 0 -and $cmbSnapTarget.SelectedIndex -lt $script:snapTargets.Count) {
+            $SelectKey = $script:snapTargets[$cmbSnapTarget.SelectedIndex].Key
+            $fromCurrent = $true
+        }
     }
     $prev = Get-SnapEntry
     $entries = New-Object Collections.ArrayList
@@ -5632,6 +5637,28 @@ function Update-SnapTargets {
         $cmbSnapTarget.EndUpdate()
         $cmbSnapTarget.DropDownWidth = [Math]::Max($cmbSnapTarget.Width, 520)
     } finally { $script:snapRebuilding = $false }
+}
+
+# $cmbSnapTarget.SelectedIndexChanged outside a rebuild: the user picked a target.
+function Save-SnapPick {
+    if ($script:snapRebuilding) { return }
+    $e = Get-SnapEntry
+    if ($null -eq $e) { return }
+    $script:snapSavedKey = [string]$e.Key
+    if ($null -ne $script:Settings) { $script:Settings.SnapshotTarget = $script:snapSavedKey }
+}
+
+# Record start: look for the saved window again before snapshots and screen recording
+# pick their target. Returns the feed note when it is still missing, else $null.
+function Resolve-SnapTargetForRecording {
+    try { Update-SnapTargets } catch { }
+    $key = [string]$script:snapSavedKey
+    if (-not $key.StartsWith('window:')) { return $null }
+    $e = Get-SnapEntry
+    if ($null -ne $e -and $e.Kind -eq 'window') { return $null }
+    $rest = $key.Substring(7); $bar = $rest.IndexOf('|')
+    $name = if ($bar -ge 0 -and $bar -lt $rest.Length - 1) { $rest.Substring($bar + 1) } elseif ($bar -ge 0) { $rest.Substring(0, $bar) } else { $rest }
+    return 'Hindi makita ang ' + $name + ' ' + [char]0x2014 + ' main monitor muna ang kinukuhanan'
 }
 
 function Get-SnapEntry {
@@ -6545,6 +6572,8 @@ $btnRecord.Add_Click({
             try { Switch-LiveFallback ('Live engine error: ' + $_.Exception.Message) } catch { }
         }
         $feedTimer.Start()
+        $snapNote = Resolve-SnapTargetForRecording
+        if ($snapNote -and ($chkSnap.Checked -or $chkScreenRec.Checked)) { Add-Line $txtLiveFeed $snapNote }
         Start-Snapshots
         try {
             Start-ScreenRecording -Target (Get-SnapEntry) -Dest $dest -Stamp $stamp -Wav $script:masterWav -AudioStartUtc ([AudioEngine.CoreAudio]::RecordingStartUtc)
@@ -6941,6 +6970,7 @@ $chkSnap.Add_CheckedChanged({
 $cmbSnapTarget.Add_DropDown({ try { Update-SnapTargets } catch { } })
 $cmbSnapTarget.Add_SelectedIndexChanged({
     if ($script:snapRebuilding) { return }
+    Save-SnapPick
     # A new target is saved at once, whatever the old thumb said.
     $script:snapThumb = $null; $script:snapFails = 0; $script:snapToastShown = $false
     if ($script:snapActive -and $script:recordingSessionActive) { try { Invoke-SnapshotTick } catch { } }
@@ -6972,7 +7002,8 @@ function Show-AppError($ex) {
 # ==============================================================================
 $form.Add_Shown({
     try { [ScreenTools.ScreenCapture]::OwnHandle = $form.Handle } catch { }
-    try { Update-SnapTargets ([string]$script:Settings['SnapshotTarget']) } catch { }
+    $script:snapSavedKey = [string]$script:Settings['SnapshotTarget']
+    try { Update-SnapTargets $script:snapSavedKey } catch { }
     Update-ModelCombos
     Restore-LanguageSelection
     Update-DeviceLists
@@ -7034,7 +7065,9 @@ $form.Add_FormClosing({
         $script:Settings.UseMic       = [bool]$chkMic.Checked
         $script:Settings.UseSnapshots = [bool]$chkSnap.Checked
         $script:Settings.RecordScreen = [bool]$chkScreenRec.Checked
-        $se = Get-SnapEntry; if ($null -ne $se) { $script:Settings.SnapshotTarget = [string]$se.Key }
+        # The user's pick, not the current entry: a Main monitor fallback (window closed) must not replace it.
+        if ($script:snapSavedKey) { $script:Settings.SnapshotTarget = [string]$script:snapSavedKey }
+        else { $se = Get-SnapEntry; if ($null -ne $se) { $script:Settings.SnapshotTarget = [string]$se.Key } }
         $m = Get-SelectedModel $cmbLiveModel;  if ($m) { $script:Settings.LiveModel = $m.File }
         $m = Get-SelectedModel $cmbFinalModel; if ($m) { $script:Settings.FinalModel = $m.File }
         $m = Get-SelectedModel $cmbModel;      if ($m) { $script:Settings.FileModel = $m.File }

@@ -207,6 +207,37 @@ try {
         Require ((Get-SnapEntry).Kind -eq 'window') 're-match by exe when the title changed'
         Update-SnapTargets ('window:powershell.exe|' + $tf2)
     }
+    Check 'saved window target survives an app start before the window exists' {
+        $savedSettings = $script:Settings
+        $key = 'window:ats-meeting.exe|ATS-SNAP-LATER'   # not running yet; found by title once the window opens
+        $script:Settings = @{ SnapshotTarget = $key }; $script:snapSavedKey = $key; $script:recordingSessionActive = $false
+        $lf = $null
+        try {
+            Update-SnapTargets $script:snapSavedKey   # Form.Shown: the meeting app is not running yet
+            Require ((Get-SnapEntry).Key -eq 'monitor:0') 'a missing window shows Main monitor'
+            Require ($script:snapSavedKey -eq $key -and $script:Settings.SnapshotTarget -eq $key) 'the fallback replaced the saved choice'
+            Require ((Resolve-SnapTargetForRecording) -ceq ('Hindi makita ang ATS-SNAP-LATER ' + [char]0x2014 + ' main monitor muna ang kinukuhanan')) 'Record start note while the window is missing'
+            $lf = New-Object System.Windows.Forms.Form
+            $lf.Text = 'ATS-SNAP-LATER'; $lf.StartPosition = 'Manual'; $lf.Location = New-Object System.Drawing.Point(600, 140); $lf.Size = New-Object System.Drawing.Size(300, 200)
+            $lf.Show(); 1..10 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+            Require ($null -eq (Resolve-SnapTargetForRecording)) 'Record start must find the window once it exists'
+            Require ((Get-SnapEntry).Title -eq 'ATS-SNAP-LATER') 'Record start did not select the saved window'
+            Update-SnapTargets 'monitor:0'
+            Update-SnapTargets   # DropDown refresh retries the saved key
+            Require ((Get-SnapEntry).Title -eq 'ATS-SNAP-LATER') 'DropDown refresh did not retry the saved window'
+            $cmbSnapTarget.SelectedIndex = 0; Save-SnapPick   # the user picks Main monitor
+            Require ($script:snapSavedKey -eq 'monitor:0' -and $script:Settings.SnapshotTarget -eq 'monitor:0') 'a real pick is not saved'
+            Require ($source -match '\$cmbSnapTarget\.Add_SelectedIndexChanged\(\{\s*if \(\$script:snapRebuilding\) \{ return \}\s*Save-SnapPick') 'combo change does not call Save-SnapPick'
+            Require ($source -match '\$script:Settings\.SnapshotTarget = \[string\]\$script:snapSavedKey') 'closing does not save the saved key'
+            Require ($source -match "\`$script:snapSavedKey = \[string\]\`$script:Settings\['SnapshotTarget'\]") 'startup does not load the saved key'
+            $rec = $source.IndexOf('Resolve-SnapTargetForRecording', $source.IndexOf('$btnRecord.Add_Click('))
+            Require ($rec -gt 0 -and $rec -lt $source.IndexOf('Start-Snapshots', $rec) -and $rec -lt $source.IndexOf('Start-ScreenRecording -Target', $rec)) 'Record start does not retry the saved target before capture starts'
+        } finally {
+            if ($lf) { $lf.Close(); $lf.Dispose() }
+            $script:snapSavedKey = $null; $script:Settings = $savedSettings; $script:recordingSessionActive = $true
+            Update-SnapTargets ('window:powershell.exe|' + $tf.Text)
+        }
+    }
     Check 'tick saves snap_HHmmss.jpg, skips an unchanged frame, manual forces a unique name' {
         Invoke-SnapshotTick
         $dir = Join-Path $script:liveSessionDir 'snapshots'
