@@ -130,10 +130,19 @@ Check 'title escaping for window_title regex and filter arg' {
     Require ($e -eq 'a\\b\''c\:d\,e\[f\]g\;h\=i') ('filter escape gave ' + $e)
     $re = [ScreenTools.ScreenCapture]::GfxWindowTitleArg('Doc (1).txt - [Notepad]')
     $plain = (($re -replace '\\(.)', '$1') -replace '\\(.)', '$1') -replace '\\(.)', '$1'
-    Require ($plain -eq 'Doc (1).txt - [Notepad]') ('round trip gave ' + $plain)
+    Require ($plain -eq '^Doc (1).txt - [Notepad]$') ('round trip gave ' + $plain)
     Require ($re -notmatch '[\x22]') 'no double quote may reach the command line'
     $q = [ScreenTools.ScreenCapture]::GfxWindowTitleArg('say "hi"')
     Require ($q -notmatch '[\x22]') 'double quotes are neutralised'
+}
+
+Check 'main monitor is the primary screen, not AllScreens[0]' {
+    $o = [ScreenTools.ScreenCapture]::PrimaryFirstOrder([bool[]]@($false, $true, $false))
+    Require (($o -join ',') -eq '1,0,2') ('order was ' + ($o -join ','))
+    $o = [ScreenTools.ScreenCapture]::PrimaryFirstOrder([bool[]]@($true))
+    Require (($o -join ',') -eq '0') 'single screen'
+    $o = [ScreenTools.ScreenCapture]::PrimaryFirstOrder([bool[]]@($true, $false))
+    Require (($o -join ',') -eq '0,1') 'primary already first'
 }
 
 Check 'save policy: change or 120 s' {
@@ -168,6 +177,9 @@ $cmbSnapTarget = New-Object System.Windows.Forms.ComboBox
 $chkSnap = New-Object System.Windows.Forms.CheckBox
 $btnSnapshot = New-Object System.Windows.Forms.Button
 $snapTimer = New-Object System.Windows.Forms.Timer
+$snapJobTimer = New-Object System.Windows.Forms.Timer
+$snapJobTimer.Interval = 200
+$snapJobTimer.Add_Tick({ try { if (-not (Receive-SnapFallback)) { $snapJobTimer.Stop() } } catch { $snapJobTimer.Stop() } })
 . ([scriptblock]::Create($funcText))
 
 $tf = New-Object System.Windows.Forms.Form
@@ -235,6 +247,58 @@ try {
         while (Receive-SnapFallback) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100; if ($limit.Elapsed.TotalSeconds -gt 25) { throw 'fallback never finished' } }
         $after = @(Get-ChildItem -LiteralPath (Join-Path $script:liveSessionDir 'snapshots') -Filter 'snap_*.jpg').Count
         Require ($after -eq $before + 1) ('fallback saved no frame (failures=' + $script:snapFails + ')')
+        Require ($script:childProcs.Count -eq 0) 'finished fallback runner must be removed from childProcs'
+    }
+    Check 'manual fallback is polled with auto snapshots off (job timer), file + toast arrive, no lingering runner' {
+        $chkSnap.Checked = $false; $snapTimer.Stop()
+        $script:toasts.Clear()
+        $dir = Join-Path $script:liveSessionDir 'snapshots'
+        $before = @(Get-ChildItem -LiteralPath $dir -Filter 'snap_*.jpg').Count
+        Require (Start-SnapFallback -Entry (Get-SnapEntry) -Force $true -Clipboard $true) 'fallback did not start'
+        Require ($snapJobTimer.Enabled) 'the job timer must run without the 5 s timer'
+        $pid1 = $script:snapJob.Runner.Id
+        $limit = [Diagnostics.Stopwatch]::StartNew()
+        while ($null -ne $script:snapJob) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100; if ($limit.Elapsed.TotalSeconds -gt 30) { throw 'job never completed on the job timer' } }
+        Require (@(Get-ChildItem -LiteralPath $dir -Filter 'snap_*.jpg').Count -eq $before + 1) 'no file arrived'
+        Require ($script:toasts -contains 'Snapshot na-save at nakopya') ('toasts: ' + ($script:toasts -join '|'))
+        Require (-not $snapJobTimer.Enabled) 'job timer stops when the job ends'
+        Require ($script:childProcs.Count -eq 0) 'runner left in childProcs'
+        $gone = $false; 1..30 | ForEach-Object { if (-not $gone) { if (-not (Get-Process -Id $pid1 -ErrorAction SilentlyContinue)) { $gone = $true } else { Start-Sleep -Milliseconds 100 } } }
+        Require $gone 'ffmpeg is still running'
+    }
+    Check 'unticking Snapshots clears a pending job' {
+        Require (Start-SnapFallback -Entry (Get-SnapEntry) -Force $true -Clipboard $false) 'fallback did not start'
+        $pid2 = $script:snapJob.Runner.Id
+        Clear-SnapJob
+        Require ($null -eq $script:snapJob -and -not $snapJobTimer.Enabled -and $script:childProcs.Count -eq 0) 'job not cleared'
+        Start-Sleep -Milliseconds 800
+        Require (-not (Get-Process -Id $pid2 -ErrorAction SilentlyContinue)) 'ffmpeg survived Clear-SnapJob'
+    }
+    Check 'black window: manual toasts while pending, backoff after 3 black results' {
+        $bf = New-Object System.Windows.Forms.Form
+        $bf.Text = 'ATS-SNAP-BLACK'; $bf.StartPosition = 'Manual'; $bf.Location = New-Object System.Drawing.Point(560, 120)
+        $bf.FormBorderStyle = 'None'; $bf.Size = New-Object System.Drawing.Size(300, 200); $bf.BackColor = [System.Drawing.Color]::Black
+        try {
+            $bf.Show(); 1..10 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+            Update-SnapTargets 'window:powershell.exe|ATS-SNAP-BLACK'
+            Require ((Get-SnapEntry).Title -eq 'ATS-SNAP-BLACK') 'black window not selected'
+            $script:snapBlackFails = 0; $script:snapBackoffUntil = [DateTime]::MinValue; $script:toasts.Clear()
+            for ($n = 1; $n -le 3; $n++) {
+                Invoke-SnapshotTick -Manual
+                Require ($null -ne $script:snapJob) ('black capture must start the fallback (round ' + $n + ')')
+                if ($n -eq 1) {
+                    Invoke-SnapshotTick -Manual
+                    Require ($script:toasts -contains 'Sandali, kinukuha pa ang snapshot') 'manual while pending must toast, not drop'
+                }
+                $limit = [Diagnostics.Stopwatch]::StartNew()
+                while ($null -ne $script:snapJob) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100; if ($limit.Elapsed.TotalSeconds -gt 30) { throw 'job never completed' } }
+                Require ($script:snapBlackFails -eq $n) ('black fails ' + $script:snapBlackFails + ' after round ' + $n)
+                Require ($script:childProcs.Count -eq 0) 'runner left in childProcs'
+            }
+            Require ($script:snapBackoffUntil -gt [DateTime]::Now.AddSeconds(50)) 'a 60 s backoff must be set after 3 black results'
+            Invoke-SnapshotTick
+            Require ($null -eq $script:snapJob) 'no fallback may start during the backoff'
+        } finally { Clear-SnapJob; $bf.Close(); $bf.Dispose() }
     }
 } finally {
     $tf.Close(); $tf.Dispose()

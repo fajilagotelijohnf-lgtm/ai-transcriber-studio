@@ -2586,6 +2586,7 @@ namespace ScreenTools
         [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
         [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder sb, int max);
@@ -2687,16 +2688,33 @@ namespace ScreenTools
             RECT r; if (!GetWindowRect(hwnd, out r)) return null;
             int w = r.Right - r.Left, h = r.Bottom - r.Top;
             if (w < 2 || h < 2 || w > 16384 || h > 16384) return null;
+            if (IsHungAppWindow(hwnd)) return null;   // PrintWindow would block on a hung app
             System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
             bool ok = false;
-            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+            try
             {
-                IntPtr hdc = g.GetHdc();
-                try { ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT); }
-                finally { g.ReleaseHdc(hdc); }
+                using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    try { ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT); }
+                    finally { g.ReleaseHdc(hdc); }
+                }
             }
+            catch { ok = false; }
             if (!ok) { bmp.Dispose(); return null; }
             return bmp;
+        }
+
+        // Screen indexes with the primary screen first and the others in their original order.
+        // Monitor targets are stored as that ordinal (monitor:0 = primary, monitor:1 = first other screen, ...),
+        // so Main monitor keeps meaning the primary screen even when AllScreens[0] is not it.
+        public static int[] PrimaryFirstOrder(bool[] isPrimary)
+        {
+            System.Collections.Generic.List<int> order = new System.Collections.Generic.List<int>();
+            if (isPrimary == null) return order.ToArray();
+            for (int i = 0; i < isPrimary.Length; i++) if (isPrimary[i]) { order.Add(i); break; }
+            for (int i = 0; i < isPrimary.Length; i++) if (order.Count == 0 || order[0] != i) order.Add(i);
+            return order.ToArray();
         }
 
         public static System.Drawing.Bitmap CaptureMonitor(int index)
@@ -2837,13 +2855,14 @@ namespace ScreenTools
         public static string GfxWindowTitleArg(string title)
         {
             if (title == null) title = "";
-            System.Text.StringBuilder re = new System.Text.StringBuilder();
+            System.Text.StringBuilder re = new System.Text.StringBuilder("^");
             foreach (char c in title)
             {
                 if (c == '"') { re.Append('.'); continue; }
                 if ("\\^$.|?*+()[]{}".IndexOf(c) >= 0) re.Append('\\');
                 re.Append(c);
             }
+            re.Append('$');   // anchored: the whole title, not any window containing it
             // Two levels: the filtergraph parser unescapes once, then the filter's option parser again.
             return EscapeFilterValue(EscapeFilterValue(re.ToString()));
         }
@@ -3703,6 +3722,7 @@ $lblStreamInfo.Location = [System.Drawing.Point]::new(212, 24)
 $lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 430, 18)
 $lblStreamInfo.Anchor = 'Top,Left,Right'
 $lblStreamInfo.Font = $FontBrandSub
+$lblStreamInfo.AutoEllipsis = $true
 $lblStreamInfo.ForeColor = $Theme.InkMuted
 $lblStreamInfo.BackColor = $Theme.Surface
 $cardFeed.Controls.Add($lblStreamInfo)
@@ -3942,6 +3962,8 @@ $script:snapThumb           = $null
 $script:snapLastSave        = [DateTime]::MinValue
 $script:snapFails           = 0
 $script:snapToastShown      = $false
+$script:snapBlackFails      = 0
+$script:snapBackoffUntil     = [DateTime]::MinValue
 $script:snapJob             = $null   # pending one-frame FFmpeg gfxcapture: Runner, Png, Started, Force, Clipboard
 $script:chunkStartSample    = [long]0
 $script:LiveVadFile         = 'ggml-silero-v6.2.0.bin'
@@ -4590,16 +4612,19 @@ function Get-SnapKey($Entry) {
 
 function Update-SnapTargets {
     param([string]$SelectKey)
+    $fromCurrent = $false
     if ([string]::IsNullOrEmpty($SelectKey) -and $cmbSnapTarget.SelectedIndex -ge 0 -and $cmbSnapTarget.SelectedIndex -lt $script:snapTargets.Count) {
         $SelectKey = $script:snapTargets[$cmbSnapTarget.SelectedIndex].Key
+        $fromCurrent = $true
     }
+    $prev = Get-SnapEntry
     $entries = New-Object Collections.ArrayList
+    # monitor:<n> is the ordinal in primary-first order (0 = primary screen), not the AllScreens index.
     $screens = @([System.Windows.Forms.Screen]::AllScreens)
-    [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = 0; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main monitor'; Short = 'Main monitor' })
-    if ($screens.Count -gt 1) {
-        for ($i = 1; $i -lt $screens.Count; $i++) {
-            [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = $i; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:' + $i; Label = ('Monitor {0}{1}' -f ($i + 1), [char]0x2026); Short = ('Monitor {0}' -f ($i + 1)) })
-        }
+    $order = [ScreenTools.ScreenCapture]::PrimaryFirstOrder([bool[]]@($screens | ForEach-Object { [bool]$_.Primary }))
+    [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = [int]$order[0]; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main monitor'; Short = 'Main monitor' })
+    for ($i = 1; $i -lt $order.Count; $i++) {
+        [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = [int]$order[$i]; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:' + $i; Label = ('Monitor {0}' -f ($i + 1)); Short = ('Monitor {0}' -f ($i + 1)) })
     }
     try {
         foreach ($w in [ScreenTools.ScreenCapture]::ListWindows()) {
@@ -4624,6 +4649,10 @@ function Update-SnapTargets {
             if ($null -ne $found) { for ($i = 0; $i -lt $entries.Count; $i++) { if ($entries[$i].Kind -eq 'window' -and $entries[$i].Hwnd -eq $found.Handle) { $hit = $i; break } } }
         }
         if ($hit -ge 0) { $pick = $hit }
+        elseif ($fromCurrent -and $script:recordingSessionActive -and $null -ne $prev -and $prev.Kind -eq 'window') {
+            # Mid-recording the chosen window stays selected even if it is no longer listed.
+            [void]$entries.Add($prev); $pick = $entries.Count - 1
+        }
     }
     $script:snapTargets = @($entries)
     $script:snapRebuilding = $true
@@ -4711,14 +4740,30 @@ function Register-SnapSuccess { $script:snapFails = 0; $script:snapToastShown = 
 
 function Start-SnapFallback {
     param($Entry, [bool]$Force, [bool]$Clipboard)
-    if (-not $script:FfmpegPath -or $Entry.Kind -ne 'window') { return $false }
+    # The ffmpeg bundled next to the app wins over one on PATH.
+    $ffmpeg = Join-Path $WhisperDir 'ffmpeg.exe'
+    if (-not [IO.File]::Exists($ffmpeg)) { $ffmpeg = $script:FfmpegPath }
+    if (-not $ffmpeg -or $Entry.Kind -ne 'window') { return $false }
     $png = Join-Path $script:tempDir 'snap_gfx.png'
     Remove-Item -LiteralPath $png -Force -ErrorAction SilentlyContinue
     $graph = 'gfxcapture=window_title=' + [ScreenTools.ScreenCapture]::GfxWindowTitleArg([string]$Entry.Title) + ':max_framerate=5,hwdownload,format=bgra'
     $argLine = '-hide_banner -loglevel error -y -f lavfi -i "' + $graph + '" -frames:v 1 "' + $png + '"'
-    try { $runner = Start-Child -FilePath $script:FfmpegPath -Arguments $argLine -Redirect } catch { return $false }
+    try { $runner = Start-Child -FilePath $ffmpeg -Arguments $argLine -Redirect } catch { return $false }
     $script:snapJob = @{ Runner = $runner; Png = $png; Started = [DateTime]::Now; Force = $Force; Clipboard = $Clipboard }
+    # Polled on its own short timer, so a manual snapshot works with the 5 s timer off.
+    $snapJobTimer.Start()
     return $true
+}
+
+# Kills and forgets the pending fallback runner and its PNG.
+function Clear-SnapJob {
+    $job = $script:snapJob
+    $script:snapJob = $null
+    $snapJobTimer.Stop()
+    if ($null -eq $job) { return }
+    try { $job.Runner.Kill() } catch { }
+    try { [void]$script:childProcs.Remove($job.Runner); $job.Runner.Dispose() } catch { }
+    Remove-Item -LiteralPath $job.Png -Force -ErrorAction SilentlyContinue
 }
 
 # Polls the FFmpeg fallback. Returns $true while it is still running.
@@ -4734,10 +4779,13 @@ function Receive-SnapFallback {
     }
     if (-not $runner.HasExited -and -not $timedOut -and -not $ready) { return $true }
     $script:snapJob = $null
+    $snapJobTimer.Stop()
     $wasRunning = -not $runner.HasExited
     if ($wasRunning) { $runner.Kill() }
+    $exitOk = $runner.HasExited -and $runner.ExitCode -eq 0
+    try { [void]$script:childProcs.Remove($runner); $runner.Dispose() } catch { }
     $ok = $false
-    if (($ready -or ($runner.HasExited -and $runner.ExitCode -eq 0)) -and [IO.File]::Exists($job.Png)) {
+    if (($ready -or $exitOk) -and [IO.File]::Exists($job.Png)) {
         $bmp = $null
         try {
             $ms = New-Object IO.MemoryStream(, [IO.File]::ReadAllBytes($job.Png))
@@ -4751,14 +4799,21 @@ function Receive-SnapFallback {
         } catch { } finally { if ($null -ne $bmp) { $bmp.Dispose() } }
     }
     Remove-Item -LiteralPath $job.Png -Force -ErrorAction SilentlyContinue
-    if ($ok) { Register-SnapSuccess } else { Register-SnapFailure }
+    if ($ok) { Register-SnapSuccess; $script:snapBlackFails = 0 }
+    else {
+        Register-SnapFailure
+        $script:snapBlackFails++
+        if ($script:snapBlackFails -ge 3) { $script:snapBackoffUntil = [DateTime]::Now.AddSeconds(60) }   # then retry once a minute
+    }
     return $false
 }
 
 function Invoke-SnapshotTick {
     param([switch]$Manual)
     if (-not $script:recordingSessionActive -or [string]::IsNullOrEmpty($script:liveSessionDir)) { return }
-    if ($script:snapJob) { if (Receive-SnapFallback) { return } }
+    if ($script:snapJob) {
+        if (Receive-SnapFallback) { if ($Manual) { Show-Toast 'Sandali, kinukuha pa ang snapshot' }; return }
+    }
     $e = Get-SnapEntry
     if ($null -eq $e) { return }
     $bmp = Get-SnapBitmap
@@ -4770,6 +4825,7 @@ function Invoke-SnapshotTick {
             return
         }
         if ($e.Kind -eq 'window' -and [ScreenTools.ScreenCapture]::IsMostlyBlack($bmp)) {
+            if (-not $Manual -and [DateTime]::Now -lt $script:snapBackoffUntil) { return }   # backing off after repeated black results
             if (-not (Start-SnapFallback -Entry $e -Force ([bool]$Manual) -Clipboard ([bool]$Manual))) {
                 Register-SnapFailure
                 if ($Manual) { Show-Toast ('Hindi ma-capture ang ' + (Get-SnapLabel)) }
@@ -4785,7 +4841,8 @@ function Invoke-SnapshotTick {
 function Start-Snapshots {
     $script:snapThumb = $null; $script:snapLastSave = [DateTime]::MinValue
     $script:snapFails = 0; $script:snapToastShown = $false
-    if ($null -ne $script:snapJob) { try { $script:snapJob.Runner.Kill() } catch { }; $script:snapJob = $null }
+    $script:snapBlackFails = 0; $script:snapBackoffUntil = [DateTime]::MinValue
+    Clear-SnapJob
     $btnSnapshot.Enabled = $true
     if (-not $chkSnap.Checked) { $script:snapActive = $false; return }
     $script:snapActive = $true
@@ -4796,7 +4853,7 @@ function Start-Snapshots {
 function Stop-Snapshots {
     $snapTimer.Stop()
     $script:snapActive = $false
-    if ($null -ne $script:snapJob) { try { $script:snapJob.Runner.Kill() } catch { }; $script:snapJob = $null }
+    Clear-SnapJob
     $btnSnapshot.Enabled = $false
 }
 
@@ -5368,6 +5425,9 @@ $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
 $snapTimer = New-Object System.Windows.Forms.Timer
 $snapTimer.Interval = 5000
 $snapTimer.Add_Tick({ try { Invoke-SnapshotTick } catch { } })
+$snapJobTimer = New-Object System.Windows.Forms.Timer
+$snapJobTimer.Interval = 400
+$snapJobTimer.Add_Tick({ try { if (-not (Receive-SnapFallback)) { $snapJobTimer.Stop() } } catch { $snapJobTimer.Stop() } })
 
 # ==============================================================================
 #  COPY FOR AI / COPY AUDIO / CTRL+ALT+C
@@ -5893,9 +5953,9 @@ $cmbLang.Add_SelectedIndexChanged({ if ($script:recordingSessionActive) { Update
 $btnSnapshot.Add_Click({ try { Invoke-SnapshotTick -Manual } catch { Show-Toast 'Hindi ma-capture ang snapshot' } })
 $chkSnap.Add_CheckedChanged({
     if (-not $script:recordingSessionActive) { return }
-    if ($chkSnap.Checked) { Start-Snapshots } else { $snapTimer.Stop(); $script:snapActive = $false }
+    if ($chkSnap.Checked) { Start-Snapshots } else { $snapTimer.Stop(); $script:snapActive = $false; Clear-SnapJob }
 })
-$cmbSnapTarget.Add_DropDown({ if (-not $script:recordingSessionActive) { try { Update-SnapTargets } catch { } } })
+$cmbSnapTarget.Add_DropDown({ try { Update-SnapTargets } catch { } })
 $cmbSnapTarget.Add_SelectedIndexChanged({
     if ($script:snapRebuilding) { return }
     # A new target is saved at once, whatever the old thumb said.
@@ -5959,7 +6019,7 @@ $form.Add_FormClosing({
         catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[warning] ' + $_.Exception.Message); return }
     }
     if ($script:fileBusy) { $script:cancelRequested = $true }
-    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop(); Stop-Snapshots } catch { }
+    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop(); Stop-Snapshots; $snapJobTimer.Stop() } catch { }
     try { if ($null -ne $script:hotkeyWindow) { $script:hotkeyWindow.Dispose(); $script:hotkeyWindow = $null } } catch { }
     if ($null -ne $script:modelManagerProcess) { $script:modelManagerProcess.Dispose() }
     try { [AudioEngine.CoreAudio]::StopMonitor() } catch { }
