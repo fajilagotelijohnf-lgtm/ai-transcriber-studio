@@ -2463,6 +2463,57 @@ namespace AudioEngine
             catch (Exception) { }
         }
     }
+
+    /// <summary>
+    /// The backend a running LiveTranscriber talks to, with a swappable endpoint. When whisper-server
+    /// dies, the UI clears the endpoint and restarts the server on a new port; while no endpoint is set,
+    /// Transcribe waits (up to WaitMs) instead of failing, so queued commits are neither dropped nor
+    /// marked failed during the restart. Close() releases every waiter for good.
+    /// </summary>
+    public sealed class LiveBackendGate : IWhisperBackend
+    {
+        readonly object _g = new object();
+        IWhisperBackend _inner;
+        bool _closed;
+        public int WaitMs = 30000;
+
+        public LiveBackendGate(IWhisperBackend inner) { _inner = inner; }
+
+        public void SetInner(IWhisperBackend inner)
+        {
+            lock (_g) { if (_closed) return; _inner = inner; Monitor.PulseAll(_g); }
+        }
+
+        public void Close()
+        {
+            lock (_g) { _closed = true; _inner = null; Monitor.PulseAll(_g); }
+        }
+
+        public InferenceResult Transcribe(short[] pcm, int count, InferenceOptions o)
+        {
+            IWhisperBackend b;
+            bool closed;
+            lock (_g)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                while (_inner == null && !_closed)
+                {
+                    long left = WaitMs - sw.ElapsedMilliseconds;
+                    if (left <= 0) break;
+                    Monitor.Wait(_g, (int)Math.Min(left, int.MaxValue));
+                }
+                b = _inner; closed = _closed;
+            }
+            if (b == null)
+            {
+                InferenceResult r = new InferenceResult();
+                r.Ok = false;
+                r.Error = closed ? "live engine closed" : "live engine not ready";
+                return r;
+            }
+            return b.Transcribe(pcm, count, o);
+        }
+    }
 }
 '@
 }
@@ -3288,12 +3339,16 @@ $lblDuration.BackColor = $Theme.Surface
 $lblDuration.Text = '00:00:00'
 $cardFeed.Controls.Add($lblDuration)
 
-$txtLiveFeed = New-Object System.Windows.Forms.TextBox
+# A RichTextBox so the ongoing (partial) line can be drawn in gray. Read-only
+# RichTextBoxes ignore SelectedText edits, so Add-Line and the feed timer lift
+# ReadOnly for the instant they remove text.
+$txtLiveFeed = New-Object System.Windows.Forms.RichTextBox
 $txtLiveFeed.Location = [System.Drawing.Point]::new(20, 56)
 $txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - 520 - 134)
 $txtLiveFeed.Anchor = 'Top,Left,Right,Bottom'
 $txtLiveFeed.Multiline = $true
 $txtLiveFeed.ScrollBars = 'Vertical'
+$txtLiveFeed.DetectUrls = $false
 $txtLiveFeed.ReadOnly = $true
 $txtLiveFeed.BackColor = $Theme.Inset
 $txtLiveFeed.ForeColor = $Theme.Ink
@@ -3458,6 +3513,24 @@ $script:finalizing = $false
 $script:childProcs     = New-Object System.Collections.ArrayList
 $script:pulse          = 0.0
 
+# Live engine (resident whisper-server + C# LiveTranscriber). Only the UI thread
+# touches these; the C# side publishes its state through locked properties.
+$script:liveServer          = $null   # ProcRunner of whisper-server.exe
+$script:liveClient          = $null   # WhisperServerClient for the current port
+$script:liveGate            = $null   # LiveBackendGate the transcriber talks through
+$script:liveTranscriber     = $null
+$script:liveStore           = $null
+$script:liveEngine          = ''      # 'server', 'fallback' or ''
+$script:liveEngineState     = ''      # 'loading', 'ready', 'fallback', 'stopped' or ''
+$script:liveSessionDir      = ''
+$script:liveServerRestarts  = 0
+$script:liveLockedLanguage  = $null
+$script:liveLatestSnapshot  = ''
+$script:chunkStartSample    = [long]0
+$script:LiveVadFile         = 'ggml-silero-v6.2.0.bin'
+$script:LiveServerLoadTimeoutMs = 15000
+$script:LivePointerPath     = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\current-session.json'
+
 $script:Threads = 4
 try {
     $cores = (Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property NumberOfCores -Sum).Sum
@@ -3469,12 +3542,33 @@ try {
 #  SMALL HELPERS
 # ==============================================================================
 function Add-Line {
-    param($Box, [string]$Text)
+    param($Box, [string]$Text, $Color = $null)
     if ($null -eq $Box -or $Box.IsDisposed) { return }
+    $rich = $Box -is [System.Windows.Forms.RichTextBox]
+    if ($rich) {
+        # The gray partial line must stay last; drop it before anything is appended.
+        Remove-FeedPartial $Box
+        $Box.SelectionStart = $Box.TextLength; $Box.SelectionLength = 0
+        $Box.SelectionColor = if ($null -ne $Color) { $Color } else { $Box.ForeColor }
+    }
     $Box.AppendText($Text + "`r`n")
-    if($Box.TextLength -gt 262144){$Box.Select(0,$Box.TextLength-196608);$Box.SelectedText=''}
+    if($Box.TextLength -gt 262144){
+        $readOnly=$Box.ReadOnly; if($rich){$Box.ReadOnly=$false}
+        try{$Box.Select(0,$Box.TextLength-196608);$Box.SelectedText=''}finally{$Box.ReadOnly=$readOnly}
+    }
     $Box.SelectionStart = $Box.TextLength
     $Box.ScrollToCaret()
+}
+
+# The live feed's ongoing line: where it starts in $txtLiveFeed (-1 = none).
+$script:feedPartialStart = -1
+function Remove-FeedPartial {
+    param($Box)
+    $start = $script:feedPartialStart
+    $script:feedPartialStart = -1
+    if ($null -eq $Box -or $Box.IsDisposed -or $start -lt 0 -or $start -ge $Box.TextLength) { return }
+    $readOnly = $Box.ReadOnly; $Box.ReadOnly = $false
+    try { $Box.Select($start, $Box.TextLength - $start); $Box.SelectedText = '' } finally { $Box.ReadOnly = $readOnly }
 }
 
 function Get-LangCode($Combo) {
@@ -3537,6 +3631,394 @@ function Build-WhisperArgs {
         [void]$a.Add('--carry-initial-prompt')
     }
     return ($a -join ' ')
+}
+
+# ==============================================================================
+#  LIVE ENGINE (resident whisper-server)
+# ==============================================================================
+# whisper-server.exe stays loaded for the whole recording and the C#
+# LiveTranscriber streams utterances to it on its own thread. PowerShell only
+# polls: $liveEngineTimer runs Step-LiveEngine (server state machine) and
+# $feedTimer runs Update-LiveFeed. No scriptblock is attached to any event that
+# fires off the UI thread, and no tick blocks the UI for more than ~250 ms.
+
+function Get-FreeLoopbackPort {
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    try { $listener.Start(); return [int]$listener.LocalEndpoint.Port }
+    finally { $listener.Stop() }
+}
+
+# Language is per request (LiveOptions.LanguageMode), so the server gets none.
+function Get-LiveServerArgs {
+    param([string]$ModelPath, [string]$VadPath, [int]$Port, [int]$Threads)
+    return ('-m {0} --host 127.0.0.1 --port {1} -t {2} -bs 1 -bo 1 -vm {3} -nlp' -f (ConvertTo-CmdArg $ModelPath), $Port, $Threads, (ConvertTo-CmdArg $VadPath))
+}
+
+# whisper-server only opens its listener once the model has loaded. An HTTP probe
+# of a closed loopback port costs the full timeout (~220 ms) on Windows, so the
+# TCP listener table (~1 ms) gates the /health probe.
+function Test-LoopbackListening {
+    param([int]$Port)
+    try {
+        foreach ($ep in [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+            if ($ep.Port -eq $Port) { return $true }
+        }
+        return $false
+    } catch { return $true }
+}
+
+function Get-LiveLanguageMode {
+    param($Model, [string]$Language)
+    if ($null -ne $Model -and $Model.IsEnglishOnly) { return 'en' }
+    if ([string]::IsNullOrWhiteSpace($Language)) { return 'auto' }
+    return $Language.Trim().ToLowerInvariant()
+}
+
+# The label shown before the transcriber reports its own (same wording as LiveTranscriber).
+function Get-LiveLanguageLabel {
+    param([string]$Mode)
+    $names = @{ en = 'English'; tl = 'Filipino'; es = 'Spanish'; ja = 'Japanese'; zh = 'Chinese'; ko = 'Korean' }
+    if ($Mode -eq 'auto' -or [string]::IsNullOrEmpty($Mode)) { return 'auto-detecting' }
+    if ($Mode -eq 'taglish') { return 'Taglish (tl)' }
+    $name = if ($names.ContainsKey($Mode)) { $names[$Mode] } else { $Mode }
+    return "$name ($Mode)"
+}
+
+function Get-LiveModelName {
+    param($Model)
+    if ($null -eq $Model) { return '' }
+    return (([string]$Model.File) -replace '^ggml-', '' -replace '\.bin$', '')
+}
+
+function Get-LiveDelaySeconds {
+    $t = $script:liveTranscriber
+    if ($null -ne $t) { try { return [double]$t.DelaySeconds } catch { return 0.0 } }
+    if ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading') {
+        return [AudioEngine.CoreAudio]::RecordedSamples / 16000.0
+    }
+    return 0.0
+}
+
+function Get-LiveDelayColor {
+    param([double]$Seconds)
+    if ($Seconds -gt 15) { return $Theme.Danger }
+    if ($Seconds -gt 5) { return $Theme.Amber }
+    return $Theme.InkMuted
+}
+
+# Spec 5.3 step 5: written when the drain did not finish before the server was killed.
+function Get-LiveEndNote {
+    param($Store)
+    $when = $Store.Info.StartLocal
+    $lines = $Store.Lines()
+    if ($lines.Length -gt 0) { $when = $lines[$lines.Length - 1].WallClock }
+    return ('Natapos ang live transcript sa {0}; nasa final transcript ang kabuuan.' -f $when.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))
+}
+
+# Keeps the tail of the server's console output for diagnostics.
+$script:liveServerLog = ''
+function Read-LiveServerLog {
+    $srv = $script:liveServer
+    if ($null -eq $srv) { return }
+    try {
+        $text = [string]$srv.DrainError() + [string]$srv.DrainOutput()
+        if ($text) {
+            $log = [string]$script:liveServerLog + $text
+            if ($log.Length -gt 4096) { $log = $log.Substring($log.Length - 4096) }
+            $script:liveServerLog = $log
+        }
+    } catch { }
+}
+
+function Get-LiveServerLogTail {
+    $last = @(([string]$script:liveServerLog -split "`r?`n") | Where-Object { $_.Trim() }) | Select-Object -Last 1
+    if ($last) { return ' Last server output: ' + $last.Trim() }
+    return ''
+}
+
+function Remove-LiveServer {
+    $srv = $script:liveServer
+    $script:liveServer = $null
+    if ($null -eq $srv) { return }
+    try { $srv.Kill() } catch { }
+    try { $srv.WaitForExit(2000) } catch { }
+    try { [void]$script:childProcs.Remove($srv) } catch { }
+    try { $srv.Dispose() } catch { }
+}
+
+function Start-LiveServerAttempt {
+    Remove-LiveServer
+    $script:liveServerAttemptsLeft--
+    $previous = $script:liveServerPort
+    $port = Get-FreeLoopbackPort
+    for ($i = 0; $i -lt 5 -and $port -eq $previous; $i++) { $port = Get-FreeLoopbackPort }
+    $script:liveServerPort = $port
+    $script:liveClient = New-Object AudioEngine.WhisperServerClient(('http://127.0.0.1:' + $port), 30000)
+    $script:liveServerClock = [Diagnostics.Stopwatch]::StartNew()
+    $script:liveEngineState = 'loading'
+    $exe = Join-Path $WhisperDir 'whisper-server.exe'
+    $serverArgs = Get-LiveServerArgs -ModelPath $script:liveModel.Path -VadPath (Join-Path $WhisperDir $script:LiveVadFile) `
+                                     -Port $port -Threads ([Math]::Max(1, [Math]::Min(6, [int]$script:Threads)))
+    try { $script:liveServer = Start-Child -FilePath $exe -Arguments $serverArgs -Redirect }
+    catch { $script:liveServer = $null; $script:liveServerLog = [string]$script:liveServerLog + "`n" + $_.Exception.Message }
+}
+
+# Called once the server answers /health. The transcriber is created only once
+# per recording; it reads from absolute sample 0, so the backlog captured while
+# the model loaded is transcribed first. After a restart only the endpoint changes.
+function Set-LiveEngineReady {
+    $script:liveEngineState = 'ready'
+    if ($null -eq $script:liveGate) { $script:liveGate = New-Object AudioEngine.LiveBackendGate($script:liveClient) }
+    else { $script:liveGate.SetInner($script:liveClient) }
+    if ($null -eq $script:liveTranscriber) {
+        $o = New-Object AudioEngine.LiveOptions
+        $o.LanguageMode = $script:liveLanguageMode
+        $o.Vocabulary = $script:liveVocabulary
+        $o.StartLocal = $script:liveStore.Info.StartLocal
+        $o.MetricsCsvPath = Join-Path $script:liveSessionDir 'live-metrics.csv'
+        $audio = New-Object AudioEngine.CoreAudioLiveAudio
+        $t = New-Object AudioEngine.LiveTranscriber($audio, $script:liveGate, $script:liveStore, $o)
+        $t.Start()
+        $script:liveTranscriber = $t
+    }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING MODEL') { Set-Pill $pillLive 'RECORDING' 'rec' }
+}
+
+# Spec 5.10: the per-chunk whisper-cli path in $liveTimer takes over.
+function Switch-LiveFallback {
+    param([string]$Reason)
+    if ($null -ne $liveEngineTimer) { $liveEngineTimer.Stop() }
+    $t = $script:liveTranscriber
+    $script:liveTranscriber = $null
+    if ($null -ne $t) {
+        try { $script:liveLockedLanguage = $t.LockedLanguage } catch { }
+        # Stop first: once it returns, the transcriber no longer writes to the store,
+        # so releasing the gate cannot turn queued utterances into failure lines.
+        try { [void]$t.Stop(0) } catch { }
+    }
+    if ($null -ne $script:liveGate) { $script:liveGate.Close() }
+    $script:liveGate = $null
+    Remove-LiveServer
+    $script:liveClient = $null
+    if ($null -ne $t) { try { $t.Dispose() } catch { } }
+    $script:liveEngine = 'fallback'
+    $script:liveEngineState = 'fallback'
+    if ($null -ne $script:liveStore) { try { $script:liveStore.Info.Engine = 'fallback' } catch { } }
+    if ($null -ne $lblStreamInfo) { $lblStreamInfo.Text = 'Live engine: basic (mas mabagal)'; $lblStreamInfo.ForeColor = $Theme.InkMuted }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING MODEL') { Set-Pill $pillLive 'RECORDING' 'rec' }
+    if ($Reason) { Add-Line $txtLiveFeed ('[warning] Live engine: basic (mas mabagal). ' + $Reason) }
+}
+
+# Starts the live engine for a recording that has already started capturing.
+# Creates the session folder and LiveStore, launches whisper-server and returns
+# $true when the server engine is in use (loading or ready), $false for the
+# fallback. Start-up keeps running on $liveEngineTimer; capture never waits.
+function Start-LiveEngine {
+    param($Model, [string]$Language, [string]$Vocabulary, [string]$SessionDir)
+    $script:liveEngine = ''; $script:liveEngineState = ''
+    $script:liveServer = $null; $script:liveClient = $null; $script:liveGate = $null; $script:liveTranscriber = $null
+    $script:liveServerRestarts = 0; $script:liveServerAttemptsLeft = 2; $script:liveServerPort = 0; $script:liveServerLog = ''
+    $script:liveLockedLanguage = $null; $script:liveLatestSnapshot = ''
+    $script:liveSessionDir = $SessionDir
+    $script:liveModel = $Model
+    $script:liveLanguageMode = Get-LiveLanguageMode -Model $Model -Language $Language
+    $script:liveVocabulary = (([string]$Vocabulary) -replace '[\r\n]+', ' ').Trim()
+    $script:liveStore = $null
+    try {
+        $info = New-Object AudioEngine.LiveSessionInfo
+        $startUtc = [AudioEngine.CoreAudio]::RecordingStartUtc
+        $info.StartLocal = if ($startUtc.Ticks -gt 0) { $startUtc.ToLocalTime() } else { [DateTime]::Now }
+        $info.Model = Get-LiveModelName $Model
+        $info.LanguageLabel = Get-LiveLanguageLabel $script:liveLanguageMode
+        $info.Engine = 'server'
+        $info.MasterWav = [string]$script:masterWav
+        $info.FinalTranscript = ''
+        $script:liveStore = New-Object AudioEngine.LiveStore($SessionDir, $info, [string]$script:LivePointerPath)
+    } catch {
+        $script:liveStore = $null
+        Add-Line $txtLiveFeed ('[warning] Live transcript files could not be created in ' + $SessionDir + ': ' + $_.Exception.Message)
+    }
+    $exe = Join-Path $WhisperDir 'whisper-server.exe'
+    $vad = Join-Path $WhisperDir $script:LiveVadFile
+    if ($null -eq $script:liveStore) { Switch-LiveFallback ''; return $false }
+    if ($null -eq $Model -or -not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $vad)) {
+        Switch-LiveFallback 'whisper-server.exe or the VAD model is not installed; repair the app to get the fast engine.'
+        return $false
+    }
+    $script:liveEngine = 'server'
+    Start-LiveServerAttempt
+    Step-LiveEngine
+    if ($script:liveEngine -ne 'server') { return $false }
+    if ($null -ne $liveEngineTimer) { $liveEngineTimer.Start() }
+    return $true
+}
+
+# One tick of the server state machine (every 250 ms while recording).
+function Step-LiveEngine {
+    if ($script:liveEngine -ne 'server') { return }
+    Read-LiveServerLog
+    while ($script:liveEngineState -eq 'loading') {
+        $srv = $script:liveServer
+        if ($null -eq $srv -or $srv.HasExited) {
+            if ($script:liveServerAttemptsLeft -gt 0) { Start-LiveServerAttempt; continue }
+            Switch-LiveFallback ('whisper-server stopped while loading the model.' + (Get-LiveServerLogTail))
+            return
+        }
+        if ((Test-LoopbackListening -Port $script:liveServerPort) -and $script:liveClient.IsHealthy(200)) {
+            Set-LiveEngineReady
+            return
+        }
+        if ($script:liveServerClock.ElapsedMilliseconds -ge $script:LiveServerLoadTimeoutMs) {
+            if ($script:liveServerAttemptsLeft -gt 0) { Start-LiveServerAttempt; continue }
+            Switch-LiveFallback ('whisper-server did not become ready in time.' + (Get-LiveServerLogTail))
+            return
+        }
+        return
+    }
+    if ($script:liveEngineState -ne 'ready') { return }
+    $srv = $script:liveServer
+    if ($null -eq $srv -or $srv.HasExited) {
+        if ($script:liveServerRestarts -lt 1) {
+            $script:liveServerRestarts++
+            # Requests wait at the gate (instead of failing) until the new server is ready.
+            if ($null -ne $script:liveGate) { $script:liveGate.SetInner($null) }
+            Add-Line $txtLiveFeed ('[warning] The live engine stopped; restarting it.' + (Get-LiveServerLogTail))
+            $script:liveServerAttemptsLeft = 1
+            Start-LiveServerAttempt
+            if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
+            return
+        }
+        Switch-LiveFallback ('whisper-server stopped twice.' + (Get-LiveServerLogTail))
+        return
+    }
+    $t = $script:liveTranscriber
+    if ($null -ne $t -and $t.ConsecutiveFailures -ge 3) {
+        Switch-LiveFallback ('The live engine failed 3 times in a row: ' + [string]$t.LastError)
+    }
+}
+
+# Runs LiveTranscriber.Stop on a pool thread (a C# delegate, not a scriptblock)
+# and pumps the UI meanwhile, so a 10 s drain does not freeze the window.
+function Invoke-LiveDrain {
+    param($Transcriber, [int]$DrainMs)
+    if ($DrainMs -le 0) { return [bool]$Transcriber.Stop(0) }
+    $stop = $null
+    try { $stop = [System.Delegate]::CreateDelegate([System.Func[int, bool]], $Transcriber, 'Stop') } catch { $stop = $null }
+    if ($null -eq $stop) { return [bool]$Transcriber.Stop($DrainMs) }
+    $pending = $stop.BeginInvoke($DrainMs, $null, $null)
+    $outer = $script:uiBusy
+    $script:uiBusy = $true
+    try {
+        while (-not $pending.IsCompleted) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 35
+        }
+        return [bool]$stop.EndInvoke($pending)
+    } finally { $script:uiBusy = $outer }
+}
+
+# Spec 5.3 steps 2-4: commit the open utterance, drain with the still-running
+# server for up to DrainMs, then kill the server. Returns $true when the live
+# transcript is complete (the fallback path is drained by the Stop handler).
+function Stop-LiveEngine {
+    param([int]$DrainMs = 10000)
+    if ($null -ne $liveEngineTimer) { $liveEngineTimer.Stop() }
+    $drained = $true
+    $t = $script:liveTranscriber
+    if ($null -ne $t) {
+        $wait = if ($script:liveEngineState -eq 'ready') { $DrainMs } else { 0 }
+        try { $drained = [bool](Invoke-LiveDrain -Transcriber $t -DrainMs $wait) } catch { $drained = $false }
+    } elseif ($script:liveEngine -eq 'server') {
+        $drained = $false   # stopped before the model finished loading
+    }
+    if ($null -ne $script:liveGate) { $script:liveGate.Close() }
+    Remove-LiveServer
+    if ($null -ne $t) { try { $t.Dispose() } catch { } }
+    $script:liveTranscriber = $null; $script:liveGate = $null; $script:liveClient = $null
+    if ($script:liveEngineState) { $script:liveEngineState = 'stopped' }
+    return $drained
+}
+
+# Fallback engine: whisper-cli chunk results go into the live store like server commits.
+function Add-LiveChunkLine {
+    param([string]$Text, [string]$Lang)
+    $store = $script:liveStore
+    if ($null -ne $store -and -not $store.Info.Finished) {
+        $l = New-Object AudioEngine.LiveLine
+        $l.StartSample = [long]$script:chunkStartSample
+        $l.WallClock = $store.Info.StartLocal.AddTicks([long]($l.StartSample * 625))   # 1e7 ticks/s / 16000 samples/s
+        $l.Text = $Text
+        $l.Lang = if ($Lang -and $Lang -ne 'auto') { $Lang } else { $null }
+        $store.Commit($l)
+        return
+    }
+    Add-Line $txtLiveFeed ("[{0}]  {1}" -f (Get-Date -Format 'HH:mm:ss'), $Text)
+}
+
+function Reset-LiveFeed {
+    $script:feedPartialStart = -1; $script:feedPartialText = ''
+    $script:feedLineCount = 0; $script:feedVersion = -1; $script:feedStatusClock = $null
+}
+
+# $feedTimer tick: renders new committed lines (ink) and the ongoing line
+# (muted gray, always last), refreshes the stream-info label, keeps the store's
+# language label in step with the transcriber, and writes status.json at most
+# once per second.
+function Update-LiveFeed {
+    param([switch]$Force)
+    $store = $script:liveStore
+    if ($null -eq $store) { return }
+    $t = $script:liveTranscriber
+    if ($null -ne $t) {
+        try {
+            $label = [string]$t.LanguageLabel
+            if ($label -and $label -ne $store.Info.LanguageLabel) { $store.SetLanguageLabel($label) }
+        } catch { }
+    }
+    $delay = Get-LiveDelaySeconds
+    if ($Force -or $null -eq $script:feedStatusClock -or $script:feedStatusClock.ElapsedMilliseconds -ge 1000) {
+        $script:feedStatusClock = [Diagnostics.Stopwatch]::StartNew()
+        $recording = [bool]($script:recordingSessionActive -and [AudioEngine.CoreAudio]::IsRecording)
+        try { $store.UpdateStatus([Math]::Round($delay, 1), [string]$script:liveLatestSnapshot, $recording) } catch { }
+    }
+    $version = $store.Version
+    if (-not $Force -and $version -eq $script:feedVersion) { return }
+    $script:feedVersion = $version
+
+    $box = $txtLiveFeed
+    if ($null -ne $box -and -not $box.IsDisposed) {
+        $lines = $store.Lines()
+        if ([int]$script:feedLineCount -gt $lines.Length) { $script:feedLineCount = $lines.Length }
+        $partial = [string]$store.Partial
+        $newLines = $lines.Length -gt [int]$script:feedLineCount
+        if ($newLines -or $partial -ne [string]$script:feedPartialText -or $script:feedPartialStart -lt 0) {
+            Remove-FeedPartial $box
+            for ($i = [int]$script:feedLineCount; $i -lt $lines.Length; $i++) {
+                $l = $lines[$i]
+                Add-Line $box ('[{0}]  {1}' -f $l.WallClock.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $l.Text) $Theme.Ink
+            }
+            $script:feedLineCount = $lines.Length
+            $script:feedPartialText = $partial
+            if ($partial) {
+                $start = $box.TextLength
+                $box.SelectionStart = $start; $box.SelectionLength = 0; $box.SelectionColor = $Theme.InkMuted
+                $box.AppendText(('[{0}]  {1}' -f (Get-Date -Format 'HH:mm:ss'), $partial))
+                $box.SelectionColor = $box.ForeColor
+                $script:feedPartialStart = $start
+                $box.SelectionStart = $box.TextLength
+                $box.ScrollToCaret()
+            }
+        }
+    }
+
+    if ($null -eq $lblStreamInfo) { return }
+    if ($script:liveEngine -eq 'fallback') { $text = 'Live engine: basic (mas mabagal)'; $color = $Theme.InkMuted }
+    elseif ($script:liveEngine -eq 'server') {
+        $text = '{0} {1} {2} lang: {3} {2} delay ~{4} s' -f [char]0x25CF, $script:liveEngine, [char]0xB7, $store.Info.LanguageLabel, [int][Math]::Round($delay)
+        $color = Get-LiveDelayColor $delay
+    } else { return }
+    if ($lblStreamInfo.Text -ne $text) { $lblStreamInfo.Text = $text }
+    if ($lblStreamInfo.ForeColor -ne $color) { $lblStreamInfo.ForeColor = $color }
 }
 
 function Stop-Children {
@@ -3960,6 +4442,10 @@ $liveTimer.Add_Tick({
         $lblDuration.Text = '{0:00}:{1:00}:{2:00}' -f [int]$elapsed.TotalHours, $elapsed.Minutes, $elapsed.Seconds
     } catch { }
 
+    # The chunk path below is the fallback engine (spec 5.10); the resident
+    # server engine needs none of it.
+    if ($script:liveEngine -eq 'server') { return }
+
     # A chunk already running: poll it instead of starting another. Collecting
     # the result here, on the UI thread, avoids any cross-thread callback.
     if ($script:chunkBusy) {
@@ -3969,9 +4455,7 @@ $liveTimer.Add_Tick({
                 if (Test-Path -LiteralPath $txt) {
                     $line = (Get-Content -LiteralPath $txt -Raw -Encoding UTF8).Trim()
                     $line = ($line -replace '\[BLANK_AUDIO\]', '' -replace '\s+', ' ').Trim()
-                    if ($line.Length -gt 1) {
-                        Add-Line $txtLiveFeed ("[{0}]  {1}" -f (Get-Date -Format 'HH:mm:ss'), $line)
-                    }
+                    if ($line.Length -gt 1) { Add-LiveChunkLine $line $script:chunkLang }
                     Remove-Item -LiteralPath $txt -Force -ErrorAction SilentlyContinue
                 }
                 $script:chunkRunner.Dispose()
@@ -3992,8 +4476,14 @@ $liveTimer.Add_Tick({
         if (-not $chunk -or -not (Test-Path -LiteralPath $chunk)) { return }
 
         $script:lastChunkStart = [DateTime]::Now
+        # The chunk is the newest audio, so it starts this many samples before the live edge.
+        $chunkSamples = [long][Math]::Max(0, ((Get-Item -LiteralPath $chunk).Length - 44) / 2)
+        $script:chunkStartSample = [long][Math]::Max(0, [AudioEngine.CoreAudio]::RecordedSamples - $chunkSamples)
         $script:chunkBase = Join-Path $script:tempDir ('ats_live_' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-        $lang = Resolve-Language -Model $model -Requested (Get-LangCode $cmbLang)
+        # Use the language the server engine locked before it fell back, not per-chunk auto.
+        $requested = if ($script:liveLockedLanguage) { $script:liveLockedLanguage } else { Get-LangCode $cmbLang }
+        $lang = Resolve-Language -Model $model -Requested $requested
+        $script:chunkLang = $lang
         $args = Build-WhisperArgs -ModelPath $model.Path -AudioPath $chunk -OutBase $script:chunkBase `
                                   -Lang $lang -Prompt $txtLiveKeywords.Text -Threads $script:Threads -Realtime
 
@@ -4004,6 +4494,19 @@ $liveTimer.Add_Tick({
         $script:chunkRunner = $null
     }
 })
+
+# Live engine state machine: model loading, readiness, restart, fallback.
+$liveEngineTimer = New-Object System.Windows.Forms.Timer
+$liveEngineTimer.Interval = 250
+$liveEngineTimer.Add_Tick({
+    if ($script:uiBusy) { return }
+    try { Step-LiveEngine } catch { try { Switch-LiveFallback ('Live engine error: ' + $_.Exception.Message) } catch { } }
+})
+
+# Live feed: committed lines, the gray ongoing line, delay and language.
+$feedTimer = New-Object System.Windows.Forms.Timer
+$feedTimer.Interval = 150
+$feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
 
 # ==============================================================================
 #  RECORD BUTTON
@@ -4069,7 +4572,6 @@ $btnRecord.Add_Click({
         $script:lastChunkStart = [DateTime]::MinValue
         $liveTimer.Start()
 
-        Set-Pill $pillLive 'RECORDING' 'rec'
         $btnRecord.Text = 'Stop and Build Transcript'
         $btnRecord.Kind = 'Success'
         $btnRecord.Invalidate()
@@ -4077,9 +4579,25 @@ $btnRecord.Add_Click({
         $cmbOutputDev.Enabled = $false; $cmbInputDev.Enabled = $false; $btnRefreshDev.Enabled = $false
         $btnTabFile.Enabled = $false
         $txtLiveFeed.Clear()
+        Reset-LiveFeed
         Add-Line $txtLiveFeed ('Session started {0}' -f (Get-Date -Format 'dddd, MMMM d yyyy  h:mm tt'))
         Add-Line $txtLiveFeed ('Audio: ' + [AudioEngine.CoreAudio]::StreamInfo)
         Add-Line $txtLiveFeed ('-' * 70)
+
+        # Capture is running; the session folder, live store and whisper-server
+        # start now. Capture never waits for the model: the backlog is
+        # transcribed once the server is ready.
+        $serverEngine = $false
+        try {
+            $serverEngine = Start-LiveEngine -Model (Get-SelectedModel $cmbLiveModel) -Language (Get-LangCode $cmbLang) `
+                                             -Vocabulary $txtLiveKeywords.Text -SessionDir (Join-Path $dest "Recording_${stamp}_live")
+        } catch {
+            try { Switch-LiveFallback ('Live engine error: ' + $_.Exception.Message) } catch { }
+        }
+        $feedTimer.Start()
+        Update-LiveFeed -Force
+        if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
+        else { Set-Pill $pillLive 'RECORDING' 'rec' }
         return
     }
 
@@ -4088,7 +4606,7 @@ $btnRecord.Add_Click({
     $script:cancelRequested = $false
     try {
     $btnRecord.Enabled = $false
-    $liveTimer.Stop()
+    $liveTimer.Stop(); $liveEngineTimer.Stop()
     Set-Pill $pillLive 'FINALIZING' 'busy'
     Add-Line $txtLiveFeed ('-' * 70)
     Add-Line $txtLiveFeed 'Stopping Capture and Writing Master Audio'
@@ -4096,9 +4614,17 @@ $btnRecord.Add_Click({
     catch { Add-Line $txtLiveFeed "[error] $($_.Exception.Message)"; $btnRecord.Enabled = $true; return }
     [System.Windows.Forms.Application]::DoEvents()
 
-    # Retire any in-flight realtime chunk. The live timer is already stopped, so
-    # nothing else will collect it; give it a moment, then take the result or
-    # kill it so it cannot compete with the final pass for CPU.
+    # Spec 5.3: capture is stopped, so the master WAV is complete. The live
+    # engine commits the open utterance, drains its queue with the still-running
+    # server for up to 10 s, and then the server is killed.
+    $liveDrained = $true
+    try { $liveDrained = [bool](Stop-LiveEngine -DrainMs 10000) }
+    catch { $liveDrained = $false; Add-Line $txtLiveFeed "[warning] Live engine: $($_.Exception.Message)" }
+    try { Update-LiveFeed -Force } catch { }
+
+    # Retire any in-flight realtime chunk (fallback engine). The live timer is
+    # already stopped, so nothing else will collect it; give it a moment, then
+    # take the result or kill it so it cannot compete with the final pass for CPU.
     if ($script:chunkBusy -and $null -ne $script:chunkRunner) {
         try { $null = Wait-ForProcess -Runner $script:chunkRunner -TimeoutSeconds 3 } catch { Add-Line $txtLiveFeed "[warning] $($_.Exception.Message)" }
         try {
@@ -4106,7 +4632,7 @@ $btnRecord.Add_Click({
             if (Test-Path -LiteralPath $txt) {
                 $line = (Get-Content -LiteralPath $txt -Raw -Encoding UTF8).Trim()
                 $line = ($line -replace '\[BLANK_AUDIO\]', '' -replace '\s+', ' ').Trim()
-                if ($line.Length -gt 1) { Add-Line $txtLiveFeed ("[{0}]  {1}" -f (Get-Date -Format 'HH:mm:ss'), $line) }
+                if ($line.Length -gt 1) { Add-LiveChunkLine $line $script:chunkLang }
                 Remove-Item -LiteralPath $txt -Force -ErrorAction SilentlyContinue
             }
         } catch { }
@@ -4116,9 +4642,19 @@ $btnRecord.Add_Click({
     $script:chunkBusy = $false
     Clear-FinishedChildren
 
+    # Whatever the drain did not reach is covered by the final pass; say so in transcript.md.
+    if ($null -ne $script:liveStore -and -not $liveDrained) {
+        try {
+            $note = Get-LiveEndNote $script:liveStore
+            $script:liveStore.Finish($null, $note)
+            Add-Line $txtLiveFeed $note
+        } catch { }
+    }
+
     try { [AudioEngine.CoreAudio]::StopRecording() } catch { }
 
     $ok = $false
+    $finalTranscriptPath = $null
     $finalJob = $null
     $prepared = $null
     $preparedTemp = $null
@@ -4178,6 +4714,7 @@ $btnRecord.Add_Click({
                     $res = Format-Transcript -JsonPath $jsonPath -Vocabulary $vocab -Header $header
                     $txtPath = $outBase + '_Transcript.txt'
                     Save-Transcript -Result $res -Path $txtPath
+                    $finalTranscriptPath = $txtPath
                     Add-Line $txtLiveFeed ''
                     Add-Line $txtLiveFeed "Transcript saved: $txtPath"
                     Add-Line $txtLiveFeed ("   {0} segments, average confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
@@ -4198,6 +4735,16 @@ $btnRecord.Add_Click({
         Close-OutputJob $finalJob; Clear-FinishedChildren
         if($prepared -and $prepared -ne $script:masterWav){Remove-Item -LiteralPath $prepared -Force -ErrorAction SilentlyContinue;Remove-Item -LiteralPath ($prepared+'.gain.wav') -Force -ErrorAction SilentlyContinue}
         if($preparedTemp){Remove-Item -LiteralPath $preparedTemp -Force -ErrorAction SilentlyContinue;Remove-Item -LiteralPath ($preparedTemp+'.gain.wav') -Force -ErrorAction SilentlyContinue}
+    }
+
+    # The live session is over: transcript.md points at the final transcript and
+    # current-session.json says finished (also when the final pass failed).
+    $feedTimer.Stop()
+    if ($null -ne $script:liveStore) {
+        try { Update-LiveFeed -Force } catch { }   # delay 0, not recording: Finish writes this status
+        try { $script:liveStore.Finish($finalTranscriptPath, $null) } catch { }
+        try { Update-LiveFeed -Force } catch { }
+        try { $script:liveStore.Dispose() } catch { }
     }
 
     Set-Pill $pillLive $(if ($ok) { 'COMPLETE' } elseif($script:cancelRequested){'CANCELLED'} else { 'TRANSCRIPT FAILED' }) $(if ($ok) { 'ok' } else { 'error' })
@@ -4468,11 +5015,21 @@ $form.Add_FormClosing({
         catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[warning] ' + $_.Exception.Message); return }
     }
     if ($script:fileBusy) { $script:cancelRequested = $true }
-    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop() } catch { }
+    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop() } catch { }
     if ($null -ne $script:modelManagerProcess) { $script:modelManagerProcess.Dispose() }
     try { [AudioEngine.CoreAudio]::StopMonitor() } catch { }
     try { if ([AudioEngine.CoreAudio]::IsRecording) { [AudioEngine.CoreAudio]::StopRecording() } } catch { }
     try { [AudioEngine.CoreAudio]::ClearMeterCache() } catch { }
+
+    # Never leave whisper-server.exe running after the app closes. No drain: the
+    # user chose to close, and the master WAV already holds the whole recording.
+    try { $null = Stop-LiveEngine -DrainMs 0 } catch { }
+    try {
+        if ($null -ne $script:liveStore) {
+            if (-not $script:liveStore.Info.Finished) { $script:liveStore.Finish($null, $null) }
+            $script:liveStore.Dispose()
+        }
+    } catch { }
 
     # Only this session's children. The old build killed every whisper-cli and
     # ffmpeg process on the machine, including other people's work.
