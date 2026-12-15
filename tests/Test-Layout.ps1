@@ -349,8 +349,9 @@ foreach ($targetDpi in @(96,120,144,192)) {
                             Require-Layout ($p -eq $pnlSettings) ('Setup control does not reach the settings panel: ' + $c.Text)
                         }
                     }
-                    Require-Layout (@($cmbLiveThreads.Items) -join ',' -ceq 'Awtomatiko,4,5,6,7,8,9,10,11,12') ('Live threads items: ' + (@($cmbLiveThreads.Items) -join ','))
-                    Require-Layout ($lblEngineLocked.Text -ceq 'Mapapalitan pagkatapos ng recording') ('Locked label text: ' + $lblEngineLocked.Text)
+                    Require-Layout (@($cmbLiveThreads.Items) -join ',' -ceq 'Automatic,4,5,6,7,8,9,10,11,12') ('Live threads items: ' + (@($cmbLiveThreads.Items) -join ','))
+                    Require-Layout ($lblEngineLocked.Text -ceq 'Can be changed after recording') ('Locked label text: ' + $lblEngineLocked.Text)
+                    Require-Layout ($secLang.CardTitle -ceq 'Language and vocabulary') ('Language section title: ' + $secLang.CardTitle)
                     Require-Layout ($btnSettings.Parent -eq $tabStrip) 'Settings button is not in the tab strip'
                     try {
                         Show-SettingsPanel -Section 'engine'

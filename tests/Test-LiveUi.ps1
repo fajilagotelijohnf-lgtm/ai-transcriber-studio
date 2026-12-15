@@ -125,7 +125,7 @@ $btnBannerAction=New-Object Windows.Forms.Button;$btnBannerAlt=New-Object Window
 foreach($b in @($btnBannerAction,$btnBannerAlt,$btnBannerClose)){$pnlBanner.Controls.Add($b)}
 $btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy audio';$mnuCopyAudio=New-Object Windows.Forms.ContextMenuStrip   # Task 15 split button
 # Task 17 Settings panel stand-ins. Parentless, so Enabled and Visible read back what was set.
-$cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Awtomatiko','4','5','6','7','8','9','10','11','12'))
+$cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Automatic','4','5','6','7','8','9','10','11','12'))
 $lblEngineLocked=New-Object Windows.Forms.Label;$lblEngineLocked.Visible=$false
 $cmbDefaultLang=New-Object Windows.Forms.ComboBox
 function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
@@ -3043,6 +3043,7 @@ Check 'default language and quick selector stay in sync' {
  # Wired the way the app wires them: each change syncs the other combo, which fires its own event.
  $cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
  $cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang })
+ try{
  $cmbDefaultLang.SelectedItem='Japanese'
  Require ($cmbLang.SelectedItem -eq 'Japanese') "bar shows [$($cmbLang.SelectedItem)]"
  Require ((Get-LangCode $cmbLang) -eq 'ja') "bar code [$(Get-LangCode $cmbLang)]"
@@ -3060,19 +3061,69 @@ Check 'default language and quick selector stay in sync' {
  Require ($source.Contains("`$script:DefaultLangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')")) 'default language codes not defined in item order'
  Require ($source -match '\$cmbDefaultLang\.Add_SelectedIndexChanged\(\{\s*Sync-LanguageCombos -From \$cmbDefaultLang') 'the default language combo is not synced on change'
  Require ($source -match '\$cmbLang\.Add_SelectedIndexChanged\(\{\s*Sync-LanguageCombos -From \$cmbLang') 'the quick selector is not synced on change'
- $script:LangCodes=@('taglish','tl','en','auto')
+ }finally{$script:LangCodes=@('taglish','tl','en','auto')}
+}
+
+# Ruling 18 (M2): the quick selector keeps one extra (fifth) item, as Restore-LanguageSelection does;
+# each new es/ja/zh/ko pick in Settings renames it instead of adding another.
+Check 'the quick selector keeps a single extra language item' {
+ $cmbLang=New-QuickLangCombo;$cmbDefaultLang=New-DefaultLangCombo
+ $script:t17LiveLang=0
+ function Update-LiveLanguage { $script:t17LiveLang++ }
+ $cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
+ $cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang; if ($script:recordingSessionActive) { Update-LiveLanguage } })
+ try{
+  $cmbDefaultLang.SelectedItem='Japanese'
+  $cmbDefaultLang.SelectedItem='Korean'
+  Require ($cmbLang.Items.Count -eq 5) "Japanese then Korean: $($cmbLang.Items.Count) items ($(@($cmbLang.Items) -join ','))"
+  Require ($cmbLang.SelectedItem -eq 'Korean' -and (Get-LangCode $cmbLang) -eq 'ko') "bar shows [$($cmbLang.SelectedItem)] code [$(Get-LangCode $cmbLang)]"
+  Require (($script:LangCodes -join ',') -eq 'taglish,tl,en,auto,ko') "codes: $($script:LangCodes -join ',')"
+  foreach($n in @('Spanish','Chinese','Japanese','Korean')){$cmbDefaultLang.SelectedItem=$n}
+  Require ($cmbLang.Items.Count -eq 5 -and @($script:LangCodes).Count -eq 5) "all four picked: $($cmbLang.Items.Count) items, codes $($script:LangCodes -join ',')"
+  Require ((@($cmbLang.Items) -join ',') -eq 'Taglish,Tagalog,English,Auto,Korean') ('items: '+(@($cmbLang.Items) -join ','))
+  # The extra item is not the one shown: it is renamed and then selected.
+  $cmbLang.SelectedItem='English'
+  Require ($cmbDefaultLang.SelectedItem -eq 'English') "settings shows [$($cmbDefaultLang.SelectedItem)]"
+  $cmbDefaultLang.SelectedItem='Chinese'
+  Require ($cmbLang.Items.Count -eq 5 -and $cmbLang.SelectedItem -eq 'Chinese' -and (Get-LangCode $cmbLang) -eq 'zh') "from English: $($cmbLang.Items.Count) items, bar [$($cmbLang.SelectedItem)]"
+  # While recording, renaming the shown extra item still tells the live engine.
+  $script:recordingSessionActive=$true;$script:t17LiveLang=0
+  $cmbDefaultLang.SelectedItem='Spanish'
+  Require ((Get-LangCode $cmbLang) -eq 'es') "recording: bar code [$(Get-LangCode $cmbLang)]"
+  Require ($script:t17LiveLang -ge 1) 'recording: the live engine did not hear the renamed language'
+  # Restore-LanguageSelection's startup extra is the same single slot.
+  $cmbLang=New-QuickLangCombo;$cmbDefaultLang=New-DefaultLangCombo
+  $cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
+  $cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang })
+  $script:recordingSessionActive=$false
+  $savedSettings=$script:Settings;$script:Settings=@{Language='es'}
+  try{Restore-LanguageSelection}finally{$script:Settings=$savedSettings}
+  Require ($cmbLang.Items.Count -eq 5 -and $cmbLang.SelectedItem -eq 'Spanish') "restored: $($cmbLang.Items.Count) items, [$($cmbLang.SelectedItem)]"
+  $cmbDefaultLang.SelectedItem='Japanese'
+  Require ($cmbLang.Items.Count -eq 5 -and $cmbLang.SelectedItem -eq 'Japanese' -and (($script:LangCodes -join ',') -eq 'taglish,tl,en,auto,ja')) "after restore: $($cmbLang.Items.Count) items, codes $($script:LangCodes -join ',')"
+ }finally{$script:LangCodes=@('taglish','tl','en','auto');$script:recordingSessionActive=$false}
 }
 
 Check 'the live engine section is read-only while recording' {
  $cmbLiveModel=New-Object Windows.Forms.ComboBox
  $cmbLiveThreads.Enabled=$true;$lblEngineLocked.Visible=$false
+ try{
+ $script:recordingSessionActive=$false
  Set-EngineSectionLocked $true
  Require ($cmbLiveModel.Enabled -eq $false -and $cmbLiveThreads.Enabled -eq $false) "locked: model $($cmbLiveModel.Enabled) threads $($cmbLiveThreads.Enabled)"
  Require ($lblEngineLocked.Visible) 'the locked label is hidden while recording'
+ # Ruling 18 (M1): an Exit-RecordStop while the recording still runs (a failed StopRecording) keeps it locked.
+ $script:recordingSessionActive=$true
+ Exit-RecordStop
+ Require ($cmbLiveModel.Enabled -eq $false -and $cmbLiveThreads.Enabled -eq $false -and $lblEngineLocked.Visible) "still recording: model $($cmbLiveModel.Enabled) threads $($cmbLiveThreads.Enabled) label $($lblEngineLocked.Visible)"
+ $script:recordingSessionActive=$false
  Exit-RecordStop
  Require ($cmbLiveModel.Enabled -and $cmbLiveThreads.Enabled) "after Stop: model $($cmbLiveModel.Enabled) threads $($cmbLiveThreads.Enabled)"
  Require (-not $lblEngineLocked.Visible) 'the locked label still shows after Stop'
- Require ($source.Contains("`$lblEngineLocked.Text = 'Mapapalitan pagkatapos ng recording'")) 'locked label text'
+ }finally{$script:recordingSessionActive=$false;$script:finalPassHold=$false}
+ Require ($source.Contains("`$lblEngineLocked.Text = 'Can be changed after recording'")) 'locked label text'
+ Require ($source.Contains("[void]`$cmbLiveThreads.Items.AddRange(@('Automatic', '4',")) 'live threads items'
+ Require ($source.Contains("`$secLang = New-SettingsSection -Title 'Language and vocabulary'")) 'language section title'
  $h=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$h)
  $startPart=$source.Substring($h,$stop-$h)
  $sm=$startPart.IndexOf('Invoke-SmallSuggestion');$lk=$startPart.IndexOf('Set-EngineSectionLocked $true');$sr=$startPart.IndexOf('StartRecording(')
@@ -3122,6 +3173,46 @@ Check 'a failed Record start leaves the live engine section unlocked' {
  }finally{$script:ModelCatalog=$saved.Catalog;$script:masterWav=$saved.Master;$script:chunkWav=$saved.Chunk;$script:tempDir=$saved.Temp;$script:recordingSessionActive=$false;$script:finalPassHold=$false}
 }
 
+# Ruling 18 (M1): when StopRecording throws, the stop part returns through its finally with the
+# recording still running; the section must stay read-only (spec 5.2). The real handler runs with
+# a fake CoreAudio; a second, working Stop then unlocks it.
+Check 'a failed StopRecording keeps the live engine section locked' {
+ $rec=$ast.FindAll({param($n)$n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Expression.Extent.Text -eq '$btnRecord' -and $n.Member.Extent.Text -eq 'Add_Click'},$true)|Select-Object -First 1
+ Require ($null -ne $rec) 'record handler not found'
+ $body=$rec.Arguments[0].ScriptBlock.Extent.Text;$body=$body.Substring(1,$body.Length-2)
+ $stopAt=$body.IndexOf('# ---------------- stop ----------------')
+ Require ($stopAt -gt 0 -and $body.IndexOf('[AudioEngine.CoreAudio]::StopRecording()',$stopAt) -gt $stopAt) 'the stop part does not call StopRecording'
+ $handler=[scriptblock]::Create($body.Replace('[AudioEngine.CoreAudio]::','$fakeCore.'))
+ $cmbLiveModel=New-Object Windows.Forms.ComboBox
+ $btnRecord=[pscustomobject]@{Enabled=$true}
+ $liveTimer=New-Object Windows.Forms.Timer;$liveEngineTimer=New-Object Windows.Forms.Timer
+ function Stop-Snapshots {}
+ function Request-ScreenStop {}
+ function Stop-LagWarning {}
+ function Update-LiveFeed { param([switch]$Force) }
+ # The working Stop below is cut short right after the capture stopped (the drain's warning line
+ # throws out of its catch): only the unlock in the finally is checked here.
+ function Stop-LiveEngine { param([int]$DrainMs) throw 't17 stop here' }
+ function Add-Line { param($Box,$Text) if ("$Text" -like '*t17 stop here*') { throw 't17 stop here' } }
+ try{
+  $script:uiBusy=$false;$script:closeAfterCancel=$false;$script:finalPassHold=$false
+  $script:recordingSessionActive=$true
+  $cmbLiveModel.Enabled=$true;$cmbLiveThreads.Enabled=$true;$lblEngineLocked.Visible=$false
+  Set-EngineSectionLocked $true
+  $fakeCore=[pscustomobject]@{Fail=$true;Stops=0}
+  $fakeCore|Add-Member ScriptMethod StopRecording {$this.Stops++;if($this.Fail){throw 'capture will not stop'}}
+  & $handler
+  Require ($fakeCore.Stops -eq 1) "StopRecording calls: $($fakeCore.Stops)"
+  Require ($script:recordingSessionActive) 'the session is no longer marked active'
+  Require ($cmbLiveModel.Enabled -eq $false -and $cmbLiveThreads.Enabled -eq $false -and $lblEngineLocked.Visible) "the section unlocked while recording (model $($cmbLiveModel.Enabled), threads $($cmbLiveThreads.Enabled), label $($lblEngineLocked.Visible))"
+  Require ($btnRecord.Enabled -and -not $script:finalizing) "Stop cannot be retried: button $($btnRecord.Enabled), finalizing $($script:finalizing)"
+  $fakeCore.Fail=$false
+  try{& $handler}catch{Require ($_.Exception.Message -eq 't17 stop here') "second Stop: $($_.Exception.Message)"}
+  Require ($fakeCore.Stops -eq 2 -and -not $script:recordingSessionActive) "second Stop: calls $($fakeCore.Stops), active $($script:recordingSessionActive)"
+  Require ($cmbLiveModel.Enabled -and $cmbLiveThreads.Enabled -and -not $lblEngineLocked.Visible) "the section stayed locked after a working Stop (model $($cmbLiveModel.Enabled), threads $($cmbLiveThreads.Enabled), label $($lblEngineLocked.Visible))"
+ }finally{$liveTimer.Dispose();$liveEngineTimer.Dispose();$script:recordingSessionActive=$false;$script:finalizing=$false;$script:finalPassHold=$false}
+}
+
 Check 'live threads choice is saved as 0 or 4-12' {
  $saved=$script:Settings
  try{
@@ -3131,7 +3222,7 @@ Check 'live threads choice is saved as 0 or 4-12' {
   $cmbLiveThreads.SelectedIndex=9;Set-LiveThreadsSetting
   Require ($script:Settings.LiveThreads -eq 12) "index 9 -> $($script:Settings.LiveThreads)"
   $cmbLiveThreads.SelectedIndex=0;Set-LiveThreadsSetting
-  Require ($script:Settings.LiveThreads -eq 0) "Awtomatiko -> $($script:Settings.LiveThreads)"
+  Require ($script:Settings.LiveThreads -eq 0) "Automatic -> $($script:Settings.LiveThreads)"
   Require ($source -match '\$cmbLiveThreads\.Add_SelectedIndexChanged\(\{\s*Set-LiveThreadsSetting') 'the threads combo is not saved on change'
  }finally{$script:Settings=$saved}
 }

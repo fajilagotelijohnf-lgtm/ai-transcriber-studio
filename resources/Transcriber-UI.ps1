@@ -5864,7 +5864,7 @@ $lblStreamInfo.ForeColor = $Theme.InkMuted
 $lblStreamInfo.BackColor = $Theme.Surface
 $cardFeed.Controls.Add($lblStreamInfo)
 
-# Live v2 5.3 quick language selector; Settings > Wika at bokabularyo holds the default
+# Live v2 5.3 quick language selector; Settings > Language and vocabulary holds the default
 # ($cmbDefaultLang, kept on the same code by Sync-LanguageCombos). It sits in the feed header
 # between the stream info and the timer until Task 18 moves it to the control bar.
 $cmbLang = New-AppCombo -X ($CardW - 363) -Y 19 -W 150
@@ -6270,6 +6270,7 @@ $pnlSettings.Visible = $false
 $form.Controls.Add($pnlSettings)
 $pnlSettings.BringToFront()
 $script:settingsOn = $false
+$script:langSyncing = $false   # Sync-LanguageCombos: set while it moves the other combo
 
 $lblSettingsTitle = New-Object System.Windows.Forms.Label
 $lblSettingsTitle.Text = 'Settings'
@@ -6333,15 +6334,15 @@ $cmbLiveModel = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
 $cmbLiveModel.Anchor = 'Top,Left,Right'
 $secEngine.Controls.Add($cmbLiveModel)
 $secEngine.Controls.Add((New-FieldLabel 'Live threads' 20 116))
-# Settings.LiveThreads: 0 = Awtomatiko (item 0), 4-12 = items 1-9 (Set-LiveThreadsSetting).
+# Settings.LiveThreads: 0 = Automatic (item 0), 4-12 = items 1-9 (Set-LiveThreadsSetting).
 $cmbLiveThreads = New-AppCombo -X 20 -Y 138 -W 140
-[void]$cmbLiveThreads.Items.AddRange(@('Awtomatiko', '4', '5', '6', '7', '8', '9', '10', '11', '12'))
+[void]$cmbLiveThreads.Items.AddRange(@('Automatic', '4', '5', '6', '7', '8', '9', '10', '11', '12'))
 $liveThreadsSaved = 0
 try { if ($script:Settings['LiveThreads'] -is [int]) { $liveThreadsSaved = [int]$script:Settings['LiveThreads'] } } catch { }
 $cmbLiveThreads.SelectedIndex = if ($liveThreadsSaved -ge 4 -and $liveThreadsSaved -le 12) { $liveThreadsSaved - 3 } else { 0 }
 $secEngine.Controls.Add($cmbLiveThreads)
 $lblEngineLocked = New-Object System.Windows.Forms.Label
-$lblEngineLocked.Text = 'Mapapalitan pagkatapos ng recording'
+$lblEngineLocked.Text = 'Can be changed after recording'
 $lblEngineLocked.Location = [System.Drawing.Point]::new(20, 172)
 $lblEngineLocked.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 20)
 $lblEngineLocked.Anchor = 'Top,Left,Right'
@@ -6360,8 +6361,8 @@ $cmbFinalModel = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
 $cmbFinalModel.Anchor = 'Top,Left,Right'
 $secFinal.Controls.Add($cmbFinalModel)
 
-# ---------------------------------------------------- Wika at bokabularyo --
-$secLang = New-SettingsSection -Title 'Wika at bokabularyo' -H 180
+# ------------------------------------------------ Language and vocabulary --
+$secLang = New-SettingsSection -Title 'Language and vocabulary' -H 180
 $secLang.Controls.Add((New-FieldLabel 'Default language' 20 58))
 # The v1 eight choices; Sync-LanguageCombos keeps it and the quick selector ($cmbLang) on one code.
 $cmbDefaultLang = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
@@ -9326,8 +9327,9 @@ function Restore-LanguageSelection {
 }
 
 # Keeps the quick selector ($cmbLang) and Settings' default language ($cmbDefaultLang) on the
-# same code; -From is the combo that changed. An es/ja/zh/ko pick in Settings appends that
-# language to the quick selector, as Restore-LanguageSelection does. Settings.Language stays
+# same code; -From is the combo that changed. An es/ja/zh/ko pick in Settings puts that
+# language in the quick selector's single extra (fifth) item, as Restore-LanguageSelection
+# does: it is appended the first time and replaced after that. Settings.Language stays
 # Get-LangCode $cmbLang at close.
 function Sync-LanguageCombos {
     param($From)
@@ -9337,12 +9339,29 @@ function Sync-LanguageCombos {
         $code = Get-LangCode $From
         if ([object]::ReferenceEquals($From, $cmbDefaultLang)) {
             $i = [Array]::IndexOf(@($script:LangCodes), $code)
+            $extraShown = $false
             if ($i -lt 0 -and $null -ne $script:LangExtraNames -and $script:LangExtraNames.ContainsKey($code)) {
-                [void]$cmbLang.Items.Add([string]$script:LangExtraNames[$code])
-                $script:LangCodes = @($script:LangCodes) + $code
-                $i = $script:LangCodes.Count - 1
+                $name = [string]$script:LangExtraNames[$code]
+                $codes = @($script:LangCodes)
+                if ($codes.Count -gt 4 -and $cmbLang.Items.Count -gt 4) {
+                    # The extra item exists: it now names this language (one extra slot, never more).
+                    $extraShown = ($cmbLang.SelectedIndex -eq 4)
+                    $codes[4] = $code
+                    $script:LangCodes = $codes
+                    $cmbLang.Items[4] = $name
+                    $i = 4
+                } else {
+                    [void]$cmbLang.Items.Add($name)
+                    $script:LangCodes = $codes + $code
+                    $i = $script:LangCodes.Count - 1
+                }
             }
             if ($i -ge 0 -and $cmbLang.SelectedIndex -ne $i) { $cmbLang.SelectedIndex = $i }
+            elseif ($extraShown -and $script:recordingSessionActive) {
+                # The shown item was renamed in place, which need not raise SelectedIndexChanged:
+                # the live engine still has to hear the new language.
+                try { Update-LiveLanguage } catch { }
+            }
         } else {
             $i = [Array]::IndexOf(@($script:DefaultLangCodes), $code)
             if ($i -ge 0 -and $cmbDefaultLang.SelectedIndex -ne $i) { $cmbDefaultLang.SelectedIndex = $i }
@@ -9350,7 +9369,7 @@ function Sync-LanguageCombos {
     } finally { $script:langSyncing = $false }
 }
 
-# Settings > Live engine > Live threads: item 0 (Awtomatiko) saves 0, items 1-9 save 4-12.
+# Settings > Live engine > Live threads: item 0 (Automatic) saves 0, items 1-9 save 4-12.
 # Get-LiveServerThreads reads the setting at the next Record.
 function Set-LiveThreadsSetting {
     $i = $cmbLiveThreads.SelectedIndex
@@ -9952,14 +9971,16 @@ function Resume-FinalPassJobs {
 
 # The stop part's finally (and the start part's error returns): the recording's own
 # live drain is over, so the paused final pass goes on and the Live engine section of
-# Settings can be changed again. Safe to call more than once.
+# Settings can be changed again. Safe to call more than once. A StopRecording failure
+# returns through the same finally with the recording still running: the section then
+# stays locked (spec 5.2: read-only while recording) until a later Stop gets through.
 function Exit-RecordStop {
     try { Resume-FinalPassJobs } catch { }
-    try { Set-EngineSectionLocked $false } catch { }
+    if (-not $script:recordingSessionActive) { try { Set-EngineSectionLocked $false } catch { } }
 }
 
 # Spec 5.2: while recording, the Live engine section of Settings is read-only and says
-# "Mapapalitan pagkatapos ng recording". Locked at Record start (before StartRecording),
+# "Can be changed after recording". Locked at Record start (before StartRecording),
 # unlocked by Exit-RecordStop. Task 24 adds the cloud controls here.
 function Set-EngineSectionLocked {
     param([bool]$Locked)
