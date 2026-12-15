@@ -5786,17 +5786,6 @@ $header.Add_Paint({
     })
 $form.Controls.Add($header)
 
-$lblEngine = New-Object System.Windows.Forms.Label
-$lblEngine.AutoSize = $false
-$lblEngine.Size = [System.Drawing.Size]::new(430, 34)
-$lblEngine.Location = [System.Drawing.Point]::new($FormW - 454, 22)
-$lblEngine.Anchor = 'Top,Right'
-$lblEngine.TextAlign = 'MiddleRight'
-$lblEngine.Font = $FontBrandSub
-$lblEngine.ForeColor = C 138 152 176
-$lblEngine.BackColor = [System.Drawing.Color]::Transparent
-$header.Controls.Add($lblEngine)
-
 # --------------------------------------------------------------- tab strip --
 $tabStrip = New-Object System.Windows.Forms.Panel
 $tabStrip.Location = [System.Drawing.Point]::new(0, $HeadH)
@@ -5808,10 +5797,12 @@ $form.Controls.Add($tabStrip)
 $btnTabLive = New-AppButton -Text 'Live Recorder' -X $M -Y 14 -W 190 -H 34 -Kind 'Primary' -Radius 9
 $btnTabFile = New-AppButton -Text 'File Transcriber' -X ($M + 198) -Y 14 -W 190 -H 34 -Kind 'Ghost' -Radius 9
 $tabStrip.Controls.AddRange(@($btnTabLive, $btnTabFile))
-$btnManageModels = New-AppButton -Text 'Download / Manage Models' -X ($FormW - $M - 230) -Y 14 -W 230 -H 34 -Kind 'Subtle' -Radius 9
-$btnManageModels.Anchor = 'Top,Right'
-$tabStrip.Controls.Add($btnManageModels)
-$btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - $M - 230 - 8 - 170) -Y 14 -W 170 -H 34 -Kind 'Subtle' -Radius 9
+# Spec 5.4: Settings opens $pnlSettings (Download / Manage Models moved into its Models section).
+# Task 18 gives it the gear glyph and its place in the one-row header.
+$btnSettings = New-AppButton -Text 'Settings' -X ($FormW - $M - 120) -Y 14 -W 120 -H 34 -Kind 'Subtle' -Radius 9
+$btnSettings.Anchor = 'Top,Right'
+$tabStrip.Controls.Add($btnSettings)
+$btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - $M - 120 - 8 - 170) -Y 14 -W 170 -H 34 -Kind 'Subtle' -Radius 9
 $btnConnectAgent.Anchor = 'Top,Right'
 $tabStrip.Controls.Add($btnConnectAgent)
 # Spec 5.5 chip: "Mga natapos na meeting (N)", hidden while there are none (Update-DoneList).
@@ -5849,101 +5840,8 @@ $contentViewport.Controls.Add($pnlFile)
 # ==============================================================================
 #  TAB 1 - LIVE RECORDER
 # ==============================================================================
-$cardSrc = New-Card -X 0 -Y 0 -W $CardW -H 312 -Title 'Audio Sources'
-$cardSrc.Anchor = 'Top,Left,Right'
-$pnlLive.Controls.Add($cardSrc)
-
-$chkSys = New-AppCheck -Text 'System / Application Audio  (Loopback - Your speakers keep playing.)' -X 20 -Y 58 -Checked ([bool]$script:Settings.UseSystem)
-$cardSrc.Controls.Add($chkSys)
-
-$cmbOutputDev = New-AppCombo -X 20 -Y 84 -W ($CardW - 175)
-$cmbOutputDev.Anchor = 'Top,Left,Right'
-$cardSrc.Controls.Add($cmbOutputDev)
-
-$btnRefreshDev = New-AppButton -Text 'Refresh' -X ($CardW - 145) -Y 83 -W 120 -H 28 -Kind 'Subtle'
-$btnRefreshDev.Anchor = 'Top,Right'
-$cardSrc.Controls.Add($btnRefreshDev)
-
-$vuSys = New-VuMeter -X 20 -Y 120 -W ($CardW - 45)
-$vuSys.Anchor = 'Top,Left,Right'
-$cardSrc.Controls.Add($vuSys)
-
-$chkMic = New-AppCheck -Text 'Microphone  (Your Voice)' -X 20 -Y 160 -Checked ([bool]$script:Settings.UseMic)
-$cardSrc.Controls.Add($chkMic)
-
-$cmbInputDev = New-AppCombo -X 20 -Y 186 -W ($CardW - 45)
-$cmbInputDev.Anchor = 'Top,Left,Right'
-$cardSrc.Controls.Add($cmbInputDev)
-
-$vuMic = New-VuMeter -X 20 -Y 222 -W ($CardW - 45)
-$vuMic.Anchor = 'Top,Left,Right'
-$cardSrc.Controls.Add($vuMic)
-
-$lblSrcHint = New-Object System.Windows.Forms.Label
-$lblSrcHint.Location = [System.Drawing.Point]::new(20, 250)
-$lblSrcHint.Size = [System.Drawing.Size]::new($CardW - 45, 16)
-$lblSrcHint.Anchor = 'Top,Left,Right'
-$lblSrcHint.Font = $FontBrandSub
-$lblSrcHint.ForeColor = $Theme.InkMuted
-$lblSrcHint.BackColor = $Theme.Surface
-$cardSrc.Controls.Add($lblSrcHint)
-
-# Snapshots: one row under the audio sources. The target list is filled when the form is shown.
-$chkSnap = New-AppCheck -Text 'Snapshots' -X 20 -Y 280 -Checked ($script:Settings['UseSnapshots'] -ne $false)
-$cardSrc.Controls.Add($chkSnap)
-# Screen recording (spec 5.8, off by default) uses the same target as Snapshots,
-# so it sits at the right end of the same row. Fixed size from the measured
-# text: an auto-sized, right-anchored checkbox would grow to the left later.
-$chkScreenRec = New-AppCheck -Text 'I-record din ang screen (.mp4)' -X 0 -Y 280 -Checked ($script:Settings['RecordScreen'] -eq $true)
-$chkScreenRec.AutoSize = $false
-$chkScreenRec.Size = [System.Drawing.Size]::new($chkScreenRec.PreferredSize.Width + 4, 22)
-$chkScreenRec.Location = [System.Drawing.Point]::new($CardW - 25 - $chkScreenRec.Width, 280)
-$chkScreenRec.Anchor = 'Top,Right'
-$cmbSnapTarget = New-AppCombo -X 140 -Y 278 -W ($chkScreenRec.Left - 16 - 140)
-$cmbSnapTarget.Anchor = 'Top,Left,Right'
-[void]$cmbSnapTarget.Items.Add('Main monitor')
-$cmbSnapTarget.SelectedIndex = 0
-$cardSrc.Controls.Add($cmbSnapTarget)
-$cardSrc.Controls.Add($chkScreenRec)
-
-# ------------------------------------------------------------- recognition --
-$cardRec = New-Card -X 0 -Y 324 -W $CardW -H 224 -Title 'Recognition'
-$cardRec.Anchor = 'Top,Left,Right'
-$pnlLive.Controls.Add($cardRec)
-
-$colW = [int](($CardW - 65) / 3)
-$cardRec.Controls.Add((New-FieldLabel 'Realtime model' 20 58))
-$cmbLiveModel = New-AppCombo -X 20 -Y 76 -W $colW
-$cardRec.Controls.Add($cmbLiveModel)
-
-$cardRec.Controls.Add((New-FieldLabel 'Final pass model' (20 + $colW + 12) 58))
-$cmbFinalModel = New-AppCombo -X (20 + $colW + 12) -Y 76 -W $colW
-$cardRec.Controls.Add($cmbFinalModel)
-
-$cardRec.Controls.Add((New-FieldLabel 'Language' (20 + ($colW + 12) * 2) 58))
-$cmbLang = New-AppCombo -X (20 + ($colW + 12) * 2) -Y 76 -W $colW
-$script:LangCodes = @('taglish', 'tl', 'en', 'auto')   # same order as the items
-# live v2 5.3: a saved v1 code outside the four quick choices is appended as a fifth item at startup
-$script:LangExtraNames = @{es='Spanish';ja='Japanese';zh='Chinese';ko='Korean'}
-[void]$cmbLang.Items.AddRange(@('Taglish', 'Tagalog', 'English', 'Auto'))
-$cmbLang.SelectedIndex = 0
-$cardRec.Controls.Add($cmbLang)
-
-$cardRec.Controls.Add((New-FieldLabel 'Save recordings to' 20 112))
-$txtLiveDest = New-AppText -X 20 -Y 130 -W ($CardW - 195) -Value ([string]$script:Settings.SaveFolder)
-$txtLiveDest.Anchor = 'Top,Left,Right'
-$cardRec.Controls.Add($txtLiveDest)
-$btnLiveBrowse = New-AppButton -Text 'Choose Folder' -X ($CardW - 165) -Y 129 -W 140 -H 28 -Kind 'Subtle'
-$btnLiveBrowse.Anchor = 'Top,Right'
-$cardRec.Controls.Add($btnLiveBrowse)
-
-$cardRec.Controls.Add((New-FieldLabel 'Vocabulary - names, jargon, acronyms (comma separated)' 20 166))
-$txtLiveKeywords = New-AppText -X 20 -Y 184 -W ($CardW - 45) -Value ([string]$script:Settings.Vocabulary)
-$txtLiveKeywords.Anchor = 'Top,Left,Right'
-$cardRec.Controls.Add($txtLiveKeywords)
-
 # ---------------------------------------------------------------- transcript --
-$cardFeed = New-Card -X 0 -Y 560 -W $CardW -H ($ContentH - 560) -Title ''
+$cardFeed = New-Card -X 0 -Y 0 -W $CardW -H $ContentH -Title ''
 $cardFeed.Anchor = 'Top,Left,Right,Bottom'
 $pnlLive.Controls.Add($cardFeed)
 
@@ -5958,13 +5856,25 @@ $cardFeed.Controls.Add($pillLag)
 
 $lblStreamInfo = New-Object System.Windows.Forms.Label
 $lblStreamInfo.Location = [System.Drawing.Point]::new(376, 24)
-$lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 376 - 218, 18)
+$lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 376 - 376, 18)
 $lblStreamInfo.Anchor = 'Top,Left,Right'
 $lblStreamInfo.Font = $FontBrandSub
 $lblStreamInfo.AutoEllipsis = $true
 $lblStreamInfo.ForeColor = $Theme.InkMuted
 $lblStreamInfo.BackColor = $Theme.Surface
 $cardFeed.Controls.Add($lblStreamInfo)
+
+# Live v2 5.3 quick language selector; Settings > Wika at bokabularyo holds the default
+# ($cmbDefaultLang, kept on the same code by Sync-LanguageCombos). It sits in the feed header
+# between the stream info and the timer until Task 18 moves it to the control bar.
+$cmbLang = New-AppCombo -X ($CardW - 363) -Y 19 -W 150
+$cmbLang.Anchor = 'Top,Right'
+$script:LangCodes = @('taglish', 'tl', 'en', 'auto')   # same order as the items
+# live v2 5.3: a saved v1 code outside the four quick choices is appended as a fifth item at startup
+$script:LangExtraNames = @{es='Spanish';ja='Japanese';zh='Chinese';ko='Korean'}
+[void]$cmbLang.Items.AddRange(@('Taglish', 'Tagalog', 'English', 'Auto'))
+$cmbLang.SelectedIndex = 0
+$cardFeed.Controls.Add($cmbLang)
 
 $lblDuration = New-Object System.Windows.Forms.Label
 $lblDuration.Location = [System.Drawing.Point]::new($CardW - 205, 18)
@@ -5982,7 +5892,7 @@ $cardFeed.Controls.Add($lblDuration)
 # ReadOnly for the instant they remove text.
 $txtLiveFeed = New-Object System.Windows.Forms.RichTextBox
 $txtLiveFeed.Location = [System.Drawing.Point]::new(20, 56)
-$txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - 560 - 134)
+$txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - 134)
 $txtLiveFeed.Anchor = 'Top,Left,Right,Bottom'
 $txtLiveFeed.Multiline = $true
 $txtLiveFeed.ScrollBars = 'Vertical'
@@ -6219,27 +6129,27 @@ $rowW = $CardW - 45
 $gap = 8
 $wRecord = [int][Math]::Round($rowW * 0.40)   # Record is 40% of the row
 $wAudio = 150; $wSnap = 120; $wCopy = $rowW - $wRecord - $wAudio - $wSnap - ($gap * 3)
-$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 560 - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
+$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
 $btnRecord.Anchor = 'Left,Right,Bottom'
 $cardFeed.Controls.Add($btnRecord)
 
 $copyMin = 5
 try { if ($script:Settings['CopyMinutes'] -is [int]) { $copyMin = [int]$script:Settings['CopyMinutes'] } } catch { }
 $copyBtnText = if ($copyMin -le 0) { 'Copy for AI (buong meeting)' } else { 'Copy for AI ({0} min)' -f $copyMin }
-$btnCopyAi = New-AppButton -Text $copyBtnText -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 560 - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
+$btnCopyAi = New-AppButton -Text $copyBtnText -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
 $btnCopyAi.Anchor = 'Right,Bottom'
 $btnCopyAi.SplitArrow = $true
 $cardFeed.Controls.Add($btnCopyAi)
 
 # Enabled while a live session is recording. Plain text: the camera emoji draws as a box in GDI+ and GDI.
-$btnSnapshot = New-AppButton -Text 'Snapshot' -X (20 + $rowW - $wAudio - $wSnap - $gap) -Y ($ContentH - 560 - 68) -W $wSnap -H 46 -Kind 'Subtle' -Radius 10
+$btnSnapshot = New-AppButton -Text 'Snapshot' -X (20 + $rowW - $wAudio - $wSnap - $gap) -Y ($ContentH - 68) -W $wSnap -H 46 -Kind 'Subtle' -Radius 10
 $btnSnapshot.Anchor = 'Right,Bottom'
 $btnSnapshot.Enabled = $false
 $cardFeed.Controls.Add($btnSnapshot)
 
 # Spec 5.6 A: a split button. The face stays 'Copy audio' (the menu check shows the remembered
 # choice) until Task 19 gives the face the longer Get-CopyAudioButtonText text.
-$btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 560 - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
+$btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
 $btnCopyAudio.Anchor = 'Right,Bottom'
 $btnCopyAudio.SplitArrow = $true
 $cardFeed.Controls.Add($btnCopyAudio)
@@ -6340,6 +6250,222 @@ $btnCancel.Anchor = 'Right,Bottom'
 $btnCancel.Enabled = $false
 $cardFileRun.Controls.Add($btnCancel)
 
+# ==============================================================================
+#  SETTINGS PANEL (spec 5.4)
+# ==============================================================================
+# A non-modal overlay docked to the right of the content area, under the header and the tab
+# strip; no animation. Hidden until $btnSettings (or the banner's 'settings' action) shows it.
+# The setup controls keep their v1 names. Update-SettingsLayout places the panel and stacks
+# the sections (called from Update-AppLayout); the panel scrolls when they do not fit.
+$SettingsPanelW = 440
+$SettingsSecW   = 400
+$pnlSettings = New-Object System.Windows.Forms.Panel
+$pnlSettings.Location = [System.Drawing.Point]::new($FormW - $SettingsPanelW, $TopY)
+$pnlSettings.Size = [System.Drawing.Size]::new($SettingsPanelW, $FormH - $TopY)
+$pnlSettings.Anchor = 'Top,Right,Bottom'
+$pnlSettings.AutoScroll = $true
+$pnlSettings.BackColor = $Theme.Surface
+$pnlSettings.BorderStyle = 'FixedSingle'
+$pnlSettings.Visible = $false
+$form.Controls.Add($pnlSettings)
+$pnlSettings.BringToFront()
+$script:settingsOn = $false
+
+$lblSettingsTitle = New-Object System.Windows.Forms.Label
+$lblSettingsTitle.Text = 'Settings'
+$lblSettingsTitle.Location = [System.Drawing.Point]::new(20, 8)
+$lblSettingsTitle.Size = [System.Drawing.Size]::new(200, 32)
+$lblSettingsTitle.TextAlign = 'MiddleLeft'
+$lblSettingsTitle.Font = $FontBrand
+$lblSettingsTitle.ForeColor = $Theme.Ink
+$lblSettingsTitle.BackColor = $Theme.Surface
+$pnlSettings.Controls.Add($lblSettingsTitle)
+$btnSettingsClose = New-AppButton -Text ([string][char]0xD7) -X ($SettingsSecW - 32) -Y 8 -W 32 -H 32 -Kind 'Ghost'
+$pnlSettings.Controls.Add($btnSettingsClose)
+
+# Sections stack from y 48 (under the title row); Update-SettingsLayout restacks them at run time.
+$script:settingsSecY = 48
+function New-SettingsSection {
+    param([string]$Title, [int]$H)
+    $sec = New-Card -X 8 -Y $script:settingsSecY -W $SettingsSecW -H $H -Title $Title
+    $sec.BackColor = $Theme.Surface   # the panel is white: no grey corners around the card
+    $pnlSettings.Controls.Add($sec)
+    $script:settingsSecY += $H + 12
+    return $sec
+}
+
+# ------------------------------------------------------------------ Audio --
+$secAudio = New-SettingsSection -Title 'Audio' -H 286
+$chkSys = New-AppCheck -Text 'Speakers (system audio)' -X 20 -Y 58 -Checked ([bool]$script:Settings.UseSystem)
+$secAudio.Controls.Add($chkSys)
+$cmbOutputDev = New-AppCombo -X 20 -Y 84 -W ($SettingsSecW - 143)
+$cmbOutputDev.Anchor = 'Top,Left,Right'
+$secAudio.Controls.Add($cmbOutputDev)
+$btnRefreshDev = New-AppButton -Text 'Refresh' -X ($SettingsSecW - 115) -Y 83 -W 90 -H 28 -Kind 'Subtle'
+$btnRefreshDev.Anchor = 'Top,Right'
+$secAudio.Controls.Add($btnRefreshDev)
+$vuSys = New-VuMeter -X 20 -Y 120 -W ($SettingsSecW - 45)
+$vuSys.Anchor = 'Top,Left,Right'
+$secAudio.Controls.Add($vuSys)
+$chkMic = New-AppCheck -Text 'Mic (your voice)' -X 20 -Y 160 -Checked ([bool]$script:Settings.UseMic)
+$secAudio.Controls.Add($chkMic)
+$cmbInputDev = New-AppCombo -X 20 -Y 186 -W ($SettingsSecW - 45)
+$cmbInputDev.Anchor = 'Top,Left,Right'
+$secAudio.Controls.Add($cmbInputDev)
+$vuMic = New-VuMeter -X 20 -Y 222 -W ($SettingsSecW - 45)
+$vuMic.Anchor = 'Top,Left,Right'
+$secAudio.Controls.Add($vuMic)
+$lblSrcHint = New-Object System.Windows.Forms.Label
+$lblSrcHint.Location = [System.Drawing.Point]::new(20, 254)
+$lblSrcHint.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 16)
+$lblSrcHint.Anchor = 'Top,Left,Right'
+$lblSrcHint.AutoEllipsis = $true
+$lblSrcHint.Font = $FontBrandSub
+$lblSrcHint.ForeColor = $Theme.InkMuted
+$lblSrcHint.BackColor = $Theme.Surface
+$secAudio.Controls.Add($lblSrcHint)
+
+# ------------------------------------------------------------ Live engine --
+# Read-only while recording (spec 5.2): Set-EngineSectionLocked. Task 24 adds Local / Cloud.
+$secEngine = New-SettingsSection -Title 'Live engine' -H 204
+$secEngine.Controls.Add((New-FieldLabel 'Realtime model' 20 58))
+$cmbLiveModel = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
+$cmbLiveModel.Anchor = 'Top,Left,Right'
+$secEngine.Controls.Add($cmbLiveModel)
+$secEngine.Controls.Add((New-FieldLabel 'Live threads' 20 116))
+# Settings.LiveThreads: 0 = Awtomatiko (item 0), 4-12 = items 1-9 (Set-LiveThreadsSetting).
+$cmbLiveThreads = New-AppCombo -X 20 -Y 138 -W 140
+[void]$cmbLiveThreads.Items.AddRange(@('Awtomatiko', '4', '5', '6', '7', '8', '9', '10', '11', '12'))
+$liveThreadsSaved = 0
+try { if ($script:Settings['LiveThreads'] -is [int]) { $liveThreadsSaved = [int]$script:Settings['LiveThreads'] } } catch { }
+$cmbLiveThreads.SelectedIndex = if ($liveThreadsSaved -ge 4 -and $liveThreadsSaved -le 12) { $liveThreadsSaved - 3 } else { 0 }
+$secEngine.Controls.Add($cmbLiveThreads)
+$lblEngineLocked = New-Object System.Windows.Forms.Label
+$lblEngineLocked.Text = 'Mapapalitan pagkatapos ng recording'
+$lblEngineLocked.Location = [System.Drawing.Point]::new(20, 172)
+$lblEngineLocked.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 20)
+$lblEngineLocked.Anchor = 'Top,Left,Right'
+$lblEngineLocked.AutoEllipsis = $true
+$lblEngineLocked.TextAlign = 'MiddleLeft'
+$lblEngineLocked.Font = $FontUISemi
+$lblEngineLocked.ForeColor = C 146 64 14
+$lblEngineLocked.BackColor = $Theme.Surface
+$lblEngineLocked.Visible = $false
+$secEngine.Controls.Add($lblEngineLocked)
+
+# ------------------------------------------------------- Final transcript --
+$secFinal = New-SettingsSection -Title 'Final transcript' -H 122
+$secFinal.Controls.Add((New-FieldLabel 'Final pass model' 20 58))
+$cmbFinalModel = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
+$cmbFinalModel.Anchor = 'Top,Left,Right'
+$secFinal.Controls.Add($cmbFinalModel)
+
+# ---------------------------------------------------- Wika at bokabularyo --
+$secLang = New-SettingsSection -Title 'Wika at bokabularyo' -H 180
+$secLang.Controls.Add((New-FieldLabel 'Default language' 20 58))
+# The v1 eight choices; Sync-LanguageCombos keeps it and the quick selector ($cmbLang) on one code.
+$cmbDefaultLang = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
+$cmbDefaultLang.Anchor = 'Top,Left,Right'
+$script:DefaultLangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')   # same order as the items
+[void]$cmbDefaultLang.Items.AddRange(@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))
+$cmbDefaultLang.SelectedIndex = 1
+$secLang.Controls.Add($cmbDefaultLang)
+$secLang.Controls.Add((New-FieldLabel 'Vocabulary (comma separated)' 20 116))
+$txtLiveKeywords = New-AppText -X 20 -Y 138 -W ($SettingsSecW - 45) -Value ([string]$script:Settings.Vocabulary)
+$txtLiveKeywords.Anchor = 'Top,Left,Right'
+$secLang.Controls.Add($txtLiveKeywords)
+
+# ---------------------------------------------------------------- Capture --
+# Snapshots and the screen recording (spec 5.8, off by default) share one target.
+$secCapture = New-SettingsSection -Title 'Capture' -H 154
+$chkSnap = New-AppCheck -Text 'Snapshots' -X 20 -Y 58 -Checked ($script:Settings['UseSnapshots'] -ne $false)
+$secCapture.Controls.Add($chkSnap)
+$cmbSnapTarget = New-AppCombo -X 20 -Y 84 -W ($SettingsSecW - 45)
+$cmbSnapTarget.Anchor = 'Top,Left,Right'
+[void]$cmbSnapTarget.Items.Add('Main monitor')
+$cmbSnapTarget.SelectedIndex = 0
+$secCapture.Controls.Add($cmbSnapTarget)
+$chkScreenRec = New-AppCheck -Text 'I-record din ang screen (.mp4)' -X 20 -Y 120 -Checked ($script:Settings['RecordScreen'] -eq $true)
+$secCapture.Controls.Add($chkScreenRec)
+
+# ----------------------------------------------------------------- Saving --
+$secSaving = New-SettingsSection -Title 'Saving' -H 122
+$secSaving.Controls.Add((New-FieldLabel 'Save recordings to' 20 58))
+$txtLiveDest = New-AppText -X 20 -Y 80 -W ($SettingsSecW - 163) -Value ([string]$script:Settings.SaveFolder)
+$txtLiveDest.Anchor = 'Top,Left,Right'
+$secSaving.Controls.Add($txtLiveDest)
+$btnLiveBrowse = New-AppButton -Text 'Choose Folder' -X ($SettingsSecW - 135) -Y 79 -W 110 -H 28 -Kind 'Subtle'
+$btnLiveBrowse.Anchor = 'Top,Right'
+$secSaving.Controls.Add($btnLiveBrowse)
+
+# ----------------------------------------------------------------- Models --
+$secModels = New-SettingsSection -Title 'Models' -H 134
+$btnManageModels = New-AppButton -Text 'Download / Manage Models' -X 20 -Y 58 -W 230 -H 32 -Kind 'Subtle' -Radius 9
+$secModels.Controls.Add($btnManageModels)
+# models . threads . FFmpeg (filled by Update-DeviceLists and Refresh-InstalledModels)
+$lblEngine = New-Object System.Windows.Forms.Label
+$lblEngine.Location = [System.Drawing.Point]::new(20, 100)
+$lblEngine.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 20)
+$lblEngine.Anchor = 'Top,Left,Right'
+$lblEngine.AutoEllipsis = $true
+$lblEngine.TextAlign = 'MiddleLeft'
+$lblEngine.Font = $FontBrandSub
+$lblEngine.ForeColor = $Theme.InkMuted
+$lblEngine.BackColor = $Theme.Surface
+$secModels.Controls.Add($lblEngine)
+
+# Places the panel at the right of the content area (under the tab strip), at most 440 wide,
+# and stacks the title row and the sections. Room for the vertical scroll bar is always kept,
+# so the sections never move when it appears. Keeps the panel's scroll position.
+function Update-SettingsLayout {
+    if ($null -eq $pnlSettings -or $null -eq $contentViewport) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $clientW = $form.ClientSize.Width
+    $top = $contentViewport.Top
+    $w = [int][Math]::Min([Math]::Round($SettingsPanelW * $s), $clientW)
+    $pnlSettings.Bounds = [System.Drawing.Rectangle]::new($clientW - $w, $top, $w, [Math]::Max(1, $form.ClientSize.Height - $top))
+    $pad = [int][Math]::Round(8 * $s)
+    $border = $pnlSettings.Width - $pnlSettings.ClientSize.Width
+    if ($pnlSettings.VerticalScroll.Visible) { $border -= [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth }
+    $innerW = [Math]::Max(1, $w - [Math]::Max(0, $border) - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 2 * $pad)
+    $off = $pnlSettings.AutoScrollPosition
+    $y = $pad
+    $bh = [int][Math]::Round(32 * $s)
+    $btnSettingsClose.Bounds = [System.Drawing.Rectangle]::new($pad + $innerW - $bh + $off.X, $y + $off.Y, $bh, $bh)
+    $titleX = $pad + [int][Math]::Round(12 * $s)
+    $lblSettingsTitle.Bounds = [System.Drawing.Rectangle]::new($titleX + $off.X, $y + $off.Y, [Math]::Max(1, $btnSettingsClose.Left - $off.X - $pad - $titleX), $bh)
+    $y += $bh + $pad
+    foreach ($sec in @($secAudio, $secEngine, $secFinal, $secLang, $secCapture, $secSaving, $secModels)) {
+        $sec.Bounds = [System.Drawing.Rectangle]::new($pad + $off.X, $y + $off.Y, $innerW, $sec.Height)
+        $y += $sec.Height + [int][Math]::Round(12 * $s)
+    }
+    $pnlSettings.AutoScrollMinSize = [System.Drawing.Size]::new(0, $y)
+    # The realtime list carries long speed labels; let the open list show them whole.
+    foreach ($c in @($cmbLiveModel, $cmbFinalModel)) { $c.DropDownWidth = [Math]::Max($c.Width, [int][Math]::Round(460 * $s)) }
+}
+
+# Shows the panel; -Section scrolls that section (audio, engine, final, lang, capture, saving,
+# models) to the top of the panel.
+function Show-SettingsPanel {
+    param([string]$Section = '')
+    $script:settingsOn = $true
+    $pnlSettings.Visible = $true
+    $pnlSettings.BringToFront()
+    Update-SettingsLayout
+    $map = @{ audio = $secAudio; engine = $secEngine; final = $secFinal; lang = $secLang; capture = $secCapture; saving = $secSaving; models = $secModels }
+    if ($Section -and $map.ContainsKey($Section)) {
+        $s = [Math]::Max(1.0, [double]$script:UiScale)
+        $y = $map[$Section].Top - $pnlSettings.AutoScrollPosition.Y - [int][Math]::Round(8 * $s)
+        $pnlSettings.PerformLayout()   # the scroll range follows the new layout before the scroll
+        $pnlSettings.AutoScrollPosition = [System.Drawing.Point]::new(0, [Math]::Max(0, $y))
+    }
+}
+
+function Hide-SettingsPanel {
+    $script:settingsOn = $false
+    $pnlSettings.Visible = $false
+}
+
 function Update-AppLayout {
     param([Drawing.Rectangle]$WorkingArea = [Windows.Forms.Screen]::FromControl($form).WorkingArea, [switch]$ConstrainWindow)
     if ($script:layoutUpdating -or $form.IsDisposed) { return }
@@ -6357,24 +6483,22 @@ function Update-AppLayout {
         $margin = [int][Math]::Round($M*$scale)
         $headHeight = [int][Math]::Round($HeadH*$scale)
         $header.Bounds = [Drawing.Rectangle]::new(0,0,$form.ClientSize.Width,$headHeight)
-        $lblEngine.Visible = $form.ClientSize.Width -ge 900*$scale
-        $lblEngine.Bounds = [Drawing.Rectangle]::new([int]($form.ClientSize.Width-454*$scale),[int](22*$scale),[int](430*$scale),[int](34*$scale))
         $tabStrip.AutoScroll = $true
-        $btnManageModels.Anchor = 'Top,Left'
+        $btnSettings.Anchor = 'Top,Left'
         $btnConnectAgent.Anchor = 'Top,Left'
         $tabStrip.AutoScrollPosition = [Drawing.Point]::Empty
         $btnTabLive.Bounds = [Drawing.Rectangle]::new($margin,[int](14*$scale),[int](190*$scale),[int](34*$scale))
         $btnTabFile.Bounds = [Drawing.Rectangle]::new([int](($M+198)*$scale),[int](14*$scale),[int](190*$scale),[int](34*$scale))
-        # The finished-meetings chip sits after the File tab while it shows; the agent and model
+        # The finished-meetings chip sits after the File tab while it shows; the agent and Settings
         # buttons move right of it, and the strip scrolls when they no longer fit.
         $chipW = [int]([Windows.Forms.TextRenderer]::MeasureText('Mga natapos na meeting (99)',$btnDoneList.Font).Width+28*$scale)
         $btnDoneList.Bounds = [Drawing.Rectangle]::new([int]($btnTabFile.Right+16*$scale),[int](14*$scale),$chipW,[int](34*$scale))
         $btnDoneList.Visible = [bool]$script:doneListOn
         $leftEdge = if ($script:doneListOn) { $btnDoneList.Right } else { $btnTabFile.Right }
-        $managerX = [int][Math]::Max($leftEdge+(16+170+8)*$scale,$form.ClientSize.Width-$margin-230*$scale)
-        $btnManageModels.Bounds = [Drawing.Rectangle]::new($managerX,[int](14*$scale),[int](230*$scale),[int](34*$scale))
-        $btnConnectAgent.Bounds = [Drawing.Rectangle]::new([int]($managerX-(170+8)*$scale),[int](14*$scale),[int](170*$scale),[int](34*$scale))
-        $tabWidth = $btnManageModels.Right+$margin
+        $settingsX = [int][Math]::Max($leftEdge+(16+170+8)*$scale,$form.ClientSize.Width-$margin-120*$scale)
+        $btnSettings.Bounds = [Drawing.Rectangle]::new($settingsX,[int](14*$scale),[int](120*$scale),[int](34*$scale))
+        $btnConnectAgent.Bounds = [Drawing.Rectangle]::new([int]($settingsX-(170+8)*$scale),[int](14*$scale),[int](170*$scale),[int](34*$scale))
+        $tabWidth = $btnSettings.Right+$margin
         $tabHeight = [int]($TabH*$scale)
         if ($tabWidth -gt $form.ClientSize.Width) { $tabHeight += [Windows.Forms.SystemInformation]::HorizontalScrollBarHeight }
         $tabStrip.Bounds = [Drawing.Rectangle]::new(0,$headHeight,$form.ClientSize.Width,$tabHeight)
@@ -6392,6 +6516,7 @@ function Update-AppLayout {
         }
         $contentViewport.AutoScrollPosition=[Drawing.Point]::new([Math]::Abs($scroll.X),[Math]::Abs($scroll.Y))
         Update-FeedLayout
+        Update-SettingsLayout
         $form.Invalidate($true)
     } finally { $script:layoutUpdating=$false }
 }
@@ -6906,7 +7031,7 @@ function Add-LiveMetricNote {
     elseif ($script:liveEngine -eq 'server') { $script:livePendingNotes = @(@($script:livePendingNotes) + $Note) }
 }
 
-# The banner's action button. 'settings' does nothing until Task 17 wires Show-SettingsPanel.
+# The banner's action button. 'settings' opens Settings at the Live engine section.
 # In offer mode it is the startup offer's Oo.
 function Invoke-BannerAction {
     if ($script:bannerMode -eq 'offer') { Invoke-RecoveryOfferAnswer -Answer 'oo'; return }
@@ -6921,6 +7046,8 @@ function Invoke-BannerAction {
             # Refused (the engine fell back, or Small is gone): keep the text, drop the dead button.
             Show-Banner -Mode 'lag' -Text $lblBanner.Text
         }
+    } elseif ($script:bannerAction -eq 'settings') {
+        Show-SettingsPanel -Section 'engine'
     }
 }
 
@@ -9138,7 +9265,7 @@ function Update-DeviceLists {
 # the mic meter needs a live monitor whenever we are not already recording.
 function Sync-MicMonitor {
     $recording = [AudioEngine.CoreAudio]::IsRecording
-    $want = $pnlLive.Visible -and $chkMic.Checked -and (-not $recording) -and ($null -ne $cmbInputDev.SelectedItem) -and $form.Visible
+    $want = ($pnlSettings.Visible -or $pnlLive.Visible) -and $chkMic.Checked -and (-not $recording) -and ($null -ne $cmbInputDev.SelectedItem) -and $form.Visible
     if ($want) {
         $id = $cmbInputDev.SelectedItem.Id
         if ((-not [AudioEngine.CoreAudio]::IsMonitoring) -or ($script:monitorDev -ne $id)) {
@@ -9198,6 +9325,38 @@ function Restore-LanguageSelection {
     $cmbLang.SelectedIndex = if ($langIndex -ge 0) { $langIndex } else { 0 }
 }
 
+# Keeps the quick selector ($cmbLang) and Settings' default language ($cmbDefaultLang) on the
+# same code; -From is the combo that changed. An es/ja/zh/ko pick in Settings appends that
+# language to the quick selector, as Restore-LanguageSelection does. Settings.Language stays
+# Get-LangCode $cmbLang at close.
+function Sync-LanguageCombos {
+    param($From)
+    if ($script:langSyncing -or $null -eq $From -or $null -eq $cmbLang -or $null -eq $cmbDefaultLang) { return }
+    $script:langSyncing = $true
+    try {
+        $code = Get-LangCode $From
+        if ([object]::ReferenceEquals($From, $cmbDefaultLang)) {
+            $i = [Array]::IndexOf(@($script:LangCodes), $code)
+            if ($i -lt 0 -and $null -ne $script:LangExtraNames -and $script:LangExtraNames.ContainsKey($code)) {
+                [void]$cmbLang.Items.Add([string]$script:LangExtraNames[$code])
+                $script:LangCodes = @($script:LangCodes) + $code
+                $i = $script:LangCodes.Count - 1
+            }
+            if ($i -ge 0 -and $cmbLang.SelectedIndex -ne $i) { $cmbLang.SelectedIndex = $i }
+        } else {
+            $i = [Array]::IndexOf(@($script:DefaultLangCodes), $code)
+            if ($i -ge 0 -and $cmbDefaultLang.SelectedIndex -ne $i) { $cmbDefaultLang.SelectedIndex = $i }
+        }
+    } finally { $script:langSyncing = $false }
+}
+
+# Settings > Live engine > Live threads: item 0 (Awtomatiko) saves 0, items 1-9 save 4-12.
+# Get-LiveServerThreads reads the setting at the next Record.
+function Set-LiveThreadsSetting {
+    $i = $cmbLiveThreads.SelectedIndex
+    $script:Settings['LiveThreads'] = if ($i -gt 0) { $i + 3 } else { 0 }
+}
+
 # ==============================================================================
 #  TAB SWITCHING
 # ==============================================================================
@@ -9213,6 +9372,11 @@ function Show-Tab([string]$Which) {
 }
 $btnTabLive.Add_Click({ Show-Tab 'live' })
 $btnTabFile.Add_Click({ Show-Tab 'file' })
+
+# Settings panel (UI-thread events). The mic monitor follows it: the meters live there.
+$btnSettings.Add_Click({ if ($script:settingsOn) { Hide-SettingsPanel } else { Show-SettingsPanel } })
+$btnSettingsClose.Add_Click({ Hide-SettingsPanel })
+$pnlSettings.Add_VisibleChanged({ try { Sync-MicMonitor } catch { } })
 
 # A separate process handles downloads. Its lifetime is independent of recording.
 # Poll on the UI thread; never attach PowerShell delegates to Process.Exited.
@@ -9276,7 +9440,7 @@ $vuTimer.Add_Tick({
         if ($recording -and $pillLive.Tone -eq 'rec') { $pillLive.Pulse = $script:pulse; $pillLive.Invalidate() }
         if ($progressBar.Indeterminate) { $progressBar.Phase = $script:pulse; $progressBar.Invalidate() }
 
-        if (-not $pnlLive.Visible) { return }
+        if (-not ($pnlSettings.Visible -or $pnlLive.Visible)) { return }   # the meters live in Settings
 
         if ($chkSys.Checked -and $null -ne $cmbOutputDev.SelectedItem) {
             $v = if ($recording) { [AudioEngine.CoreAudio]::TakeSysPeak() }
@@ -9787,9 +9951,20 @@ function Resume-FinalPassJobs {
 }
 
 # The stop part's finally (and the start part's error returns): the recording's own
-# live drain is over, so the paused final pass goes on. Safe to call more than once.
+# live drain is over, so the paused final pass goes on and the Live engine section of
+# Settings can be changed again. Safe to call more than once.
 function Exit-RecordStop {
     try { Resume-FinalPassJobs } catch { }
+    try { Set-EngineSectionLocked $false } catch { }
+}
+
+# Spec 5.2: while recording, the Live engine section of Settings is read-only and says
+# "Mapapalitan pagkatapos ng recording". Locked at Record start (before StartRecording),
+# unlocked by Exit-RecordStop. Task 24 adds the cloud controls here.
+function Set-EngineSectionLocked {
+    param([bool]$Locked)
+    foreach ($c in @($cmbLiveModel, $cmbLiveThreads)) { if ($null -ne $c) { $c.Enabled = -not $Locked } }
+    if ($null -ne $lblEngineLocked) { $lblEngineLocked.Visible = $Locked }
 }
 
 # ==============================================================================
@@ -10924,6 +11099,9 @@ $btnRecord.Add_Click({
         # Spec 5.7: an earlier meeting's final pass is frozen until this recording's
         # Stop has drained; every error return below lets it go on again.
         Suspend-FinalPassJobs
+        # Spec 5.2: the Live engine section is read-only from here; every error return below
+        # goes through Exit-RecordStop, which unlocks it again.
+        Set-EngineSectionLocked $true
         try {
             [AudioEngine.CoreAudio]::StartRecording($sysId, $micId, [bool]$chkSys.Checked, [bool]$chkMic.Checked,
                                                     1.0, 1.0, $script:masterWav)
@@ -11314,7 +11492,9 @@ $btnRefreshDev.Add_Click({ Update-DeviceLists; Sync-MicMonitor })
 $chkMic.Add_CheckedChanged({ Sync-MicMonitor })
 $chkSys.Add_CheckedChanged({ })
 $cmbInputDev.Add_SelectedIndexChanged({ Sync-MicMonitor })
-$cmbLang.Add_SelectedIndexChanged({ if ($script:recordingSessionActive) { Update-LiveLanguage } })
+$cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang; if ($script:recordingSessionActive) { Update-LiveLanguage } })
+$cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
+$cmbLiveThreads.Add_SelectedIndexChanged({ Set-LiveThreadsSetting })
 $btnSnapshot.Add_Click({ try { Invoke-SnapshotTick -Manual } catch { Show-Toast 'Hindi ma-capture ang snapshot' } })
 $chkSnap.Add_CheckedChanged({
     if (-not $script:recordingSessionActive) { return }

@@ -98,7 +98,8 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Start-CopyAudio','Step-CopyAudio','Get-CopyAudioMinutes','Get-CopyAudioButtonText','Set-CopyAudioMinutes','New-CopyAudioMenu','Initialize-CopyAudioMenu',
  'Invoke-CopyAudio','Invoke-CopyAudioMenuItem','Initialize-SplitButton','Invoke-CopyForAiButton','Wait-CopyAudio','Complete-CopyAudio',
  'ConvertFrom-RangeTime','Get-RangeTimeText','Get-RangeDurationText','Get-RangeLineIndex','Get-RangeTextSample','New-AudioRangeDialog','Update-RangeDialog','Sync-RangeFromHandles','Sync-RangeFromText',
- 'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog')
+ 'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog',
+ 'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -123,6 +124,10 @@ $lblBanner=New-Object Windows.Forms.Label;$pnlBanner.Controls.Add($lblBanner)
 $btnBannerAction=New-Object Windows.Forms.Button;$btnBannerAlt=New-Object Windows.Forms.Button;$btnBannerClose=New-Object Windows.Forms.Button
 foreach($b in @($btnBannerAction,$btnBannerAlt,$btnBannerClose)){$pnlBanner.Controls.Add($b)}
 $btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy audio';$mnuCopyAudio=New-Object Windows.Forms.ContextMenuStrip   # Task 15 split button
+# Task 17 Settings panel stand-ins. Parentless, so Enabled and Visible read back what was set.
+$cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Awtomatiko','4','5','6','7','8','9','10','11','12'))
+$lblEngineLocked=New-Object Windows.Forms.Label;$lblEngineLocked.Visible=$false
+$cmbDefaultLang=New-Object Windows.Forms.ComboBox
 function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
 function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle'){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone}}
 $liveEngineTimer=$null
@@ -3025,6 +3030,128 @@ Check 'smoke runners isolate LOCALAPPDATA under their results' {
   $set=$t.IndexOf("EnvironmentVariables['LOCALAPPDATA']=`$localappdata");$start=$t.IndexOf('$process.Start()')
   Require ($set -gt 0 -and $start -gt $set) "$($r[0]): LOCALAPPDATA not set before the child starts"
  }
+}
+# ---- Live v2 Task 17: Settings panel ----
+function New-DefaultLangCombo {
+ $script:DefaultLangCodes=@('auto','taglish','tl','en','es','ja','zh','ko')
+ $c=New-Object Windows.Forms.ComboBox
+ [void]$c.Items.AddRange(@('Auto detect (lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English','Spanish','Japanese','Chinese','Korean'));$c.SelectedIndex=1
+ return $c
+}
+Check 'default language and quick selector stay in sync' {
+ $cmbLang=New-QuickLangCombo;$cmbDefaultLang=New-DefaultLangCombo
+ # Wired the way the app wires them: each change syncs the other combo, which fires its own event.
+ $cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
+ $cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang })
+ $cmbDefaultLang.SelectedItem='Japanese'
+ Require ($cmbLang.SelectedItem -eq 'Japanese') "bar shows [$($cmbLang.SelectedItem)]"
+ Require ((Get-LangCode $cmbLang) -eq 'ja') "bar code [$(Get-LangCode $cmbLang)]"
+ Require ($cmbDefaultLang.SelectedItem -eq 'Japanese') "settings moved to [$($cmbDefaultLang.SelectedItem)]"
+ Require (($script:LangCodes -join ',') -eq 'taglish,tl,en,auto,ja') "codes: $($script:LangCodes -join ',')"
+ $cmbLang.SelectedItem='English'
+ Require ($cmbDefaultLang.SelectedItem -eq 'English') "settings shows [$($cmbDefaultLang.SelectedItem)]"
+ $cmbDefaultLang.SelectedItem='Japanese'
+ Require ($cmbLang.Items.Count -eq 5 -and $cmbLang.SelectedItem -eq 'Japanese') "a second Japanese pick appended again: $($cmbLang.Items.Count) items"
+ $cmbLang.SelectedItem='Taglish'
+ Require ($cmbDefaultLang.SelectedItem -eq 'Taglish (Tagalog + English)') "Taglish on the bar -> [$($cmbDefaultLang.SelectedItem)]"
+ $cmbDefaultLang.SelectedItem='Auto detect (lock)'
+ Require ((Get-LangCode $cmbLang) -eq 'auto') "auto -> [$(Get-LangCode $cmbLang)]"
+ Require ($source.Contains("[void]`$cmbDefaultLang.Items.AddRange(@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))")) 'default language items are not the v1 eight'
+ Require ($source.Contains("`$script:DefaultLangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')")) 'default language codes not defined in item order'
+ Require ($source -match '\$cmbDefaultLang\.Add_SelectedIndexChanged\(\{\s*Sync-LanguageCombos -From \$cmbDefaultLang') 'the default language combo is not synced on change'
+ Require ($source -match '\$cmbLang\.Add_SelectedIndexChanged\(\{\s*Sync-LanguageCombos -From \$cmbLang') 'the quick selector is not synced on change'
+ $script:LangCodes=@('taglish','tl','en','auto')
+}
+
+Check 'the live engine section is read-only while recording' {
+ $cmbLiveModel=New-Object Windows.Forms.ComboBox
+ $cmbLiveThreads.Enabled=$true;$lblEngineLocked.Visible=$false
+ Set-EngineSectionLocked $true
+ Require ($cmbLiveModel.Enabled -eq $false -and $cmbLiveThreads.Enabled -eq $false) "locked: model $($cmbLiveModel.Enabled) threads $($cmbLiveThreads.Enabled)"
+ Require ($lblEngineLocked.Visible) 'the locked label is hidden while recording'
+ Exit-RecordStop
+ Require ($cmbLiveModel.Enabled -and $cmbLiveThreads.Enabled) "after Stop: model $($cmbLiveModel.Enabled) threads $($cmbLiveThreads.Enabled)"
+ Require (-not $lblEngineLocked.Visible) 'the locked label still shows after Stop'
+ Require ($source.Contains("`$lblEngineLocked.Text = 'Mapapalitan pagkatapos ng recording'")) 'locked label text'
+ $h=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$h)
+ $startPart=$source.Substring($h,$stop-$h)
+ $sm=$startPart.IndexOf('Invoke-SmallSuggestion');$lk=$startPart.IndexOf('Set-EngineSectionLocked $true');$sr=$startPart.IndexOf('StartRecording(')
+ Require ($sm -gt 0 -and $lk -gt $sm -and $lk -lt $sr) "start part: prompts $sm, lock $lk, StartRecording( $sr"
+ $fn=$functions|Where-Object Name -eq 'Exit-RecordStop'|Select-Object -First 1
+ Require ($fn.Extent.Text.Contains('Set-EngineSectionLocked $false')) 'Exit-RecordStop does not unlock the section'
+}
+
+# Ruling 1: the start part's error returns go through Exit-RecordStop, so a failed start never
+# leaves the section locked. The real handler runs with a fake CoreAudio and a fake MessageBox.
+Check 'a failed Record start leaves the live engine section unlocked' {
+ $rec=$ast.FindAll({param($n)$n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Expression.Extent.Text -eq '$btnRecord' -and $n.Member.Extent.Text -eq 'Add_Click'},$true)|Select-Object -First 1
+ Require ($null -ne $rec) 'record handler not found'
+ $body=$rec.Arguments[0].ScriptBlock.Extent.Text;$body=$body.Substring(1,$body.Length-2)
+ foreach($lit in @('[AudioEngine.CoreAudio]::StartRecording(','[AudioEngine.CoreAudio]::RecordError','[System.Windows.Forms.MessageBox]::Show(')){Require ($body.Contains($lit)) "handler has no $lit"}
+ $handler=[scriptblock]::Create($body.Replace('[AudioEngine.CoreAudio]::','$fakeCore.').Replace('[System.Windows.Forms.MessageBox]::Show(','$fakeBox.Show('))
+ $cmbLiveModel=New-Object Windows.Forms.ComboBox
+ $chkSys=New-Object Windows.Forms.CheckBox;$chkSys.Checked=$true;$chkMic=New-Object Windows.Forms.CheckBox
+ $cmbOutputDev=New-Object Windows.Forms.ComboBox;$cmbInputDev=New-Object Windows.Forms.ComboBox
+ $txtLiveDest=[pscustomobject]@{Text=$fixture}
+ function Invoke-SmallSuggestion {}
+ function Sync-MicMonitor {}
+ function Add-Line {}
+ function Get-Date { return [DateTime]::Now }   # an earlier check may leave a string-returning stand-in behind
+ $saved=@{Catalog=$script:ModelCatalog;Master=$script:masterWav;Chunk=$script:chunkWav;Temp=$script:tempDir}
+ try{
+  $script:ModelCatalog=@($model);$script:tempDir=$fixture;$script:uiBusy=$false
+  foreach($case in @('throw','nodevice')){
+   $script:recordingSessionActive=$false;$script:finalPassHold=$false
+   $cmbLiveModel.Enabled=$true;$cmbLiveThreads.Enabled=$true;$lblEngineLocked.Visible=$false
+   $fakeBox=[pscustomobject]@{Calls=0};$fakeBox|Add-Member ScriptMethod Show {$this.Calls++;return 'OK'}
+   $fakeCore=[pscustomobject]@{Case=$case;Watch=$cmbLiveModel;LockedAtStart=$null;RecordError='';IsRecording=$false;StreamInfo='';Stops=0}
+   $fakeCore|Add-Member ScriptMethod StopMonitor {}
+   $fakeCore|Add-Member ScriptMethod StopRecording {$this.Stops++}
+   $fakeCore|Add-Member ScriptMethod StartRecording {
+    $this.LockedAtStart=(-not $this.Watch.Enabled)
+    if($this.Case -eq 'throw'){throw 'device gone'}
+    $this.RecordError='no device'
+   }
+   & $handler
+   Require ($fakeCore.LockedAtStart -eq $true) "${case}: the section was not locked when capture started"
+   Require ($fakeBox.Calls -eq 1) "${case}: $($fakeBox.Calls) error boxes"
+   Require (-not $script:recordingSessionActive) "${case}: the session is marked active"
+   Require ($cmbLiveModel.Enabled -and $cmbLiveThreads.Enabled -and -not $lblEngineLocked.Visible) "${case}: the section stayed locked (model $($cmbLiveModel.Enabled), threads $($cmbLiveThreads.Enabled), label $($lblEngineLocked.Visible))"
+   Require (-not $script:finalPassHold) "${case}: the final pass stayed held"
+  }
+ }finally{$script:ModelCatalog=$saved.Catalog;$script:masterWav=$saved.Master;$script:chunkWav=$saved.Chunk;$script:tempDir=$saved.Temp;$script:recordingSessionActive=$false;$script:finalPassHold=$false}
+}
+
+Check 'live threads choice is saved as 0 or 4-12' {
+ $saved=$script:Settings
+ try{
+  $script:Settings=@{LiveThreads=0}
+  $cmbLiveThreads.SelectedIndex=5;Set-LiveThreadsSetting
+  Require ($script:Settings.LiveThreads -eq 8) "index 5 -> $($script:Settings.LiveThreads)"
+  $cmbLiveThreads.SelectedIndex=9;Set-LiveThreadsSetting
+  Require ($script:Settings.LiveThreads -eq 12) "index 9 -> $($script:Settings.LiveThreads)"
+  $cmbLiveThreads.SelectedIndex=0;Set-LiveThreadsSetting
+  Require ($script:Settings.LiveThreads -eq 0) "Awtomatiko -> $($script:Settings.LiveThreads)"
+  Require ($source -match '\$cmbLiveThreads\.Add_SelectedIndexChanged\(\{\s*Set-LiveThreadsSetting') 'the threads combo is not saved on change'
+ }finally{$script:Settings=$saved}
+}
+
+Check 'the banner settings action opens the Live engine section' {
+ $script:t17Section=$null
+ function Show-SettingsPanel { param([string]$Section='') $script:t17Section=$Section }
+ $savedMode=$script:bannerMode;$savedAction=$script:bannerAction
+ try{
+  $script:bannerMode='lag';$script:bannerAction='settings'
+  Invoke-BannerAction
+  Require ($script:t17Section -eq 'engine') "opened [$($script:t17Section)]"
+ }finally{$script:bannerMode=$savedMode;$script:bannerAction=$savedAction}
+}
+
+Check 'meters and the mic monitor run while Settings or Live shows' {
+ Require ($source.Contains('if (-not ($pnlSettings.Visible -or $pnlLive.Visible)) { return }')) 'the meter timer is not gated on Settings or Live'
+ $fn=$functions|Where-Object Name -eq 'Sync-MicMonitor'|Select-Object -First 1
+ Require ($fn.Extent.Text.Contains('($pnlSettings.Visible -or $pnlLive.Visible)')) 'Sync-MicMonitor is not gated on Settings or Live'
+ Require ($source -match '\$pnlSettings\.Add_VisibleChanged\(\{[^}]*Sync-MicMonitor') 'showing Settings does not start the mic monitor'
 }
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}

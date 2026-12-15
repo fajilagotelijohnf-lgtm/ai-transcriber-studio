@@ -91,7 +91,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $progressBar.Value = 0.6
                 $pillLive.Tone = 'rec'; $pillLive.Pulse = 0.5
                 $pillLag.Tone = 'busy'; $pillLag.Caption = 'Live 7.3 s'
-                foreach ($control in @($header,$cardSrc,$btnTabLive,$vuSys,$progressBar,$pillLive,$pillLag,$btnDoneList,$btnDoneSave)) {
+                foreach ($control in @($header,$secAudio,$btnTabLive,$vuSys,$progressBar,$pillLive,$pillLag,$btnDoneList,$btnDoneSave)) {
                     # Render only our own isolated control into a memory bitmap.
                     # This never reads the desktop or another application's UI.
                     $bitmap = [Drawing.Bitmap]::new($control.Width,$control.Height)
@@ -115,7 +115,8 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $share = $btnRecord.Width / [double]($btnCopyAudio.Right - $btnRecord.Left)
                 Require-Layout ([Math]::Abs($share - 0.40) -lt 0.02) ('Record share is ' + [Math]::Round($share, 3))
             }
-            foreach ($size in @(@($form.ClientSize.Width,$form.ClientSize.Height),@(960,600),@(1280,900),@(640,480))) {
+            $sizes = @(@($form.ClientSize.Width,$form.ClientSize.Height),@(960,600),@(1280,900),@(640,480))
+            foreach ($size in $sizes) {
                 $form.ClientSize = New-Object Drawing.Size($size[0],$size[1])
                 Update-AppLayout -WorkingArea $area
                 $sizeLabel = $label + (' / client {0}x{1}' -f $form.ClientSize.Width,$form.ClientSize.Height)
@@ -145,25 +146,47 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     $tw = [Windows.Forms.TextRenderer]::MeasureText($btnSnapshot.Text, $btnSnapshot.Font).Width
                     Require-Layout ($tw -le $btnSnapshot.Width - [Math]::Floor(16 * $scale)) ('Snapshot label does not fit: ' + $tw + ' in ' + $btnSnapshot.Width)
                 }
-                Check-Layout ($sizeLabel + ' snapshot row fits the Audio Sources card and the cards stack without overlap') {
-                    foreach ($c in @($chkSnap,$cmbSnapTarget,$chkScreenRec)) {
-                        Require-Layout ($c.Parent -eq $cardSrc) 'Snapshot control is not inside the Audio Sources card'
-                        Require-Layout ($c.Top -ge $lblSrcHint.Bottom) 'Snapshot control overlaps the sources hint'
-                        Require-Layout ($c.Bottom -le $cardSrc.ClientSize.Height) 'Snapshot control extends below its card'
-                    }
-                    Require-Layout ($cmbSnapTarget.Left -ge $chkSnap.Right) 'Snapshot target overlaps its checkbox'
-                    Require-Layout ($chkScreenRec.Left -ge $cmbSnapTarget.Right) ('Screen recording checkbox overlaps the snapshot target: ' + $chkScreenRec.Bounds + ' vs ' + $cmbSnapTarget.Bounds + ' in ' + $cardSrc.ClientSize)
-                    Require-Layout ($chkScreenRec.Right -le $cardSrc.ClientSize.Width - [Math]::Floor(16 * $scale)) 'Screen recording checkbox is clipped by the card edge'
-                    Require-Layout ($cmbSnapTarget.Width -ge [Math]::Floor(240 * $scale)) ('Snapshot target too narrow: ' + $cmbSnapTarget.Width)
-                    Require-Layout ($cardRec.Top -ge $cardSrc.Bottom) 'Recognition card overlaps Audio Sources'
-                    Require-Layout ($cardFeed.Top -ge $cardRec.Bottom) 'Feed card overlaps Recognition'
+                Check-Layout ($sizeLabel + ' settings panel fits and every section is reachable') {
+                    $sections = @($secAudio,$secEngine,$secFinal,$secLang,$secCapture,$secSaving,$secModels)
+                    $pnlSettings.Visible = $true
+                    try {
+                        Require-Layout ($pnlSettings.Parent -eq $form) 'Settings panel is not an overlay on the form'
+                        Require-Layout ($pnlSettings.Right -eq $contentViewport.Right) ('Settings panel is not docked to the right of the content: ' + $pnlSettings.Bounds + ' vs ' + $contentViewport.Bounds)
+                        Require-Layout ($pnlSettings.Top -ge $header.Bottom) ('Settings panel covers the header: ' + $pnlSettings.Bounds)
+                        Require-Layout ($pnlSettings.Left -ge 0 -and $pnlSettings.Bottom -le $form.ClientSize.Height) ('Settings panel is outside the window: ' + $pnlSettings.Bounds + ' in ' + $form.ClientSize)
+                        Require-Layout ($pnlSettings.Width -le [Math]::Round(440 * $scale)) ('Settings panel is wider than 440: ' + $pnlSettings.Width)
+                        Require-Layout ($pnlSettings.AutoScroll) 'Settings panel does not scroll'
+                        $inner = $pnlSettings.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+                        for ($i = 0; $i -lt $sections.Count; $i++) {
+                            $sec = $sections[$i]
+                            Require-Layout ($sec.Parent -eq $pnlSettings) ('Section is not in the settings panel: ' + $sec.CardTitle)
+                            Require-Layout ($sec.Left -ge 0 -and $sec.Right -le $inner) ('Section is clipped by the panel or its scroll bar: ' + $sec.CardTitle + ' ' + $sec.Bounds + ' in ' + $inner)
+                            if ($i -gt 0) { Require-Layout ($sec.Top -ge $sections[$i - 1].Bottom) ('Sections overlap: ' + $sections[$i - 1].CardTitle + ' / ' + $sec.CardTitle) }
+                            $kids = @($sec.Controls)
+                            foreach ($c in $kids) {
+                                Require-Layout ($c.Left -ge 0 -and $c.Top -ge 0) ('Settings control starts outside its section: ' + $c.Text + ' ' + $c.Bounds)
+                                Require-Layout ($c.Right -le $sec.ClientSize.Width - [Math]::Floor(16 * $scale)) ('Settings control is clipped by the section edge: ' + $sec.CardTitle + ' / ' + $c.Text + ' ' + $c.Bounds + ' in ' + $sec.ClientSize)
+                                Require-Layout ($c.Bottom -le $sec.Height) ('Settings control extends below its section: ' + $sec.CardTitle + ' / ' + $c.Text + ' ' + $c.Bounds + ' in ' + $sec.Size)
+                            }
+                            for ($a = 0; $a -lt $kids.Count; $a++) { for ($b = $a + 1; $b -lt $kids.Count; $b++) {
+                                Require-Layout (-not $kids[$a].Bounds.IntersectsWith($kids[$b].Bounds)) ('Settings controls overlap: ' + $sec.CardTitle + ' / ' + $kids[$a].Text + ' ' + $kids[$a].Bounds + ' / ' + $kids[$b].Text + ' ' + $kids[$b].Bounds)
+                            } }
+                        }
+                        Require-Layout ($pnlSettings.AutoScrollMinSize.Height -ge $sections[-1].Bottom) ('Last section is not reachable: ' + $pnlSettings.AutoScrollMinSize + ' vs ' + $sections[-1].Bounds)
+                        Require-Layout ($cmbSnapTarget.Width -ge [Math]::Floor(240 * $scale)) ('Snapshot target too narrow: ' + $cmbSnapTarget.Width)
+                    } finally { $pnlSettings.Visible = $false }
                 }
                 Check-Layout ($sizeLabel + ' lag pill and banner fit the feed card') {
                     $gap = [Math]::Floor(8 * $scale)
                     Require-Layout ($pillLag.Parent -eq $cardFeed -and $lblStreamInfo.Parent -eq $cardFeed) 'Lag pill or stream info is not in the feed card'
                     Require-Layout ($pillLag.Left -ge $pillLive.Right + $gap) ('Lag pill overlaps the state pill: ' + $pillLag.Bounds + ' vs ' + $pillLive.Bounds)
                     Require-Layout ($lblStreamInfo.Left -ge $pillLag.Right + $gap) ('Stream info sits under the lag pill: ' + $lblStreamInfo.Bounds + ' vs ' + $pillLag.Bounds)
-                    Require-Layout ($lblStreamInfo.Right -le $lblDuration.Left) ('Stream info overlaps the timer: ' + $lblStreamInfo.Bounds + ' vs ' + $lblDuration.Bounds)
+                    # Task 17: the quick language selector sits in the feed header until Task 18's control bar.
+                    Require-Layout ($cmbLang.Parent -eq $cardFeed) 'Quick language selector is not in the feed card'
+                    Require-Layout ($lblStreamInfo.Right -le $cmbLang.Left) ('Stream info overlaps the language selector: ' + $lblStreamInfo.Bounds + ' vs ' + $cmbLang.Bounds)
+                    Require-Layout ($cmbLang.Right -le $lblDuration.Left) ('Language selector overlaps the timer: ' + $cmbLang.Bounds + ' vs ' + $lblDuration.Bounds)
+                    Require-Layout ($cmbLang.Bottom -le $txtLiveFeed.Top) ('Language selector overlaps the transcript: ' + $cmbLang.Bounds + ' vs ' + $txtLiveFeed.Bounds)
+                    Require-Layout ($cmbLang.Width -ge [Math]::Floor(120 * $scale)) ('Language selector too narrow: ' + $cmbLang.Width)
                     Require-Layout ($pillLag.Top -eq $pillLive.Top -and $pillLag.Height -eq $pillLive.Height) 'Lag pill is not aligned with the state pill'
                     $oldTop = $txtLiveFeed.Top; $oldBottom = $txtLiveFeed.Bottom
                     $btnBannerAction.Text = 'Lumipat sa Small ngayon'; $btnBannerAlt.Text = 'Hindi'
@@ -253,7 +276,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed -and $pnlLive.Height -eq $oldCanvas) ('Relayout with the panel left the transcript moved: ' + $txtLiveFeed.Bounds)
                 }
                 Check-Layout ($sizeLabel + ' finished meetings chip fits the tab strip') {
-                    $agentBefore = $btnConnectAgent.Bounds; $modelsBefore = $btnManageModels.Bounds
+                    $agentBefore = $btnConnectAgent.Bounds; $settingsBefore = $btnSettings.Bounds
                     $btnDoneList.Text = 'Mga natapos na meeting (99)'
                     $script:doneListOn = $true
                     Update-AppLayout -WorkingArea $area
@@ -261,33 +284,34 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($btnDoneList.Parent -eq $tabStrip) 'Chip is not in the tab strip'
                         Require-Layout ($btnDoneList.Left -ge $btnTabFile.Right + [Math]::Floor(8 * $scale)) 'Chip overlaps the File tab button'
                         Require-Layout ($btnConnectAgent.Left -ge $btnDoneList.Right + [Math]::Floor(8 * $scale)) 'Chip overlaps Connect AI agent'
-                        Require-Layout ($btnManageModels.Left -ge $btnConnectAgent.Right + [Math]::Floor(4 * $scale)) 'Connect AI agent overlaps the model manager with the chip'
+                        Require-Layout ($btnSettings.Left -ge $btnConnectAgent.Right + [Math]::Floor(4 * $scale)) 'Connect AI agent overlaps the Settings button with the chip'
                         Require-Layout ($btnDoneList.Top -eq $btnTabFile.Top -and $btnDoneList.Height -eq $btnTabFile.Height) 'Chip is not aligned with the tab buttons'
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($btnDoneList.Text, $btnDoneList.Font).Width
                         Require-Layout ($tw -le $btnDoneList.Width - [Math]::Floor(12 * $scale)) ('Chip label does not fit: ' + $tw + ' in ' + $btnDoneList.Width)
-                        if ($btnManageModels.Right -gt $tabStrip.ClientSize.Width) {
-                            Require-Layout ($tabStrip.AutoScroll -and $tabStrip.AutoScrollMinSize.Width -ge $btnManageModels.Right) 'Model manager is outside the tab strip with no scroll reachability'
+                        if ($btnSettings.Right -gt $tabStrip.ClientSize.Width) {
+                            Require-Layout ($tabStrip.AutoScroll -and $tabStrip.AutoScrollMinSize.Width -ge $btnSettings.Right) 'Settings button is outside the tab strip with no scroll reachability'
                         }
                     } finally { $script:doneListOn = $false; $btnDoneList.Text = ''; Update-AppLayout -WorkingArea $area }
-                    Require-Layout ($btnConnectAgent.Bounds -eq $agentBefore -and $btnManageModels.Bounds -eq $modelsBefore) 'Tab actions did not return without the chip'
+                    Require-Layout ($btnConnectAgent.Bounds -eq $agentBefore -and $btnSettings.Bounds -eq $settingsBefore) 'Tab actions did not return without the chip'
                 }
                 Check-Layout ($sizeLabel + ' file status remains reachable') { Assert-LayoutBody $pnlFile $cardFileRun $txtStatus $btnStart $scale }
                 Check-Layout ($sizeLabel + ' resizing fills header width') { Require-Layout ($header.Width -eq $form.ClientSize.Width) 'Header width failed after resize' }
-                Check-Layout ($sizeLabel + ' recognition columns retain their right margin') {
-                    Require-Layout ($cmbLang.Right -le $cardRec.ClientSize.Width - [Math]::Floor(16 * $scale)) 'Live language field is clipped by its card edge'
+                Check-Layout ($sizeLabel + ' file language field retains its right margin') {
                     Require-Layout ($cmbFileLang.Right -le $cardFileAi.ClientSize.Width - [Math]::Floor(16 * $scale)) 'File language field is clipped by its card edge'
                 }
                 Check-Layout ($sizeLabel + ' tab actions remain separate and reachable') {
                     Require-Layout ($btnTabFile.Left -ge $btnTabLive.Right) 'Live and File tab buttons overlap'
-                    Require-Layout ($btnManageModels.Left -ge $btnTabFile.Right) 'Model manager overlaps the File tab button'
+                    Require-Layout ($btnSettings.Left -ge $btnTabFile.Right) 'Settings button overlaps the File tab button'
                     Require-Layout ($btnConnectAgent.Parent -eq $tabStrip) 'Connect AI agent is not in the tab strip'
                     Require-Layout ($btnConnectAgent.Left -ge $btnTabFile.Right + [Math]::Floor(8 * $scale)) 'Connect AI agent overlaps the File tab button'
-                    Require-Layout ($btnManageModels.Left -ge $btnConnectAgent.Right + [Math]::Floor(4 * $scale)) 'Connect AI agent overlaps the model manager'
-                    Require-Layout ($btnConnectAgent.Top -eq $btnManageModels.Top -and $btnConnectAgent.Height -eq $btnManageModels.Height) 'Connect AI agent is not aligned with the model manager'
+                    Require-Layout ($btnSettings.Left -ge $btnConnectAgent.Right + [Math]::Floor(4 * $scale)) 'Connect AI agent overlaps the Settings button'
+                    Require-Layout ($btnConnectAgent.Top -eq $btnSettings.Top -and $btnConnectAgent.Height -eq $btnSettings.Height) 'Connect AI agent is not aligned with the Settings button'
                     $tw = [Windows.Forms.TextRenderer]::MeasureText($btnConnectAgent.Text, $btnConnectAgent.Font).Width
                     Require-Layout ($tw -le $btnConnectAgent.Width - [Math]::Floor(12 * $scale)) ('Connect AI agent label does not fit: ' + $tw + ' in ' + $btnConnectAgent.Width)
-                    if ($btnManageModels.Right -gt $tabStrip.ClientSize.Width) {
-                        Require-Layout ($tabStrip.AutoScroll -and $tabStrip.AutoScrollMinSize.Width -ge $btnManageModels.Right) 'Model manager is outside the tab strip with no scroll reachability'
+                    $tw = [Windows.Forms.TextRenderer]::MeasureText($btnSettings.Text, $btnSettings.Font).Width
+                    Require-Layout ($tw -le $btnSettings.Width - [Math]::Floor(12 * $scale)) ('Settings label does not fit: ' + $tw + ' in ' + $btnSettings.Width)
+                    if ($btnSettings.Right -gt $tabStrip.ClientSize.Width) {
+                        Require-Layout ($tabStrip.AutoScroll -and $tabStrip.AutoScrollMinSize.Width -ge $btnSettings.Right) 'Settings button is outside the tab strip with no scroll reachability'
                     }
                 }
                 [void]$script:layoutSamples.Add([ordered]@{
@@ -298,6 +322,46 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     FeedHeight=$txtLiveFeed.Height;StatusHeight=$txtStatus.Height
                     ScrollWidth=$contentViewport.AutoScrollMinSize.Width;ScrollHeight=$contentViewport.AutoScrollMinSize.Height
                 })
+            }
+            # WinForms scrolls only created controls, and nothing above creates a handle. The handles
+            # are created here, hidden (nothing is shown on screen), after every other check of this
+            # case, so the checks above keep running on handle-less controls as before.
+            $createControl = [Windows.Forms.Control].GetMethod('CreateControl',[Reflection.BindingFlags]'NonPublic,Instance',$null,[Type[]]@([bool]),$null)
+            [void]$createControl.Invoke($form,@($true))
+            foreach ($size in $sizes) {
+                $form.ClientSize = New-Object Drawing.Size($size[0],$size[1])
+                Update-AppLayout -WorkingArea $area
+                $sizeLabel = $label + (' / client {0}x{1}' -f $form.ClientSize.Width,$form.ClientSize.Height)
+                Check-Layout ($sizeLabel + ' settings panel holds the setup controls') {
+                    $homes = @(
+                        @($secAudio, @($chkSys,$cmbOutputDev,$btnRefreshDev,$vuSys,$chkMic,$cmbInputDev,$vuMic,$lblSrcHint)),
+                        @($secEngine, @($cmbLiveModel,$cmbLiveThreads,$lblEngineLocked)),
+                        @($secFinal, @($cmbFinalModel)),
+                        @($secLang, @($cmbDefaultLang,$txtLiveKeywords)),
+                        @($secCapture, @($chkSnap,$cmbSnapTarget,$chkScreenRec)),
+                        @($secSaving, @($txtLiveDest,$btnLiveBrowse)),
+                        @($secModels, @($btnManageModels,$lblEngine)))
+                    foreach ($h in $homes) {
+                        foreach ($c in $h[1]) {
+                            Require-Layout ($null -ne $c) ('A setup control is missing from section ' + $h[0].CardTitle)
+                            Require-Layout ($c.Parent -eq $h[0]) ('Setup control is not in section ' + $h[0].CardTitle + ': ' + $c.Text)
+                            $p = $c.Parent; while ($null -ne $p -and $p -ne $pnlSettings) { $p = $p.Parent }
+                            Require-Layout ($p -eq $pnlSettings) ('Setup control does not reach the settings panel: ' + $c.Text)
+                        }
+                    }
+                    Require-Layout (@($cmbLiveThreads.Items) -join ',' -ceq 'Awtomatiko,4,5,6,7,8,9,10,11,12') ('Live threads items: ' + (@($cmbLiveThreads.Items) -join ','))
+                    Require-Layout ($lblEngineLocked.Text -ceq 'Mapapalitan pagkatapos ng recording') ('Locked label text: ' + $lblEngineLocked.Text)
+                    Require-Layout ($btnSettings.Parent -eq $tabStrip) 'Settings button is not in the tab strip'
+                    try {
+                        Show-SettingsPanel -Section 'engine'
+                        Require-Layout ($script:settingsOn) 'Show-SettingsPanel did not show the panel'
+                        Require-Layout ($secEngine.Top -ge 0 -and $secEngine.Top -lt $pnlSettings.ClientSize.Height) ('Live engine section is not scrolled into view: ' + $secEngine.Bounds + ' in ' + $pnlSettings.ClientSize)
+                        Show-SettingsPanel -Section 'models'
+                        Require-Layout ($secModels.Top -ge 0 -and $secModels.Top -lt $pnlSettings.ClientSize.Height) ('Models section is not scrolled into view: ' + $secModels.Bounds + ' in ' + $pnlSettings.ClientSize)
+                        Hide-SettingsPanel
+                        Require-Layout (-not $script:settingsOn) 'Hide-SettingsPanel did not hide the panel'
+                    } finally { Hide-SettingsPanel; $pnlSettings.AutoScrollPosition = [Drawing.Point]::Empty; Update-AppLayout -WorkingArea $area }
+                }
             }
         } catch {
             $script:layoutFail++

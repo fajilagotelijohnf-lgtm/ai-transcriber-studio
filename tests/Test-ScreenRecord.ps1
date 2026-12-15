@@ -112,7 +112,7 @@ Check 'source: settings, checkbox, stop order and closing are wired' {
     Require ($source.Contains("RecordScreen = `$false")) 'RecordScreen default $false missing from settings'
     Require ($source.Contains('$script:Settings.RecordScreen = [bool]$chkScreenRec.Checked')) 'RecordScreen is not saved at close'
     Require ($source -match '\$chkScreenRec = New-AppCheck -Text ''I-record din ang screen \(\.mp4\)''') 'checkbox text'
-    Require ($source.Contains('$cardSrc.Controls.Add($chkScreenRec)')) 'checkbox not in the Audio Sources card'
+    Require ($source.Contains('$secCapture.Controls.Add($chkScreenRec)')) 'checkbox not in the Capture section of Settings'
     $start = $source.IndexOf('$btnRecord.Add_Click(')
     $stop = $source.IndexOf('# ---------------- stop ----------------', $start)
     $startPart = $source.Substring($start, $stop - $start)

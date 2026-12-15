@@ -78,6 +78,8 @@ function Get-SmokeManagerChildren {
     return $children
 }
 function Open-SmokeManager {
+    # The button lives in the Settings panel; PerformClick does nothing on a hidden button.
+    Show-SettingsPanel -Section 'models'
     $btnManageModels.PerformClick()
     Wait-SmokeCondition { $null -ne $script:modelManagerProcess } 'The main UI did not start its model manager'
     $owned=[Diagnostics.Process]::GetProcessById($script:modelManagerProcess.Id)
