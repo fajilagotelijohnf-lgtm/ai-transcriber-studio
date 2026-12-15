@@ -9692,6 +9692,7 @@ function Complete-SessionMove {
         $job.MasterWav = $newWav
         if ($newTxt) { $job.FinalTranscript = $newTxt }
     }
+    if ($oldDir -and $newDir -ne $oldDir) { try { Move-RecoverySessionDir -Entry $Entry -OldDir $oldDir -NewDir $newDir } catch { } }
 }
 
 # The cancel-at-Stop branch (the app is closing; FormClosing deferred it during this Stop): no
@@ -9786,6 +9787,48 @@ function Add-DeclinedFinal {
     if ($list.Count -gt 50) { $list = @($list | Select-Object -Last 50) }
     $script:Settings.DeclinedFinals = $list -join '|'
     Export-AppSettings
+}
+
+function Get-RecoveryOfferText {
+    param($Offer)
+    return ('Gawin ang final transcript ng ' + [string]$Offer.Name + '?')
+}
+
+# A session a save moved (Complete-SessionMove) keeps its answer: a Hindi given under the old dir
+# follows it to the new one, and its offer (shown or queued) names the new folder, so Hindi and Oo
+# act on where the files are now.
+function Move-RecoverySessionDir {
+    param($Entry, [string]$OldDir, [string]$NewDir)
+    $old = ([string]$OldDir).TrimEnd('\', '/')
+    $new = ([string]$NewDir).TrimEnd('\', '/')
+    if (-not $old -or -not $new -or [string]::Equals($old, $new, [StringComparison]::OrdinalIgnoreCase)) { return }
+    $hit = $false
+    $out = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($d in @(Get-DeclinedFinals)) {
+        $t = $d.TrimEnd('\', '/')
+        if ([string]::Equals($t, $old, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true; $t = $new }
+        if ($seen.ContainsKey($t.ToLowerInvariant())) { continue }
+        $seen[$t.ToLowerInvariant()] = $true
+        [void]$out.Add($t)
+    }
+    if ($hit) {
+        $script:Settings.DeclinedFinals = @($out.ToArray()) -join '|'
+        Export-AppSettings
+    }
+    $name = Get-SessionDisplayName $new
+    $shownMoved = $false
+    foreach ($o in @(@($script:recoveryOffer) + @($script:recoveryOffers))) {
+        if ($null -eq $o) { continue }
+        $mine = ($null -ne $Entry -and $null -ne $o.Entry -and [object]::ReferenceEquals($o.Entry, $Entry)) -or
+                [string]::Equals(([string]$o.Dir).TrimEnd('\', '/'), $old, [StringComparison]::OrdinalIgnoreCase)
+        if (-not $mine) { continue }
+        $o.Dir = $new
+        $o.Name = $name
+        if ($null -ne $Entry -and $null -ne $Entry.Session -and $Entry.Session.MasterWav) { $o.MasterWav = [string]$Entry.Session.MasterWav }
+        if ([object]::ReferenceEquals($o, $script:recoveryOffer)) { $shownMoved = $true }
+    }
+    if ($shownMoved -and $script:bannerMode -eq 'offer') { $lblBanner.Text = Get-RecoveryOfferText $script:recoveryOffer }
 }
 
 # Sessions left without a final transcript that still have their audio: status.json says
@@ -10002,7 +10045,7 @@ function Show-NextRecoveryOffer {
     $o = $queue[0]
     $script:recoveryOffers = @($queue | Select-Object -Skip 1)
     $script:recoveryOffer = $o
-    Show-Banner -Mode 'offer' -Text ('Gawin ang final transcript ng ' + [string]$o.Name + '?') -ButtonText 'Oo' -AltText 'Hindi'
+    Show-Banner -Mode 'offer' -Text (Get-RecoveryOfferText $o) -ButtonText 'Oo' -AltText 'Hindi'
 }
 
 # The offer's buttons. Hindi: that session is never offered again. Oo: its final pass is queued as a
@@ -10013,7 +10056,10 @@ function Invoke-RecoveryOfferAnswer {
     $o = $script:recoveryOffer
     if ($script:bannerMode -ne 'offer' -or $null -eq $o) { return }
     if ($Answer -eq 'hindi') {
-        Add-DeclinedFinal ([string]$o.Dir)
+        # Where the files are now: a save that moves them later carries this (Move-RecoverySessionDir).
+        $d = [string]$o.Dir
+        if ($null -ne $o.Entry -and $o.Entry.Session.SessionDir) { $d = [string]$o.Entry.Session.SessionDir }
+        Add-DeclinedFinal $d
         Show-NextRecoveryOffer
         return
     }

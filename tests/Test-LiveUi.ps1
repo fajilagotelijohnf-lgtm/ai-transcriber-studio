@@ -92,7 +92,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Get-DoneStateText','Get-DoneProgressText','Get-DoneTitleText','Save-DoneEntryFields','Update-DonePanel','Show-DoneEntry','Hide-DonePanel','Set-DonePanel',
  'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
  'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Test-DoneJournalKept','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop',
- 'Complete-FinalPassStore','Read-SharedText','Read-SessionStatus','Test-PlaceholderDir','Get-SessionDisplayName','Get-SessionWavDuration','Get-DeclinedFinals','Add-DeclinedFinal',
+ 'Complete-FinalPassStore','Read-SharedText','Read-SessionStatus','Test-PlaceholderDir','Get-SessionDisplayName','Get-SessionWavDuration','Get-DeclinedFinals','Add-DeclinedFinal','Get-RecoveryOfferText','Move-RecoverySessionDir',
  'Find-UnfinishedSessions','Get-RecoveredJobArgs','Get-RecoveryMap','Invoke-StartupRecovery','Show-NextRecoveryOffer','Invoke-RecoveryOfferAnswer','Clear-RecoveryOffers')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
@@ -2485,6 +2485,57 @@ Check 'Hindi records the decline, x and Record do not' {
   Require ($source -match "\`$btnBannerAlt\.Add_Click\(\{\s*try \{ Invoke-RecoveryOfferAnswer -Answer 'hindi' \} catch \{ \}\s*\}\)") 'Hindi is not wired'
   Require ($source -match "DeclinedFinals = ''") 'DeclinedFinals default missing'
  }finally{$script:Settings.DeclinedFinals='';$pillLag.Visible=$false;Restart-DoneState}
+}
+
+# A session closed with Isara while its I-save dito waited: finished with no final transcript, and
+# pending-save.json holds its save. At the next start its save moves it while the offer shows.
+function New-PendingClosedSession([string]$Tag,[string]$Folder){
+ $f=New-DoneFixture $Tag -Open
+ $f.Store.Finish('','Hindi natapos ang final transcript dahil isinara ang app.');$f.Store.Dispose()
+ [IO.File]::Delete($f.Txt)
+ $p=[ordered]@{version=1;entries=@([ordered]@{sessionDir=$f.Live;masterWav=$f.Master;finalTranscript='';name='Team';folder=$Folder;journal=''})}
+ [IO.File]::WriteAllText($script:pendingPath,(ConvertTo-Json $p -Depth 4),(New-Object Text.UTF8Encoding($false)))
+ return $f
+}
+
+Check 'Hindi sticks to a session its pending save moves' {
+ Reset-Done;Reset-Prompts;Reset-FinalJobs
+ $savedPtr=$script:LivePointerPath;$script:LivePointerPath=Join-Path $fixture ('decl-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'\current-session.json')
+ $script:Settings.DeclinedFinals=''
+ try{
+  # Hindi before the move: the decline follows the files to <folder>\Team - Live.
+  $folder=New-SaveFolder;$f=New-PendingClosedSession 'declbefore' $folder
+  Restart-DoneState
+  $null=@(Invoke-StartupRecovery)
+  $e=@($script:doneEntries)[0]
+  Require ($e.State -eq 'waiting' -and $script:bannerMode -eq 'offer' -and $script:recoveryOffer.Dir -eq $f.Live) "before: state [$($e.State)] offer [$($script:recoveryOffer.Dir)]"
+  Invoke-RecoveryOfferAnswer -Answer 'hindi'
+  Step-DoneUntil $e
+  $new=Join-Path $folder 'Team - Live'
+  Require ($e.State -eq 'saved' -and [IO.Directory]::Exists($new)) "before: not moved [$($e.State)] [$($e.Message)]"
+  $list=@(Get-DeclinedFinals)
+  Require (($list -contains $new) -and -not ($list -contains $f.Live)) ('before: declined ['+($list -join '|')+']')
+  Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).DeclinedFinals -ceq $script:Settings.DeclinedFinals) 'before: the carried decline was not exported'
+  Restart-DoneState
+  $null=@(Invoke-StartupRecovery)
+  Require ($script:bannerMode -eq '' -and $null -eq $script:recoveryOffer) "before: offered again [$($script:recoveryOffer.Dir)]"
+  # Hindi after the move: the offer already names the moved session, and that is what is declined.
+  Reset-Done;$script:Settings.DeclinedFinals=''
+  $folder2=New-SaveFolder;$g=New-PendingClosedSession 'declafter' $folder2
+  Restart-DoneState
+  $null=@(Invoke-StartupRecovery)
+  $e2=@($script:doneEntries)[0]
+  Step-DoneUntil $e2
+  $new2=Join-Path $folder2 'Team - Live'
+  Require ($e2.State -eq 'saved' -and $script:bannerMode -eq 'offer') "after: [$($e2.State)] [$($script:bannerMode)]"
+  Require ($script:recoveryOffer.Dir -eq $new2 -and $lblBanner.Text -ceq 'Gawin ang final transcript ng Team?') "after: offer [$($script:recoveryOffer.Dir)] text [$($lblBanner.Text)]"
+  Invoke-RecoveryOfferAnswer -Answer 'hindi'
+  $list=@(Get-DeclinedFinals)
+  Require (($list -contains $new2) -and -not ($list -contains $g.Live)) ('after: declined ['+($list -join '|')+']')
+  Restart-DoneState
+  $null=@(Invoke-StartupRecovery)
+  Require ($script:bannerMode -eq '' -and $null -eq $script:recoveryOffer) "after: offered again [$($script:recoveryOffer.Dir)]"
+ }finally{$script:LivePointerPath=$savedPtr;$script:Settings.DeclinedFinals='';Stop-FinalPassJobs;Restart-DoneState}
 }
 
 Check 'a recovered job ended by a close finishes its session files once' {
