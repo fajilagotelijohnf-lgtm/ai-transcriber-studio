@@ -81,7 +81,8 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick')
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
+ 'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -111,6 +112,9 @@ $script:uiBusy=$false;$script:cancelRequested=$false
 $script:LivePointerPath=Join-Path $fixture 'current-session.json'
 $script:LiveVadFile='ggml-silero-v6.2.0.bin'
 $script:masterWav=Join-Path $fixture 'Recording_test.wav'
+$SettingsPath=Join-Path $fixture 'settings.json'   # Export-AppSettings writes here, never to %APPDATA%
+$script:Settings=@{LiveThreads=0}                  # SETTINGS does not run here; Start-LiveServerAttempt reads LiveThreads
+$script:LiveThreadsAutoCap=8                       # STATE value (checked against the source below)
 
 # Start-Child stand-in: records each start and hands out the runner the test chose.
 $script:startCalls=New-Object Collections.ArrayList
@@ -478,6 +482,189 @@ Check 'language survives a model refresh and is restored once at startup' {
  Require ((Get-LangCode $cmbLang) -eq 'en') 'refresh reverted the language selection'
  Require ($script:modeCalls.Count -eq 0) 'refresh changed the live language'
  $script:recordingSessionActive=$false;$script:liveTranscriber=$null
+}
+
+# ---- Live v2 Task 3: thread setting, Small-first realtime list, one-time Small prompt ----
+function New-CatModel([string]$File,[int]$Rank,[string]$Display){
+ [pscustomobject]@{File=$File;Path=(Join-Path $WhisperDir $File);IsEnglishOnly=($File -match '\.en\.bin$');Rank=$Rank;Display=$Display}
+}
+$catTiny=New-CatModel 'ggml-tiny.bin' 0 'Tiny (Multilingual)  -  75 MB'
+$catSmall=New-CatModel 'ggml-small.bin' 2 'Small (Multilingual)  -  465 MB'
+$catSmallEn=New-CatModel 'ggml-small.en.bin' 2 'Small (English only)  -  465 MB'
+$catMedium=New-CatModel 'ggml-medium.bin' 3 'Medium (Multilingual)  -  1463 MB'
+$liveSuffix=' (inirerekomenda para sa live)';$slowSuffix=' (mabagal para sa live sa PC na ito)'
+function New-ModelCombos{
+ $script:t3Live=New-Object Windows.Forms.ComboBox;$script:t3Final=New-Object Windows.Forms.ComboBox;$script:t3File=New-Object Windows.Forms.ComboBox
+}
+function Reset-Prompts{$script:PromptLog=New-Object Collections.ArrayList;$script:PromptAnswers=@{}}
+
+Check 'live server thread cap follows the setting' {
+ Require ((Get-LiveServerThreads 9 0) -eq 8) ('9 0 -> '+(Get-LiveServerThreads 9 0))
+ Require ((Get-LiveServerThreads 4 0) -eq 4) ('4 0 -> '+(Get-LiveServerThreads 4 0))
+ Require ((Get-LiveServerThreads 9 6) -eq 6) ('9 6 -> '+(Get-LiveServerThreads 9 6))
+ Require ((Get-LiveServerThreads 9 3) -eq 8) ('9 3 -> '+(Get-LiveServerThreads 9 3))
+ $want=[Math]::Min(12,[Environment]::ProcessorCount)
+ Require ((Get-LiveServerThreads 9 12) -eq $want) ('9 12 -> '+(Get-LiveServerThreads 9 12)+", want $want")
+ Require ((Get-LiveServerThreads 0 0) -eq 1) 'never fewer than one thread'
+ Require ((Get-LiveServerThreads 9 0) -is [int]) 'not an int'
+ Require ($source -match '\$script:LiveThreadsAutoCap\s*=\s*8\b') 'STATE does not set LiveThreadsAutoCap = 8'
+ Require ($source -match "-Threads \(Get-LiveServerThreads -Threads \`$script:Threads -Setting \(\[int\]\`$script:Settings\['LiveThreads'\]\)\)") 'Start-LiveServerAttempt does not use Get-LiveServerThreads with the LiveThreads setting'
+ Require ($source -match "LiveThreads = 0\b") 'settings defaults lack LiveThreads = 0'
+ Require ($source -match "SmallPromptAnswer = ''") "settings defaults lack SmallPromptAnswer = ''"
+}
+
+Check 'realtime list puts Small first and labels speed' {
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:Settings=@{LiveModel='';FinalModel='';FileModel=''}
+ $script:ModelCatalog=@($catTiny,$catSmall,$catMedium)
+ $order=Get-LiveModelOrder $script:ModelCatalog
+ Require ($order -is [int[]]) ('order type '+$(if($null -eq $order){'null'}else{$order.GetType().FullName}))
+ Require (($order -join ',') -eq '1,0,2') "order [$($order -join ',')]"
+ Update-ModelCombos
+ Require ($cmbLiveModel.Items[0].EndsWith('(inirerekomenda para sa live)')) "first item [$($cmbLiveModel.Items[0])]"
+ Require ([string]$cmbLiveModel.Items[0] -ceq $catSmall.Display+$liveSuffix) "small label [$($cmbLiveModel.Items[0])]"
+ Require ([string]$cmbLiveModel.Items[1] -ceq $catTiny.Display) "tiny label [$($cmbLiveModel.Items[1])]"
+ Require ($cmbLiveModel.Items[2].EndsWith('(mabagal para sa live sa PC na ito)')) "medium item [$($cmbLiveModel.Items[2])]"
+ $cmbLiveModel.SelectedIndex=0
+ Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('selected '+(Get-SelectedModel $cmbLiveModel).File)
+ $cmbLiveModel.SelectedIndex=1
+ Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-tiny.bin') ('position 1 '+(Get-SelectedModel $cmbLiveModel).File)
+ Require ([string]$cmbFinalModel.Items[1] -ceq $catSmall.Display) "final item [$($cmbFinalModel.Items[1])]"
+ Require ([string]$cmbModel.Items[1] -ceq $catSmall.Display) "file item [$($cmbModel.Items[1])]"
+ Require ($null -eq $cmbFinalModel.Tag -and $null -eq $cmbModel.Tag) 'final/file combos got an index map'
+ $cmbFinalModel.SelectedIndex=2;Require ((Get-SelectedModel $cmbFinalModel).File -eq 'ggml-medium.bin') 'final combo index is no longer the catalog index'
+}
+
+Check 'owner v1.3.0 settings: Small prompt fires once and the final model stays Medium' {
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:ModelCatalog=@($catTiny,$catSmall,$catMedium)
+ $script:Settings=@{LiveModel='ggml-medium.bin';FinalModel='ggml-medium.bin';FileModel='';SmallPromptAnswer=''}
+ Update-ModelCombos
+ Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-medium.bin') 'saved live Medium not selected'
+ Reset-Prompts;$script:PromptAnswers=@{'small-suggest'='Oo'}
+ if(Test-Path -LiteralPath $SettingsPath){Remove-Item -LiteralPath $SettingsPath -Force}
+ try{
+  Invoke-SmallSuggestion
+  Invoke-SmallSuggestion
+  Require (@($script:PromptLog|Where-Object{$_ -eq 'small-suggest'}).Count -eq 1) ('prompts: '+($script:PromptLog -join ','))
+  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('live '+(Get-SelectedModel $cmbLiveModel).File)
+  Require ((Get-SelectedModel $cmbFinalModel).File -eq 'ggml-medium.bin') ('final '+(Get-SelectedModel $cmbFinalModel).File)
+  Require ($script:Settings.SmallPromptAnswer -eq 'oo') "answer [$($script:Settings.SmallPromptAnswer)]"
+  Require ($script:Settings.LiveModel -eq 'ggml-small.bin') "LiveModel [$($script:Settings.LiveModel)]"
+  $saved=Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json
+  Require ($saved.SmallPromptAnswer -eq 'oo' -and $saved.LiveModel -eq 'ggml-small.bin' -and $saved.FinalModel -eq 'ggml-medium.bin') 'settings.json not exported with the answer'
+ }finally{Reset-Prompts}
+}
+
+Check 'Hindi keeps Medium and is remembered' {
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:ModelCatalog=@($catTiny,$catSmall,$catMedium)
+ $script:Settings=@{LiveModel='ggml-medium.bin';FinalModel='ggml-medium.bin';FileModel='';SmallPromptAnswer=''}
+ Update-ModelCombos
+ Reset-Prompts;$script:PromptAnswers=@{'small-suggest'='Hindi'}
+ if(Test-Path -LiteralPath $SettingsPath){Remove-Item -LiteralPath $SettingsPath -Force}
+ try{
+  Invoke-SmallSuggestion
+  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-medium.bin') ('live '+(Get-SelectedModel $cmbLiveModel).File)
+  Require ($script:Settings.SmallPromptAnswer -eq 'hindi') "answer [$($script:Settings.SmallPromptAnswer)]"
+  Require ($script:Settings.LiveModel -eq 'ggml-medium.bin') "LiveModel [$($script:Settings.LiveModel)]"
+  Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).SmallPromptAnswer -eq 'hindi') 'settings.json not exported'
+  Invoke-SmallSuggestion
+  Require ($script:PromptLog.Count -eq 1) ('second call prompted again: '+($script:PromptLog -join ','))
+  # Closing the window changes nothing and remembers nothing.
+  $script:Settings.SmallPromptAnswer='';Reset-Prompts;$script:PromptAnswers=@{'small-suggest'=$null}
+  Invoke-SmallSuggestion
+  Require ($script:PromptLog.Count -eq 1) 'closed prompt not asked'
+  Require ($script:Settings.SmallPromptAnswer -eq '') "closed prompt remembered [$($script:Settings.SmallPromptAnswer)]"
+  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-medium.bin') 'closed prompt changed the model'
+ }finally{Reset-Prompts}
+}
+
+Check 'no Small prompt when Small is not installed' {
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:ModelCatalog=@($catMedium)
+ $script:Settings=@{LiveModel='ggml-medium.bin';FinalModel='ggml-medium.bin';FileModel='';SmallPromptAnswer=''}
+ Update-ModelCombos
+ Reset-Prompts;$script:PromptAnswers=@{'small-suggest'='Oo'}
+ try{
+  Invoke-SmallSuggestion
+  Require ($script:PromptLog.Count -eq 0) ('prompted: '+($script:PromptLog -join ','))
+  Require ($script:Settings.SmallPromptAnswer -eq '') 'answer stored without a prompt'
+  Require ($null -eq (Get-SmallSuggestion -LiveModel $catSmall -Catalog @($catSmall,$catMedium) -Answer '')) 'Small itself got a suggestion'
+  Require ($null -eq (Get-SmallSuggestion -LiveModel $catMedium -Catalog @($catSmall,$catMedium) -Answer 'hindi')) 'answered prompt suggested again'
+  Require ((Get-SmallSuggestion -LiveModel $catMedium -Catalog @($catSmall,$catMedium) -Answer '').File -eq 'ggml-small.bin') 'Medium got no suggestion'
+ }finally{Reset-Prompts}
+}
+
+Check 'prompt hook answers in order' {
+ Reset-Prompts;$script:PromptAnswers=@{'x'=@('A','B')}
+ try{
+  $a=Show-AppPrompt -Id x -Text 't' -Buttons @('A','B')
+  $b=Show-AppPrompt -Id x -Text 't' -Buttons @('A','B')
+  Require ($a -eq 'A') "first [$a]";Require ($b -eq 'B') "second [$b]"
+  Require (($script:PromptLog -join ',') -eq 'x,x') ('log '+($script:PromptLog -join ','))
+ }finally{Reset-Prompts}
+}
+
+Check 'realtime list keeps the saved model after a refresh' {
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:ModelCatalog=@($catTiny,$catSmall,$catMedium)
+ $script:Settings=@{LiveModel='ggml-medium.bin';FinalModel='';FileModel=''}
+ Update-ModelCombos
+ Require ($cmbLiveModel.Tag -is [int[]]) 'live combo has no index map'
+ Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-medium.bin') ('saved Medium -> '+(Get-SelectedModel $cmbLiveModel).File)
+ Require ($cmbLiveModel.SelectedIndex -eq 2) "index $($cmbLiveModel.SelectedIndex)"
+ $cmbLiveModel.SelectedIndex=0
+ $script:Settings.LiveModel='ggml-small.bin'
+ Update-ModelCombos
+ Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('after refresh '+(Get-SelectedModel $cmbLiveModel).File)
+ Require ($cmbLiveModel.SelectedIndex -eq 0) "small index $($cmbLiveModel.SelectedIndex)"
+ $script:Settings.LiveModel='ggml-tiny.bin';Update-ModelCombos
+ Require ($cmbLiveModel.SelectedIndex -eq 1 -and (Get-SelectedModel $cmbLiveModel).File -eq 'ggml-tiny.bin') 'saved tiny not mapped to position 1'
+ $script:Settings.LiveModel='';Update-ModelCombos
+ Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('no saved model -> '+(Get-SelectedModel $cmbLiveModel).File)
+}
+
+Check 'small.en gets no live label' {
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:Settings=@{LiveModel='';FinalModel='';FileModel=''}
+ $script:ModelCatalog=@($catSmall,$catSmallEn)
+ Update-ModelCombos
+ $labelled=@($cmbLiveModel.Items|Where-Object{([string]$_).EndsWith('(inirerekomenda para sa live)')})
+ Require ($labelled.Count -eq 1 -and [string]$labelled[0] -ceq $catSmall.Display+$liveSuffix) ('labelled: '+($labelled -join ' | '))
+ Require ((Get-LiveModelLabel $catSmallEn) -ceq $catSmallEn.Display) ('small.en label '+(Get-LiveModelLabel $catSmallEn))
+ Require ((Get-LiveModelLabel $catTiny) -ceq $catTiny.Display) 'tiny got a suffix'
+ Require ((Get-LiveModelLabel (New-CatModel 'ggml-large-v3-turbo-q5_0.bin' 4 'Large-v3-turbo-q5_0 (Multilingual)  -  547 MB')).EndsWith($slowSuffix)) 'large not labelled slow'
+}
+
+Check 'prompt dialogs fit at every scale' {
+ $FontUI=New-Object Drawing.Font('Segoe UI',9)
+ $cases=@(
+  @{Text='Medium ay mabagal para sa live sa PC na ito. Gamitin ang Small para sa live? (Medium pa rin sa final transcript)';Buttons=@('Oo','Hindi')},
+  @{Text=('May final transcript pang ginagawa ({0}). Isara pa rin? Ang audio at live notes ay naka-save na; ang final transcript ay hindi matatapos.' -f 2);Buttons=@('Isara','Huwag isara')}
+ )
+ foreach($case in $cases){
+  foreach($k in @(1.0,1.25,1.5,2.0)){
+   $f=New-AppPromptForm -Text $case.Text -Buttons $case.Buttons
+   try{
+    Require ($f -is [Windows.Forms.Form]) 'not a form'
+    $f.Scale([Drawing.SizeF]::new($k,$k))
+    $ctls=@($f.Controls)
+    $labels=@($ctls|Where-Object{$_ -is [Windows.Forms.Label]});$buttons=@($ctls|Where-Object{$_ -is [Windows.Forms.Button]}|Sort-Object Left)
+    Require ($labels.Count -eq 1 -and $labels[0].Text -ceq $case.Text) "k=$k label"
+    Require (($buttons|ForEach-Object Text) -join '|' -ceq ($case.Buttons -join '|')) ("k=$k buttons "+(($buttons|ForEach-Object Text) -join '|'))
+    $cs=$f.ClientSize
+    foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("k=$k outside the dialog: "+$c.Text+' '+$c.Bounds+' in '+$cs)}
+    for($i=0;$i -lt $ctls.Count;$i++){for($j=$i+1;$j -lt $ctls.Count;$j++){Require (-not $ctls[$i].Bounds.IntersectsWith($ctls[$j].Bounds)) ("k=$k overlap: "+$ctls[$i].Text+' / '+$ctls[$j].Text)}}
+    Require ($labels[0].PreferredSize.Height -le $labels[0].Height) ("k=$k label clipped: preferred $($labels[0].PreferredSize.Height) > $($labels[0].Height)")
+    if($k -eq 1.0){Require ($labels[0].PreferredSize.Height -gt $labels[0].Font.Height) 'label does not wrap at 520 px'}
+    foreach($b in $buttons){$w=[Windows.Forms.TextRenderer]::MeasureText($b.Text,$b.Font).Width;Require ($w+16 -le $b.Width) ("k=$k button text '"+$b.Text+"' needs $w px in "+$b.Width)}
+    Require ([Math]::Abs($cs.Width-[int](520*$k)) -le 2) "k=$k width $($cs.Width)"
+    $right=($buttons|Measure-Object Right -Maximum).Maximum
+    Require ($cs.Width-$right -le [int](24*$k)) "k=$k buttons not right-aligned (right edge $right of $($cs.Width))"
+   }finally{$f.Dispose()}
+  }
+ }
 }
 
 # ---- Copy for AI / Copy audio (Task 10) ----

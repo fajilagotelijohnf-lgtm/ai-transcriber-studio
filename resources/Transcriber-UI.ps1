@@ -3474,6 +3474,8 @@ $script:Settings = @{
     CopyMinutes = 5   # Copy for AI range: 0 = whole meeting
     UseSnapshots = $true; SnapshotTarget = 'monitor:0'   # monitor:<n> or window:<exe>|<title>
     RecordScreen = $false   # spec 5.8: optional low-fps screen recording, off by default
+    LiveThreads = 0          # live v2 5.1.4: 0 = auto (min(LiveThreadsAutoCap, Threads)); 4-12 = fixed
+    SmallPromptAnswer = ''   # live v2 5.1.1: '' = not asked yet, 'oo' or 'hindi' once answered
 }
 
 function Import-AppSettings {
@@ -4576,6 +4578,10 @@ $script:chunkStartSample    = [long]0
 $script:LiveVadFile         = 'ggml-silero-v6.2.0.bin'
 $script:LiveServerLoadTimeoutMs = 15000
 $script:LivePointerPath     = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\current-session.json'
+$script:LiveThreadsAutoCap  = 8       # whisper-server threads when the LiveThreads setting is auto (0)
+# Show-AppPrompt: a harness may preset answers (id -> answer, or an array used in order).
+if ($null -eq $script:PromptAnswers) { $script:PromptAnswers = @{} }
+$script:PromptLog           = New-Object System.Collections.ArrayList
 
 $script:Threads = 4
 try {
@@ -4633,8 +4639,14 @@ function Get-LangCode($Combo) {
 function Get-SelectedModel($Combo) {
     if ($null -eq $Combo -or $Combo.SelectedIndex -lt 0) { return $null }
     $catalog = @($script:ModelCatalog)
-    if ($Combo.SelectedIndex -ge $catalog.Count) { return $null }
-    return $catalog[$Combo.SelectedIndex]
+    $index = $Combo.SelectedIndex
+    # The realtime combo lists Small first: its Tag maps combo position -> catalog index.
+    if ($Combo.Tag -is [int[]]) {
+        if ($index -ge $Combo.Tag.Length) { return $null }
+        $index = $Combo.Tag[$index]
+    }
+    if ($index -ge $catalog.Count) { return $null }
+    return $catalog[$index]
 }
 
 # English-only models cannot auto-detect; asking them to would degrade output.
@@ -4762,6 +4774,155 @@ function Get-LiveModelName {
     return (([string]$Model.File) -replace '^ggml-', '' -replace '\.bin$', '')
 }
 
+# Live v2 5.1.4: whisper-server threads. A LiveThreads setting of 4-12 is used as
+# is (never more than the logical CPUs); anything else is auto.
+function Get-LiveServerThreads {
+    param([int]$Threads, [int]$Setting)
+    if ($Setting -ge 4 -and $Setting -le 12) { return [int][Math]::Min($Setting, [Environment]::ProcessorCount) }
+    return [int][Math]::Max(1, [Math]::Min([int]$script:LiveThreadsAutoCap, $Threads))
+}
+
+# Live v2 5.1.1: the realtime combo lists multilingual Small first, then the rest
+# in catalog order. The result is the combo position -> catalog index map.
+function Get-LiveModelOrder {
+    param($Catalog)
+    $cat = @(); if ($null -ne $Catalog) { $cat = @($Catalog) }
+    $order = New-Object System.Collections.Generic.List[int]
+    for ($i = 0; $i -lt $cat.Count; $i++) { if ($cat[$i].File -eq 'ggml-small.bin') { $order.Add($i) } }
+    for ($i = 0; $i -lt $cat.Count; $i++) { if ($cat[$i].File -ne 'ggml-small.bin') { $order.Add($i) } }
+    return , [int[]]$order.ToArray()
+}
+
+function Get-LiveModelLabel {
+    param($Model)
+    if ($null -eq $Model) { return '' }
+    $text = [string]$Model.Display
+    if ($Model.File -eq 'ggml-small.bin') { return $text + ' (inirerekomenda para sa live)' }
+    if ([int]$Model.Rank -ge 3) { return $text + ' (mabagal para sa live sa PC na ito)' }
+    return $text
+}
+
+# 'ggml-medium.bin' -> 'Medium', 'ggml-large-v3.bin' -> 'Large-v3' (as Get-ModelCatalog names them).
+function Get-ModelPrettyName {
+    param($Model)
+    if ($null -eq $Model) { return '' }
+    $base = ([string]$Model.File) -replace '^ggml-', '' -replace '\.bin$', '' -replace '\.en$', ''
+    if (-not $base) { return '' }
+    return $base.Substring(0, 1).ToUpper() + $base.Substring(1)
+}
+
+# The Small entry to offer instead of a realtime model bigger than Small, or $null.
+function Get-SmallSuggestion {
+    param($LiveModel, $Catalog, [string]$Answer)
+    if ($null -eq $LiveModel -or [int]$LiveModel.Rank -le 2 -or $Answer -ne '') { return $null }
+    foreach ($m in @($Catalog)) { if ($m.File -eq 'ggml-small.bin') { return $m } }
+    return $null
+}
+
+# Asked once, at Record start, when the realtime model is bigger than Small and
+# Small is installed. The final model is never touched.
+function Invoke-SmallSuggestion {
+    $live = Get-SelectedModel $cmbLiveModel
+    $small = Get-SmallSuggestion -LiveModel $live -Catalog $script:ModelCatalog -Answer ([string]$script:Settings.SmallPromptAnswer)
+    if ($null -eq $small) { return }
+    $final = Get-ModelPrettyName (Get-SelectedModel $cmbFinalModel)
+    if (-not $final) { $final = Get-ModelPrettyName $live }
+    $text = '{0} ay mabagal para sa live sa PC na ito. Gamitin ang Small para sa live? ({1} pa rin sa final transcript)' -f (Get-ModelPrettyName $live), $final
+    $answer = Show-AppPrompt -Id 'small-suggest' -Text $text -Buttons @('Oo', 'Hindi')
+    if ($answer -eq 'Oo') {
+        $catalog = @($script:ModelCatalog); $catIndex = -1
+        for ($i = 0; $i -lt $catalog.Count; $i++) { if ($catalog[$i].File -eq $small.File) { $catIndex = $i; break } }
+        $pos =if ($cmbLiveModel.Tag -is [int[]]) { [Array]::IndexOf($cmbLiveModel.Tag, $catIndex) } else { $catIndex }
+        if ($pos -ge 0) { $cmbLiveModel.SelectedIndex = $pos }
+        $script:Settings.LiveModel = 'ggml-small.bin'
+        $script:Settings.SmallPromptAnswer = 'oo'
+        Export-AppSettings
+    } elseif ($answer -eq 'Hindi') {
+        $script:Settings.SmallPromptAnswer = 'hindi'
+        Export-AppSettings
+    }
+}
+
+# Every modal the app raises by itself goes through here. A preset answer in
+# $script:PromptAnswers (an array is used in order; its last answer repeats)
+# answers without showing anything. Returns the clicked button text, or $null
+# when the window was closed.
+function Show-AppPrompt {
+    param([string]$Id, [string]$Text, [string[]]$Buttons)
+    if ($null -eq $script:PromptLog) { $script:PromptLog = New-Object System.Collections.ArrayList }
+    [void]$script:PromptLog.Add($Id)
+    $answers = $script:PromptAnswers
+    if ($null -ne $answers -and $answers.ContainsKey($Id)) {
+        $preset = $answers[$Id]
+        if ($preset -is [array]) {
+            if ($preset.Count -eq 0) { return $null }
+            if ($preset.Count -gt 1) { $answers[$Id] = @($preset[1..($preset.Count - 1)]) }
+            return $preset[0]
+        }
+        return $preset
+    }
+    $dlg = New-AppPromptForm -Text $Text -Buttons $Buttons
+    try {
+        $result = $dlg.ShowDialog($form)
+        if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.Tag -is [string]) { return [string]$dlg.Tag }
+        return $null
+    } finally { $dlg.Dispose() }
+}
+
+# The prompt window, unshown: 520 logical px wide, a wrapping label whose height
+# follows the text, and the buttons in order, right-aligned under it.
+function New-AppPromptForm {
+    param([string]$Text, [string[]]$Buttons)
+    $pad = 16; $width = 520; $textWidth = $width - 2 * $pad; $buttonHeight = 30; $gap = 8
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.SuspendLayout()
+    $dlg.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
+    $dlg.AutoScaleMode = 'Dpi'
+    $dlg.Text = 'AI Transcriber Studio'
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
+    if ($FontUI) { $dlg.Font = $FontUI }
+    # Text is measured in device pixels; the bounds below are logical (96 dpi)
+    # and the form scales them at the real DPI.
+    $k = 1.0
+    $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    try { if ($g.DpiY -gt 0) { $k = $g.DpiY / 96.0 } } finally { $g.Dispose() }
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.AutoSize = $false
+    $lbl.Text = $Text
+    $dlg.Controls.Add($lbl)
+    $pref = $lbl.GetPreferredSize([System.Drawing.Size]::new([int][Math]::Floor($textWidth * $k), 0))
+    $lblHeight = [int][Math]::Ceiling($pref.Height / $k) + 4
+    # PreferredSize wraps at the label width. The height cap is not 0: a 0 height
+    # in MaximumSize clamps the label to 0 px when the form scales.
+    $lbl.MaximumSize = [System.Drawing.Size]::new($textWidth, 4096)
+    $lbl.Bounds = [System.Drawing.Rectangle]::new($pad, $pad, $textWidth, $lblHeight)
+    $top = $pad + $lblHeight + $pad
+    $made = @()
+    foreach ($label in @($Buttons)) {
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = $label
+        $b.UseVisualStyleBackColor = $true
+        $b.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $b.Add_Click({ $this.FindForm().Tag = $this.Text })
+        $dlg.Controls.Add($b)
+        $textPx = [System.Windows.Forms.TextRenderer]::MeasureText($label, $b.Font).Width
+        $b.Width = [Math]::Max(88, [int][Math]::Ceiling($textPx / $k) + 24)
+        $made += $b
+    }
+    $x = $width - $pad
+    foreach ($b in $made) { $x -= $b.Width + $gap }
+    $x += $gap
+    foreach ($b in $made) {
+        $b.Bounds = [System.Drawing.Rectangle]::new($x, $top, $b.Width, $buttonHeight)
+        $x += $b.Width + $gap
+    }
+    $dlg.ClientSize = [System.Drawing.Size]::new($width, $top + $buttonHeight + $pad)
+    if ($made.Count -gt 0) { $dlg.ActiveControl = $made[0] }
+    $dlg.ResumeLayout($false)
+    return $dlg
+}
+
 function Get-LiveDelaySeconds {
     $t = $script:liveTranscriber
     if ($null -ne $t) { try { return [double]$t.DelaySeconds } catch { return 0.0 } }
@@ -4830,7 +4991,7 @@ function Start-LiveServerAttempt {
     $script:liveEngineState = 'loading'
     $exe = Join-Path $WhisperDir 'whisper-server.exe'
     $serverArgs = Get-LiveServerArgs -ModelPath $script:liveModel.Path -VadPath (Join-Path $WhisperDir $script:LiveVadFile) `
-                                     -Port $port -Threads ([Math]::Max(1, [Math]::Min(6, [int]$script:Threads)))
+                                     -Port $port -Threads (Get-LiveServerThreads -Threads $script:Threads -Setting ([int]$script:Settings['LiveThreads']))
     try { $script:liveServer = Start-Child -FilePath $exe -Arguments $serverArgs -Redirect }
     catch { $script:liveServer = $null; $script:liveServerLog = [string]$script:liveServerLog + "`n" + $_.Exception.Message }
 }
@@ -6404,21 +6565,28 @@ function Sync-MicMonitor {
 function Update-ModelCombos {
     foreach ($c in @($cmbLiveModel, $cmbFinalModel, $cmbModel)) { $c.Items.Clear() }
     foreach ($m in $script:ModelCatalog) {
-        [void]$cmbLiveModel.Items.Add($m.Display)
         [void]$cmbFinalModel.Items.Add($m.Display)
         [void]$cmbModel.Items.Add($m.Display)
     }
+    # Live v2 5.1.1: the realtime list puts Small first; Tag maps position -> catalog
+    # index. The other two combos keep combo index = catalog index.
+    $cmbLiveModel.Tag = [int[]](Get-LiveModelOrder $script:ModelCatalog)
+    foreach ($i in $cmbLiveModel.Tag) { [void]$cmbLiveModel.Items.Add((Get-LiveModelLabel $script:ModelCatalog[$i])) }
     if ($script:ModelCatalog.Count -eq 0) { return }
 
     function Pick($combo, $savedFile, $preferRank) {
+        $best = -1
         for ($i = 0; $i -lt $script:ModelCatalog.Count; $i++) {
-            if ($script:ModelCatalog[$i].File -eq $savedFile) { $combo.SelectedIndex = $i; return }
+            if ($script:ModelCatalog[$i].File -eq $savedFile) { $best = $i; break }
         }
-        $best = 0; $bestDelta = 99
-        for ($i = 0; $i -lt $script:ModelCatalog.Count; $i++) {
-            $d = [Math]::Abs($script:ModelCatalog[$i].Rank - $preferRank)
-            if ($d -lt $bestDelta) { $bestDelta = $d; $best = $i }
+        if ($best -lt 0) {
+            $best = 0; $bestDelta = 99
+            for ($i = 0; $i -lt $script:ModelCatalog.Count; $i++) {
+                $d = [Math]::Abs($script:ModelCatalog[$i].Rank - $preferRank)
+                if ($d -lt $bestDelta) { $bestDelta = $d; $best = $i }
+            }
         }
+        if ($combo.Tag -is [int[]]) { $best = [Array]::IndexOf($combo.Tag, $best) }
         $combo.SelectedIndex = $best
     }
     # realtime wants speed (small), the final pass wants accuracy (medium)
@@ -6694,6 +6862,9 @@ $btnRecord.Add_Click({
             [void][System.Windows.Forms.MessageBox]::Show("No Whisper models (ggml-*.bin) found in:`n$WhisperDir",
                 'No models', 'OK', 'Error'); return
         }
+        # Live v2 5.1.1: asked once when the realtime model is bigger than Small.
+        # Only for the local engine (the only engine until the cloud branch exists).
+        Invoke-SmallSuggestion
 
         [AudioEngine.CoreAudio]::StopMonitor()
         $script:monitorDev = $null
