@@ -7521,7 +7521,7 @@ function Set-FinalPassFailed {
         if ($shown) { Add-Line $txtLiveFeed "Diagnostic log: $log" }
     } catch { }
     Close-FinalPassJob $Job
-    if ($null -ne $Job.Store -and -not $Job.StoreClosed) { try { $Job.Store.Finish($null, $null) } catch { } }
+    if ($null -ne $Job.Store -and -not $Job.StoreClosed) { try { $Job.Store.Finish($null, $Job.Note) } catch { } }
     Close-FinalPassStore $Job
     $Job.State = 'failed'
     if ($shown) {
@@ -7546,7 +7546,7 @@ function Step-FinalPassJobs {
         try {
             if ($job.Cancel) {
                 Close-FinalPassJob $job
-                if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $null) } catch { } }
+                if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $job.Note) } catch { } }
                 Close-FinalPassStore $job
                 $job.State = 'cancelled'
                 if (Test-FinalPassShown $job) { Set-Pill $pillLive 'CANCELLED' 'error' }
@@ -7622,7 +7622,7 @@ function Step-FinalPassJobs {
                         Add-Line $txtLiveFeed "Transcript saved: $txtPath"
                         Add-Line $txtLiveFeed ("   {0} segments, average confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
                     }
-                    if ($null -ne $job.Store) { try { $job.Store.Finish($job.FinalTranscript, $null) } catch { } }
+                    if ($null -ne $job.Store) { try { $job.Store.Finish($job.FinalTranscript, $job.Note) } catch { } }
                     $job.State = 'done'
                     Close-FinalPassJob $job
                     Close-FinalPassStore $job
@@ -7647,13 +7647,15 @@ function Confirm-CloseWithJobs {
 }
 
 # Cancels every unfinished job: kills its child, frees its files, and finishes its
-# store with a note, so status.json and MCP say there is no final transcript.
+# store with its own note (an undrained Stop's) and the close note, so status.json
+# and MCP say there is no final transcript.
 function Stop-FinalPassJobs {
     param([switch]$Closing)
-    $note = if ($Closing) { 'Hindi natapos ang final transcript dahil isinara ang app.' } else { $null }
+    $closeNote = if ($Closing) { 'Hindi natapos ang final transcript dahil isinara ang app.' } else { $null }
     foreach ($job in @(Get-ActiveFinalPassJobs)) {
         $job.Cancel = $true
         Close-FinalPassJob $job
+        $note = (@([string]$job.Note, [string]$closeNote) | Where-Object { $_ }) -join ' '
         if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $note) } catch { } }
         Close-FinalPassStore $job
         $job.State = 'cancelled'
@@ -7824,12 +7826,13 @@ $btnRecord.Add_Click({
     $script:chunkBusy = $false
     Clear-FinishedChildren
 
-    # Whatever the drain did not reach is covered by the final pass; say so in transcript.md.
+    # Whatever the drain did not reach is covered by the final pass. The note is only
+    # shown here: the store stays unfinished (status.json finished=false, heartbeat on)
+    # until the job ends, and the job writes the note into transcript.md then.
     $note = ''
     if ($null -ne $script:liveStore -and -not $liveDrained) {
         try {
             $note = Get-LiveEndNote $script:liveStore
-            $script:liveStore.Finish($null, $note)
             Add-Line $txtLiveFeed $note
         } catch { }
     }
@@ -7845,7 +7848,7 @@ $btnRecord.Add_Click({
         $feedTimer.Stop()
         if ($null -ne $script:liveStore) {
             try { Update-LiveFeed -Force } catch { }
-            try { $script:liveStore.Finish($null, $(if ($note) { $null } else { Get-LiveEndNote $script:liveStore })) } catch { }
+            try { $script:liveStore.Finish($null, $(if ($note) { $note } else { Get-LiveEndNote $script:liveStore })) } catch { }
             try { Update-LiveFeed -Force } catch { }
             try { $script:liveStore.Dispose() } catch { }
         }

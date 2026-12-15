@@ -524,9 +524,9 @@ function New-JobStore([string]$Master){
  $info.StartLocal=$script:jobStart;$info.Model='Small';$info.LanguageLabel='Taglish';$info.Engine='server';$info.MasterWav=$Master;$info.FinalTranscript=''
  return (New-Object AudioEngine.LiveStore((Get-JobSessionDir $Master),$info,[string]$script:LivePointerPath))
 }
-function New-TestJob($Store,[string]$Master,$Model,[string]$Duration='00:00:11',[string]$Vocabulary=''){
+function New-TestJob($Store,[string]$Master,$Model,[string]$Duration='00:00:11',[string]$Vocabulary='',[string]$Note=''){
  return (New-FinalPassJob -Store $Store -MasterWav $Master -SessionDir (Get-JobSessionDir $Master) -Model $Model -Language 'taglish' -LiveLabel 'Taglish' `
-  -Vocabulary $Vocabulary -Duration $Duration -StartLocal $script:jobStart -Note '')
+  -Vocabulary $Vocabulary -Duration $Duration -StartLocal $script:jobStart -Note $Note)
 }
 function Read-JobStatus([string]$Master){Get-Content -LiteralPath (Join-Path (Get-JobSessionDir $Master) 'status.json') -Raw -Encoding UTF8|ConvertFrom-Json}
 function Test-StoreDisposed($Store){[bool]$Store.GetType().GetField('_disposed',[Reflection.BindingFlags]'NonPublic,Instance').GetValue($Store)}
@@ -633,6 +633,54 @@ Check 'closing with a running job asks and cancels on Isara' {
   Require (Test-StoreDisposed $store) 'store not disposed'
   Require (-not $script:finalPassActive) 'still active'
  }finally{Reset-Prompts;$store.Dispose()}
+}
+
+Check 'an undrained Stop leaves the store unfinished; the job writes its note' {
+ $stop=$source.IndexOf('# ---------------- stop ----------------');$cancel=$source.IndexOf('if ($script:cancelRequested) {',$stop)
+ Require ($stop -gt 0 -and $cancel -gt $stop) 'stop marker or cancel branch not found'
+ $sync=$source.Substring($stop,$cancel-$stop)
+ Require ($sync.Contains('Get-LiveEndNote') -and -not $sync.Contains('.Finish(')) 'the Stop part finishes the store before the final pass job runs'
+ $cb=$source.Substring($cancel,$source.IndexOf('New-FinalPassJob',$cancel)-$cancel)
+ Require ($cb -match '\.Finish\(\$null, \$\(if \(\$note\) \{ \$note \}') 'the cancel-at-Stop branch does not write the undrained note'
+ $note='Natapos ang live transcript sa 09:31:00; nasa final transcript ang kabuuan.';$close='Hindi natapos ang final transcript dahil isinara ang app.'
+ $stores=@()
+ try{
+  foreach($end in @('done','failed','cancel','close')){
+   . $script:jobStubs;Reset-FinalJobs
+   if($end -eq 'close'){$script:jobWhisperExitAfter=0}
+   $master=New-JobMaster ('note'+$end);$store=New-JobStore $master;$stores+=$store
+   $store.UpdateStatus(0.0,'',$false)   # what Stop's Update-LiveFeed -Force does
+   $job=New-TestJob $store $master $(if($end -eq 'failed'){$null}else{$model}) -Note $note
+   Add-FinalPassJob $job
+   $md=Join-Path (Get-JobSessionDir $master) 'transcript.md'
+   $readMd={$fs=New-Object IO.FileStream($md,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete');try{(New-Object IO.StreamReader($fs,[Text.Encoding]::UTF8)).ReadToEnd()}finally{$fs.Dispose()}}
+   if($end -ne 'failed'){
+    Step-JobUntil $job @('transcribing')
+    Require ($job.State -eq 'transcribing') "${end}: state $($job.State)"
+    $st=Read-JobStatus $master
+    Require ($st.finished -eq $false) "${end}: status finished=$($st.finished) while the job runs"
+    Require (-not (& $readMd).Contains($note)) "${end}: note written before the job ended"
+   }
+   switch($end){
+    'done'{Step-JobUntil $job @('done','failed')}
+    'failed'{Step-JobUntil $job @('done','failed')}
+    'cancel'{$job.Cancel=$true;Step-FinalPassJobs}
+    'close'{Stop-FinalPassJobs -Closing}
+   }
+   $want=@{done='done';failed='failed';cancel='cancelled';close='cancelled'}[$end]
+   Require ($job.State -eq $want) "${end}: state $($job.State) $($job.Error)"
+   $text=& $readMd
+   Require (([regex]::Matches($text,[regex]::Escape($note))).Count -eq 1) "${end}: note not written once [$text]"
+   $st=Read-JobStatus $master
+   Require ($st.finished -eq $true) "${end}: status not finished"
+   switch($end){
+    'done'{Require ($text.Contains($note+"`nFinal transcript: "+$job.FinalTranscript)) "done: note and final transcript line [$text]";Require ($st.finalTranscript -eq $job.FinalTranscript) 'done: status finalTranscript'}
+    'close'{Require ($text.Contains($note+' '+$close)) "close: both notes [$text]";Require ($st.finalTranscript -eq '') 'close: status finalTranscript'}
+    default{Require ($st.finalTranscript -eq '') "${end}: status finalTranscript"}
+   }
+   Require (Test-StoreDisposed $store) "${end}: store not disposed"
+  }
+ }finally{foreach($s in $stores){$s.Dispose()}}
 }
 
 Check 'Huwag isara keeps the app and the job' {
