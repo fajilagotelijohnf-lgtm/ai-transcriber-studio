@@ -6325,6 +6325,13 @@ function Complete-ScreenMux {
     Remove-ScreenJob $Job
 }
 
+# Spec 5.7: live has the CPU to itself and the transcript comes first, so a mux
+# waits while a Stop runs, while the next recording runs and while any final pass
+# job is unfinished (the save of a meeting already waits for its mux).
+function Test-ScreenMuxAllowed {
+    return [bool](-not $script:finalizing -and -not $script:recordingSessionActive -and -not $script:finalPassActive)
+}
+
 # $screenTimer tick (250 ms): only polls and launches, never waits.
 function Step-ScreenJobs {
     $p = $script:screenProbe
@@ -6368,8 +6375,8 @@ function Step-ScreenJobs {
             } elseif (-not $job.Killed) { Step-ScreenKeepalive $job 0.5 }
             elseif ($job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 8) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
         } elseif ($job.State -eq 'waitmux') {
-            # Never compete with the final pass: the transcript comes first.
-            if (-not $script:finalizing) { Start-ScreenMux $job }
+            # Never compete with a Stop, the next recording or a final pass job.
+            if (Test-ScreenMuxAllowed) { Start-ScreenMux $job }
         } elseif ($job.State -eq 'muxing') {
             if ($job.Mux.HasExited) { Complete-ScreenMux $job }
         }
@@ -7494,6 +7501,7 @@ function Receive-FinalPassRunner {
 function Close-FinalPassJob {
     param($Job)
     if ($null -ne $Job.Runner) { try { $Job.Runner.Kill(); $Job.Runner.WaitForExit(2000) } catch { } }
+    $Job.Paused = $false
     try { Close-OutputJob $Job.OutputJob } catch { }
     $Job.OutputJob = $null
     foreach ($p in @($Job.TempWav, ($Job.TempWav + '.gain.wav'))) {
@@ -7531,7 +7539,7 @@ function Set-FinalPassFailed {
 }
 
 # $finalPassTimer tick. Only the queue head runs, and nothing new starts while a
-# recording or its Stop runs, or while launches are held (File tab, Task 10).
+# recording or its Stop runs, or while launches are held (a recording or a File tab run).
 function Step-FinalPassJobs {
     if ($script:finalPassStepping) { return }
     $script:finalPassStepping = $true
@@ -7664,9 +7672,32 @@ function Stop-FinalPassJobs {
     $script:finalPassActive = $false
 }
 
-# Launch hold for a File tab run. Task 10 adds the real suspend and resume.
-function Suspend-FinalPassJobs { $script:finalPassHold = $true }
-function Resume-FinalPassJobs { $script:finalPassHold = $false }
+# Spec 5.7: a new recording (or a File tab run) gets the CPU to itself. Nothing new
+# launches while the hold is set, and the queue head's running child (ffmpeg or
+# whisper-cli) is frozen; it stays in the kill-on-close job, so a close still ends it.
+function Suspend-FinalPassJobs {
+    $script:finalPassHold = $true
+    $head = @(Get-ActiveFinalPassJobs) | Select-Object -First 1
+    if ($null -eq $head) { return }
+    if ($null -ne $head.Runner) { try { [void]$head.Runner.Suspend() } catch { } }
+    $head.Paused = $true
+}
+
+# Undoes Suspend-FinalPassJobs. Does nothing when nothing is paused.
+function Resume-FinalPassJobs {
+    $script:finalPassHold = $false
+    foreach ($job in @($script:finalJobs)) {
+        if ($null -eq $job -or -not $job.Paused) { continue }
+        if ($null -ne $job.Runner) { try { [void]$job.Runner.Resume() } catch { } }
+        $job.Paused = $false
+    }
+}
+
+# The stop part's finally (and the start part's error returns): the recording's own
+# live drain is over, so the paused final pass goes on. Safe to call more than once.
+function Exit-RecordStop {
+    try { Resume-FinalPassJobs } catch { }
+}
 
 # ==============================================================================
 #  RECORD BUTTON
@@ -7704,10 +7735,14 @@ $btnRecord.Add_Click({
         $sysId = if ($chkSys.Checked -and $cmbOutputDev.SelectedItem) { $cmbOutputDev.SelectedItem.Id } else { '' }
         $micId = if ($chkMic.Checked -and $cmbInputDev.SelectedItem)  { $cmbInputDev.SelectedItem.Id }  else { '' }
 
+        # Spec 5.7: an earlier meeting's final pass is frozen until this recording's
+        # Stop has drained; every error return below lets it go on again.
+        Suspend-FinalPassJobs
         try {
             [AudioEngine.CoreAudio]::StartRecording($sysId, $micId, [bool]$chkSys.Checked, [bool]$chkMic.Checked,
                                                     1.0, 1.0, $script:masterWav)
         } catch {
+            Exit-RecordStop
             [void][System.Windows.Forms.MessageBox]::Show("Could not start recording:`n$($_.Exception.Message)",
                 'Recording failed', 'OK', 'Error'); return
         }
@@ -7717,6 +7752,7 @@ $btnRecord.Add_Click({
         if ($err) {
             Add-Line $txtLiveFeed "[warning] $err"
             if (-not [AudioEngine.CoreAudio]::IsRecording -or -not [AudioEngine.CoreAudio]::StreamInfo) {
+                Exit-RecordStop
                 [AudioEngine.CoreAudio]::StopRecording()
                 [void][System.Windows.Forms.MessageBox]::Show("Could not open any audio device.`n`n$err",
                     'Recording failed', 'OK', 'Error')
@@ -7878,6 +7914,7 @@ $btnRecord.Add_Click({
     Remove-Item -LiteralPath $script:chunkWav -Force -ErrorAction SilentlyContinue
     Sync-MicMonitor
     } finally {
+        Exit-RecordStop   # after the drain and the queued job; also when anything above threw
         $script:finalizing=$false
         if ($script:closeAfterCancel) { $script:closeAfterCancel = $false; $form.Close() }
     }

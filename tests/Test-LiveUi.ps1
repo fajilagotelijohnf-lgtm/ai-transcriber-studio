@@ -86,7 +86,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
  'Test-FinalPassShown','Start-FinalPassRunner','Start-FinalPassWhisper','Receive-FinalPassRunner','Set-FinalPassFailed','Close-FinalPassJob','Close-FinalPassStore',
- 'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs')
+ 'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs','Exit-RecordStop')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -483,8 +483,12 @@ $finalPassTimer=$null
 $script:jobJson='{"result":{"language":"tl"},"transcription":[{"timestamps":{"from":"00:00:01,000","to":"00:00:03,000"},"text":" kumusta po"},{"timestamps":{"from":"00:00:04,000","to":"00:00:06,000"},"text":" salamat"}]}'
 $script:jobStart=[datetime]'2026-12-15T09:30:00'
 function New-PollRunner([int]$ExitAfter,[string]$Err=''){
- $r=[pscustomobject]@{Polls=0;ExitAfter=$ExitAfter;Killed=$false;Disposed=$false;ExitCode=0;Err=$Err;Id=-1}
- $r|Add-Member ScriptProperty HasExited {if($this.Killed){return $true};if($this.ExitAfter -le 0){return $false};$this.Polls++;return ($this.Polls -ge $this.ExitAfter)}
+ $r=[pscustomobject]@{Polls=0;ExitAfter=$ExitAfter;Killed=$false;Disposed=$false;ExitCode=0;Err=$Err;Id=-1;Seen=0;Suspended=$false;SuspendCalls=0;ResumeCalls=0}
+ # A suspended child never exits; Seen counts every poll.
+ $r|Add-Member ScriptProperty HasExited {$this.Seen++;if($this.Killed){return $true};if($this.Suspended -or $this.ExitAfter -le 0){return $false};$this.Polls++;return ($this.Polls -ge $this.ExitAfter)}
+ $r|Add-Member ScriptMethod Suspend {$this.SuspendCalls++;$this.Suspended=$true;return $true}
+ $r|Add-Member ScriptMethod Resume {$this.ResumeCalls++;$was=$this.Suspended;$this.Suspended=$false;return $was}
+ $r|Add-Member ScriptProperty IsSuspended {return ($this.Suspended -and -not $this.Killed)}
  $r|Add-Member ScriptMethod Kill {$this.Killed=$true}
  $r|Add-Member ScriptMethod WaitForExit {param($ms)}
  $r|Add-Member ScriptMethod Dispose {$this.Disposed=$true}
@@ -753,6 +757,160 @@ Check 'the FormClosing order' {
  $sp=$file.IndexOf('Suspend-FinalPassJobs');$fy=$file.LastIndexOf('finally');$rs=$file.IndexOf('Resume-FinalPassJobs')
  Require ($sp -gt 0 -and $fy -gt $sp -and $rs -gt $fy) 'File tab does not hold final pass launches for its run'
  Require ($source -match 'modelRefreshPending -and [^\r\n]*-not \$script:finalPassActive') 'model refresh does not wait for final pass jobs'
+}
+
+# Back-to-back recordings (spec 5.7): the running final pass is suspended at Record
+# and resumed when the next Stop's drain is over; jobs run oldest first.
+Check 'second recording suspends the running final pass and resumes it after its own drain' {
+ $h=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$h)
+ Require ($h -gt 0 -and $stop -gt $h) 'record handler or stop marker not found'
+ $startPart=$source.Substring($h,$stop-$h)
+ $sp=$startPart.IndexOf('Suspend-FinalPassJobs');$sr=$startPart.IndexOf('StartRecording(')
+ Require ($sp -gt 0 -and $sp -lt $sr) "start part: Suspend-FinalPassJobs $sp, StartRecording( $sr"
+ # Ruling 1: every early return after the suspend goes through Exit-RecordStop.
+ $act=$startPart.IndexOf('$script:recordingSessionActive = $true');Require ($act -gt $sr) 'recording flag not found after StartRecording('
+ $errs=$startPart.Substring($sp,$act-$sp)
+ $nr=([regex]::Matches($errs,'\breturn\b')).Count;$ne=([regex]::Matches($errs,'Exit-RecordStop')).Count
+ Require ($nr -ge 2 -and $ne -eq $nr) "start error branches: $nr returns, $ne Exit-RecordStop"
+ $end=$source.IndexOf('#  FILE TRANSCRIPTION',$stop);$stopPart=$source.Substring($stop,$end-$stop)
+ $dr=$stopPart.IndexOf('Stop-LiveEngine -DrainMs 10000');$aq=$stopPart.IndexOf('Add-FinalPassJob');$ex=$stopPart.IndexOf('Exit-RecordStop')
+ Require ($dr -gt 0 -and $aq -gt $dr -and $ex -gt $aq) "stop part: drain $dr, queue $aq, Exit-RecordStop $ex"
+ Require ($stopPart -match 'finally\s*\{\s*Exit-RecordStop') 'Exit-RecordStop is not the start of the stop part finally block'
+ . $script:jobStubs;Reset-FinalJobs;$script:jobWhisperExitAfter=0
+ $master=New-JobMaster 'pauseA';$store=New-JobStore $master
+ try{
+  $job=New-TestJob $store $master $model;Add-FinalPassJob $job
+  Step-JobUntil $job @('transcribing')
+  Require ($job.State -eq 'transcribing' -and $null -ne $job.Runner) "state $($job.State)"
+  $r=$job.Runner;$starts=$script:jobStarts.Count
+  Suspend-FinalPassJobs
+  Require ($r.SuspendCalls -eq 1 -and $job.Paused -eq $true -and $script:finalPassHold) "suspend calls $($r.SuspendCalls), paused $($job.Paused), hold $($script:finalPassHold)"
+  $script:recordingSessionActive=$true
+  $r.ExitAfter=1   # it would exit at its next poll if it were running
+  1..5|ForEach-Object{Step-FinalPassJobs}
+  Require ($script:jobStarts.Count -eq $starts) ('a process started while recording: '+(($script:jobStarts|ForEach-Object{$_.File}) -join ','))
+  Require ($job.State -eq 'transcribing' -and [object]::ReferenceEquals($job.Runner,$r) -and $job.Paused) "the job moved while recording: $($job.State)"
+  # B's Stop: capture ends, the drain runs, then the stop part's finally.
+  $script:recordingSessionActive=$false
+  Resume-FinalPassJobs
+  Require ($r.ResumeCalls -eq 1 -and $job.Paused -eq $false -and -not $script:finalPassHold) "resume calls $($r.ResumeCalls), paused $($job.Paused)"
+  Step-JobUntil $job @('done','failed')
+  Require ($job.State -eq 'done') "state after resume $($job.State) $($job.Error)"
+  Require ($r.ResumeCalls -eq 1 -and $r.SuspendCalls -eq 1) "calls suspend $($r.SuspendCalls) resume $($r.ResumeCalls)"
+ }finally{Stop-FinalPassJobs;$store.Dispose();$script:recordingSessionActive=$false;$script:finalPassHold=$false}
+}
+
+Check 'a throw in the stop part still resumes the paused job' {
+ . $script:jobStubs;Reset-FinalJobs;$script:jobWhisperExitAfter=0
+ $master=New-JobMaster 'throwA';$store=New-JobStore $master
+ try{
+  $job=New-TestJob $store $master $model;Add-FinalPassJob $job
+  Step-JobUntil $job @('transcribing')
+  $r=$job.Runner;Require ($null -ne $r) 'no runner'
+  Suspend-FinalPassJobs
+  Require ($job.Paused -and $r.IsSuspended) 'not suspended'
+  try{throw 'stop failed'}catch{}finally{Exit-RecordStop}
+  Require ($job.Paused -eq $false -and $r.ResumeCalls -eq 1 -and -not $r.IsSuspended -and -not $script:finalPassHold) "paused $($job.Paused), resume calls $($r.ResumeCalls)"
+  $seen=$r.Seen;Step-FinalPassJobs
+  Require ($r.Seen -gt $seen) 'the next tick did not poll the job again'
+  Exit-RecordStop
+  Require ($r.ResumeCalls -eq 1) "a second Exit-RecordStop resumed again: $($r.ResumeCalls)"
+ }finally{Stop-FinalPassJobs;$store.Dispose();$script:finalPassHold=$false}
+}
+
+Check 'two sessions back to back finish oldest first with correct files and status' {
+ . $script:jobStubs;Reset-FinalJobs
+ $savedPtr=$script:LivePointerPath
+ $script:LivePointerPath=Join-Path $fixture ('b2b-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'\current-session.json')
+ $script:finishOrder=New-Object Collections.ArrayList
+ $finish=[AudioEngine.LiveStore].GetMethod('Finish',[Type[]]@([string],[string]))
+ $stores=@()
+ try{
+  $masterA=New-JobMaster 'A';$storeA=New-JobStore $masterA;$stores+=$storeA
+  $jobA=New-TestJob $storeA $masterA $model;Add-FinalPassJob $jobA
+  Step-JobUntil $jobA @('transcribing')
+  Require ($jobA.State -eq 'transcribing') "A state $($jobA.State)"
+  # B's Record: A is suspended, then B's capture and store start.
+  Suspend-FinalPassJobs;$script:recordingSessionActive=$true
+  $masterB=New-JobMaster 'B';$storeB=New-JobStore $masterB;$stores+=$storeB
+  foreach($p in @(@($storeA,'A'),@($storeB,'B'))){
+   $p[0]|Add-Member NoteProperty TestLabel $p[1] -Force
+   $p[0]|Add-Member NoteProperty TestFinish $finish -Force
+   $p[0]|Add-Member ScriptMethod Finish {param($path,$note)[void]$script:finishOrder.Add($this.TestLabel);[void]$this.TestFinish.Invoke($this.PSObject.BaseObject,[object[]]@($path,$note))} -Force
+  }
+  1..3|ForEach-Object{Step-FinalPassJobs}
+  Require ($jobA.State -eq 'transcribing' -and $jobA.Paused) "A moved while B recorded: $($jobA.State)"
+  # B's Stop: B's job is appended, then the finally resumes A.
+  $script:recordingSessionActive=$false
+  $jobB=New-TestJob $storeB $masterB $model;Add-FinalPassJob $jobB
+  Exit-RecordStop
+  for($i=0;$i -lt 80 -and @(Get-ActiveFinalPassJobs).Count -gt 0;$i++){Step-FinalPassJobs}
+  Require ($jobA.State -eq 'done' -and $jobB.State -eq 'done') "states A=$($jobA.State) $($jobA.Error) B=$($jobB.State) $($jobB.Error)"
+  Require (($script:finishOrder -join ',') -eq 'A,B') ('finish order '+($script:finishOrder -join ','))
+  foreach($c in @(@($jobA,$masterA),@($jobB,$masterB))){
+   $j=$c[0];$m=$c[1]
+   $txt=[IO.Path]::Combine([IO.Path]::GetDirectoryName($m),[IO.Path]::GetFileNameWithoutExtension($m)+'_Transcript.txt')
+   Require ($j.FinalTranscript -eq $txt -and (Test-Path -LiteralPath $txt)) "transcript [$($j.FinalTranscript)] expected [$txt]"
+   Require ([IO.File]::ReadAllText($txt).Contains("Master audio  : $m")) "transcript of $m names another master"
+   $st=Read-JobStatus $m
+   Require ($st.finished -eq $true -and $st.finalTranscript -eq $txt) "status of ${m}: finished=$($st.finished) final=$($st.finalTranscript)"
+  }
+  $dirB=Get-JobSessionDir $masterB
+  Require ([AudioEngine.LiveStore]::PointerNames($script:LivePointerPath,$dirB)) 'the pointer does not name B'
+  $ptr=[IO.File]::ReadAllText($script:LivePointerPath)|ConvertFrom-Json
+  Require ($ptr.sessionDir -eq $dirB) "pointer [$($ptr.sessionDir)]"
+ }finally{$script:LivePointerPath=$savedPtr;Stop-FinalPassJobs;foreach($s in $stores){$s.Dispose()}}
+}
+
+# The Task 8 tick counter, built into this fixture (Test-LiveEngine deletes its own).
+$ticker=Join-Path $fixture 'ticker.exe'
+Add-Type -OutputType ConsoleApplication -OutputAssembly $ticker -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+public static class TickerMain
+{
+    public static void Main(string[] args)
+    {
+        long n = 0;
+        while (true)
+        {
+            n++;
+            byte[] b = Encoding.ASCII.GetBytes(n.ToString());
+            try
+            {
+                using (FileStream fs = new FileStream(args[0], FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                    fs.Write(b, 0, b.Length);
+            }
+            catch (IOException) { }
+            Thread.Sleep(50);
+        }
+    }
+}
+'@
+
+Check 'close with a paused job ends the processes and finishes status' {
+ Reset-FinalJobs
+ $master=New-JobMaster 'closepaused';$store=New-JobStore $master
+ $r=New-Object AudioEngine.ProcRunner
+ try{
+  if(-not $r.Start($ticker,('"'+(Join-Path $fixture 'ticks-close.txt')+'"'),$fixture,$true)){throw $r.Error}
+  $procId=$r.Id;Require ($procId -gt 0) 'ticker did not start'
+  $job=New-TestJob $store $master $model;Add-FinalPassJob $job
+  $job.State='transcribing';$job.Runner=$r   # the whisper-cli of a running final pass
+  Suspend-FinalPassJobs
+  Require ($r.IsSuspended -and $job.Paused) "suspended $($r.IsSuspended), paused $($job.Paused)"
+  Stop-FinalPassJobs -Closing
+  $gone=$false;$sw=[Diagnostics.Stopwatch]::StartNew()
+  while(-not $gone -and $sw.ElapsedMilliseconds -lt 2000){
+   try{$p=[Diagnostics.Process]::GetProcessById($procId);$done=$p.HasExited;$p.Dispose();if($done){$gone=$true}else{Start-Sleep -Milliseconds 50}}catch{$gone=$true}
+  }
+  Require $gone 'the suspended process was still running 2 s after the close'
+  Require ($job.State -eq 'cancelled') "state $($job.State)"
+  $st=Read-JobStatus $master
+  Require ($st.finished -eq $true -and $st.finalTranscript -eq '') "status finished=$($st.finished) final=[$($st.finalTranscript)]"
+ }finally{try{$r.Kill();$r.WaitForExit(2000);$r.Dispose()}catch{};$store.Dispose();$script:finalPassHold=$false}
 }
 $form.Dispose()
 Check 'language selector offers Taglish, Tagalog, English, Auto with Taglish default' {

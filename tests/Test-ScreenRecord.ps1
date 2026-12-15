@@ -91,6 +91,7 @@ $chkScreenRec = New-Object System.Windows.Forms.CheckBox
 $screenTimer = New-Object System.Windows.Forms.Timer
 $script:finalizing = $false
 $script:recordingSessionActive = $false
+$script:finalPassActive = $false   # final pass jobs live outside this section
 . ([scriptblock]::Create($funcText))
 
 function Step-Until([scriptblock]$Done, [double]$Seconds, [string]$What) {
@@ -319,7 +320,16 @@ try {
         Require ($job.ExitCode -eq 0) ('ffmpeg exit after q: ' + $job.ExitCode)
         1..5 | ForEach-Object { Step-ScreenJobs; Start-Sleep -Milliseconds 50 }
         Require ($job.State -eq 'waitmux') 'mux must wait for the final transcript'
-        $script:finalizing = $false
+        # Spec 5.7: the mux also waits while the next recording runs or any final pass job runs.
+        foreach ($flag in @('finalizing', 'recordingSessionActive', 'finalPassActive')) {
+            $script:finalizing = $false; $script:recordingSessionActive = $false; $script:finalPassActive = $false
+            Set-Variable -Scope Script -Name $flag -Value $true
+            1..5 | ForEach-Object { Step-ScreenJobs; Start-Sleep -Milliseconds 50 }
+            Require ($job.State -eq 'waitmux') ('mux started while ' + $flag + ' was true')
+            Require (-not (Test-ScreenMuxAllowed)) ('Test-ScreenMuxAllowed true while ' + $flag + ' was true')
+        }
+        $script:finalizing = $false; $script:recordingSessionActive = $false; $script:finalPassActive = $false
+        Require (Test-ScreenMuxAllowed) 'Test-ScreenMuxAllowed false with all three flags false'
         Step-Until { $script:screenJobs.Count -eq 0 } 60 'mux to finish'
         $mp4 = Join-Path $fixture 'Recording_ui.mp4'
         Require ([IO.File]::Exists($mp4)) ('no mp4; feed: ' + ($script:feed -join ' | '))
