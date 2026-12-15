@@ -87,7 +87,11 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
  'Test-FinalPassShown','Start-FinalPassRunner','Start-FinalPassWhisper','Receive-FinalPassRunner','Set-FinalPassFailed','Close-FinalPassJob','Close-FinalPassStore',
  'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs','Exit-RecordStop',
- 'Get-SessionMasterWav','Update-TranscriptHeaderPaths')
+ 'Get-SessionMasterWav','Update-TranscriptHeaderPaths',
+ 'New-DoneSession','New-DoneEntry','Get-DoneDefaultName','Get-DoneDefaultFolder','Get-DoneTranscriptPath','Get-DoneFileList','Get-DoneMoveItems',
+ 'Get-DoneStateText','Get-DoneProgressText','Get-DoneTitleText','Save-DoneEntryFields','Update-DonePanel','Show-DoneEntry','Hide-DonePanel','Set-DonePanel',
+ 'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
+ 'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -645,7 +649,12 @@ Check 'an undrained Stop leaves the store unfinished; the job writes its note' {
  Require ($stop -gt 0 -and $cancel -gt $stop) 'stop marker or cancel branch not found'
  $sync=$source.Substring($stop,$cancel-$stop)
  Require ($sync.Contains('Get-LiveEndNote') -and -not $sync.Contains('.Finish(')) 'the Stop part finishes the store before the final pass job runs'
- $cb=$source.Substring($cancel,$source.IndexOf('New-FinalPassJob',$cancel)-$cancel)
+ # The cancel-at-Stop body lives in Complete-CancelledStop (Task 13 calls it from a test).
+ $branch=$source.Substring($cancel,$source.IndexOf('New-FinalPassJob',$cancel)-$cancel)
+ Require ($branch.Contains('Complete-CancelledStop -Note $note')) 'the cancel-at-Stop branch does not call Complete-CancelledStop'
+ $cbNode=$functions|Where-Object Name -eq 'Complete-CancelledStop'|Select-Object -First 1
+ Require ($null -ne $cbNode) 'Complete-CancelledStop not found'
+ $cb=$cbNode.Extent.Text
  Require ($cb -match '\.Finish\(\$null, \$\(if \(\$note\) \{ \$note \}') 'the cancel-at-Stop branch does not write the undrained note'
  $note='Natapos ang live transcript sa 09:31:00; nasa final transcript ang kabuuan.';$close='Hindi natapos ang final transcript dahil isinara ang app.'
  $stores=@()
@@ -1846,8 +1855,371 @@ Check 'transcript header follows the moved wav' {
  Require (-not (Update-TranscriptHeaderPaths -Path $p -OldWav $oldWav -NewWav $newWav)) 'second call returned true'
  Require (@(Get-ChildItem -LiteralPath $fixture -Filter '*Meeting H - Transcript.txt*.tmp').Count -eq 0) 'temp file left behind'
 }
+
+# ---- Task 13: the Tapos na panel, the save flow and the finished-meetings list (spec 5.5) ----
+$ell=[string][char]0x2026;$tick=[string][char]0x2713;$dash=[string][char]0x2014;$tail=' Walang nailipat; nasa dating lugar pa ang lahat ng file.'
+# Panel and chip stand-ins. Visible on a real control reads false while its form is hidden, so the
+# panel and the chip (whose Visible the code under test sets) are plain objects.
+$pnlDone=[pscustomobject]@{Visible=$false}
+$btnDoneList=[pscustomobject]@{Text='';Visible=$false}
+$mnuDoneList=New-Object Windows.Forms.ContextMenuStrip
+$lblDoneTitle=New-Object Windows.Forms.Label;$lblDoneProgress=New-Object Windows.Forms.Label;$lblDoneCost=New-Object Windows.Forms.Label;$lblDoneFiles=New-Object Windows.Forms.Label
+$txtDoneName=New-Object Windows.Forms.TextBox;$txtDoneFolder=New-Object Windows.Forms.TextBox;$txtDoneFolder.ReadOnly=$true
+$btnDoneBrowse=New-Object Windows.Forms.Button;$btnDoneSave=New-Object Windows.Forms.Button;$btnDoneOpen=New-Object Windows.Forms.Button;$btnDoneNew=New-Object Windows.Forms.Button
+$feedTimer=New-Object Windows.Forms.Timer
+# The shared form was disposed above (with the feed in it); the Task 13 tests get a live feed of their own.
+$doneForm=New-Object Windows.Forms.Form
+$txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$txtLiveFeed.DetectUrls=$false;$doneForm.Controls.Add($txtLiveFeed);$null=$txtLiveFeed.Handle
+function Update-AppLayout{}   # shell-range layout; Test-Layout checks the chip
+$AppDataDir=Join-Path $fixture 'appdata';[void][IO.Directory]::CreateDirectory($AppDataDir)   # pending-save.json goes here, never to %APPDATA%
+$script:pendingPath=Join-Path $AppDataDir 'pending-save.json'
+function Reset-Done{
+ $script:doneEntries=New-Object Collections.ArrayList;$script:doneSeq=0;$script:doneShown=$null;$script:doneMoving=$null
+ $script:doneListOn=$false;$script:doneSig='';$script:donePanelOn=$false;$script:doneStepping=$false
+ $pnlDone.Visible=$false;$btnDoneList.Visible=$false;$btnDoneList.Text='';$mnuDoneList.Items.Clear();$txtDoneName.Text='';$txtDoneFolder.Text=''
+ $script:screenJobs.Clear();$script:recordingSessionActive=$false;$script:finalizing=$false
+ $script:Settings.SaveFolder=Join-Path $fixture 'save-default';[void][IO.Directory]::CreateDirectory($script:Settings.SaveFolder);$script:Settings.LastSaveFolder=''
+ if([IO.File]::Exists($script:pendingPath)){[IO.File]::Delete($script:pendingPath)}
+}
+function New-SaveFolder{$d=Join-Path $fixture ('save-'+[guid]::NewGuid().ToString('N').Substring(0,8));[void][IO.Directory]::CreateDirectory($d);$d}
+function New-StubJob([string]$State='done',[int]$Progress=0,[bool]$Paused=$false){@{Id=0;State=$State;Progress=$Progress;Paused=$Paused;Store=$null;ScreenJob=$null;FinalTranscript=$null;MasterWav='';SessionDir=''}}
+# A stopped session on disk: master WAV, a real live store (finished and disposed unless -Open),
+# the final transcript with its v1 header, whisper's .json, and the session record.
+function New-DoneFixture([string]$Tag,[switch]$Open){
+ $d=Join-Path $fixture ('done-'+$Tag+'-'+[guid]::NewGuid().ToString('N').Substring(0,6));[void][IO.Directory]::CreateDirectory($d)
+ $m=Join-Path $d ('Recording_'+$Tag+'.wav');[IO.File]::WriteAllBytes($m,[byte[]](1..64))
+ $live=Join-Path $d ('Recording_'+$Tag+'_live')
+ $info=New-Object AudioEngine.LiveSessionInfo;$info.StartLocal=[datetime]'2026-12-15 10:15:30';$info.Model='Small';$info.LanguageLabel='Taglish';$info.Engine='server';$info.MasterWav=$m;$info.FinalTranscript=''
+ $store=New-Object AudioEngine.LiveStore($live,$info,[string]$script:LivePointerPath)
+ $txt=Join-Path $d ('Recording_'+$Tag+'_Transcript.txt')
+ [IO.File]::WriteAllLines($txt,@(('='*78),'LIVE SESSION TRANSCRIPT',('='*78),"Master audio  : $m",('='*78),'','[00:00:01] kumusta po'),(New-Object Text.UTF8Encoding($true)))
+ [IO.File]::WriteAllText((Join-Path $d ('Recording_'+$Tag+'.json')),'{}')
+ if(-not $Open){$store.Finish($txt,'');$store.Dispose()}
+ $s=New-DoneSession -SessionDir $live -MasterWav $m -StartLocal $info.StartLocal -Duration '00:42:10' -Store $store -LatestSnapshot ''
+ return @{Dir=$d;Master=$m;Live=$live;Txt=$txt;Store=$store;Session=$s}
+}
+function Step-DoneUntil($Entry,[int]$Max=400){for($i=0;$i -lt $Max -and @('saved','error') -notcontains $Entry.State;$i++){Step-DoneSaves;if($Entry.State -eq 'moving'){Start-Sleep -Milliseconds 10}}}
+function Read-Pending{Get-Content -LiteralPath $script:pendingPath -Raw -Encoding UTF8|ConvertFrom-Json}
+function Read-StatusAt([string]$Dir){Get-Content -LiteralPath (Join-Path $Dir 'status.json') -Raw -Encoding UTF8|ConvertFrom-Json}
+
+Check 'default name and folder' {
+ Reset-Done
+ $n=Get-DoneDefaultName ([datetime]'2026-12-15 10:15:30')
+ Require ($n -ceq 'Meeting 2026-12-15 10-15') "name [$n]"
+ $script:Settings.LastSaveFolder=''
+ Require ((Get-DoneDefaultFolder) -eq $script:Settings.SaveFolder) 'empty LastSaveFolder did not give SaveFolder'
+ $last=New-SaveFolder;$script:Settings.LastSaveFolder=$last
+ Require ((Get-DoneDefaultFolder) -eq $last) 'an existing LastSaveFolder was not used'
+ $script:Settings.LastSaveFolder=Join-Path $fixture 'gone-save-folder'
+ Require ((Get-DoneDefaultFolder) -eq $script:Settings.SaveFolder) 'a missing LastSaveFolder was used'
+ $script:Settings.LastSaveFolder=$last
+ $s=New-DoneSession -SessionDir (Join-Path $fixture 'x_live') -MasterWav (Join-Path $fixture 'x.wav') -StartLocal ([datetime]'2026-12-15 10:15:30') -Duration '00:42:10'
+ $e=New-DoneEntry -Session $s
+ Require ($e.Name -ceq 'Meeting 2026-12-15 10-15' -and $e.Folder -eq $last -and $e.State -eq 'idle' -and $null -eq $e.Job) "entry [$($e.Name)] [$($e.Folder)] [$($e.State)]"
+ Require ($script:doneEntries.Count -eq 1 -and $script:doneEntries[0] -eq $e) 'the entry was not added to the list'
+ Require ((Get-DoneTitleText $e) -ceq ($tick+' Tapos na ang recording '+[char]0xB7+' 42:10')) "title [$(Get-DoneTitleText $e)]"
+ $s.Duration='01:02:03';Require ((Get-DoneTitleText $e) -ceq ($tick+' Tapos na ang recording '+[char]0xB7+' 1:02:03')) "title 1h [$(Get-DoneTitleText $e)]"
+}
+
+Check 'state texts follow the table' {
+ Reset-Done
+ $s=New-DoneSession -SessionDir (Join-Path $fixture 'nowhere_live') -MasterWav (Join-Path $fixture 'nowhere.wav') -StartLocal $script:jobStart -Duration '00:01:00'
+ $msg='Wala na ang folder na ito: C:\Pulong'+$tail
+ $rows=@(
+  @{E='idle';J=(New-StubJob 'queued' 0 $true);S='Naka-pause habang nagre-record';P='Naka-pause habang nagre-record'},
+  @{E='idle';J=(New-StubJob 'transcribing' 63 $true);S='Naka-pause habang nagre-record';P='Naka-pause habang nagre-record'},
+  @{E='idle';J=(New-StubJob 'queued');S='Naghihintay';P='Naghihintay ng final transcript'},
+  @{E='idle';J=(New-StubJob 'converting' 0);S=('Ginagawa'+$ell+' 0%');P=('Ginagawa ang final transcript'+$ell+' 0%')},
+  @{E='idle';J=(New-StubJob 'transcribing' 63);S=('Ginagawa'+$ell+' 63%');P=('Ginagawa ang final transcript'+$ell+' 63%')},
+  @{E='idle';J=(New-StubJob 'formatting' 100);S=('Ginagawa'+$ell+' 100%');P=('Ginagawa ang final transcript'+$ell+' 100%')},
+  @{E='waiting';J=(New-StubJob 'transcribing' 63);S=('Ginagawa'+$ell+' 63%');P='Ise-save pagkatapos ng final transcript'},
+  @{E='idle';J=(New-StubJob 'failed');S='Walang final transcript';P='Hindi natapos ang final transcript.'},
+  @{E='idle';J=(New-StubJob 'cancelled');S='Walang final transcript';P='Hindi natapos ang final transcript.'},
+  @{E='idle';J=(New-StubJob 'done');S=($tick+' Handa');P=($tick+' Final transcript handa na')},
+  @{E='idle';J=$null;S=($tick+' Handa');P=($tick+' Final transcript handa na')},
+  @{E='saved';J=(New-StubJob 'done');S=($tick+' Na-save');P=($tick+' Na-save sa C:\Pulong')},
+  @{E='moving';J=(New-StubJob 'done');S=('Inililipat'+$ell);P=('Inililipat ang mga file'+$ell)},
+  @{E='error';J=(New-StubJob 'done');S='Hindi na-save';P=$msg}
+ )
+ $i=0
+ foreach($r in $rows){
+  $e=New-DoneEntry -Session $s -Job $r.J;$e.State=$r.E;$e.Folder='C:\Pulong';if($r.E -eq 'error'){$e.Message=$msg}
+  $st=Get-DoneStateText $e;$pt=Get-DoneProgressText $e
+  Require ($st -ceq $r.S) "row ${i}: state text [$st] want [$($r.S)]"
+  Require ($pt -ceq $r.P) "row ${i}: progress text [$pt] want [$($r.P)]"
+  $i++
+ }
+}
+
+Check 'the chip counts entries and opens the picked one' {
+ Reset-Done
+ Update-DoneList
+ Require (-not $btnDoneList.Visible) 'chip shown with no entries'
+ Require ($mnuDoneList.Items.Count -eq 0) 'menu items with no entries'
+ $sA=New-DoneSession -SessionDir (Join-Path $fixture 'a_live') -MasterWav (Join-Path $fixture 'a.wav') -StartLocal $script:jobStart -Duration '00:01:00'
+ $sB=New-DoneSession -SessionDir (Join-Path $fixture 'b_live') -MasterWav (Join-Path $fixture 'b.wav') -StartLocal $script:jobStart.AddHours(1) -Duration '00:02:00'
+ $a=New-DoneEntry -Session $sA -Job (New-StubJob 'transcribing' 10 $true);$a.Name='A'
+ $b=New-DoneEntry -Session $sB -Job (New-StubJob 'done');$b.Name='B'
+ Update-DoneList
+ Require ($btnDoneList.Visible) 'chip hidden with two entries'
+ Require ($btnDoneList.Text -ceq 'Mga natapos na meeting (2)') "chip [$($btnDoneList.Text)]"
+ Require ($mnuDoneList.Items.Count -eq 2) "items $($mnuDoneList.Items.Count)"
+ Require ($mnuDoneList.Items[0].Text -ceq ('A '+$dash+' Naka-pause habang nagre-record')) "item 0 [$($mnuDoneList.Items[0].Text)]"
+ Require ($mnuDoneList.Items[1].Text -ceq ('B '+$dash+' '+$tick+' Handa')) "item 1 [$($mnuDoneList.Items[1].Text)]"
+ Require ([int]$mnuDoneList.Items[0].Tag -eq $a.Id -and [int]$mnuDoneList.Items[1].Tag -eq $b.Id) 'item tags are not the entry ids'
+ Show-DoneEntry -Entry $a
+ Require ($pnlDone.Visible -and $script:doneShown -eq $a -and $txtDoneName.Text -ceq 'A') 'A not shown'
+ Require ($lblDoneProgress.Text -ceq 'Naka-pause habang nagre-record') "A progress [$($lblDoneProgress.Text)]"
+ $txtDoneName.Text='Team A'
+ Invoke-DoneListPick -Id $b.Id
+ Require ($script:doneShown -eq $b -and $txtDoneName.Text -ceq 'B') "after picking B [$($txtDoneName.Text)]"
+ Require ($lblDoneProgress.Text -ceq ($tick+' Final transcript handa na')) "B progress [$($lblDoneProgress.Text)]"
+ Invoke-DoneListPick -Id $a.Id
+ Require ($txtDoneName.Text -ceq 'Team A' -and $a.Name -ceq 'Team A') "typing lost [$($txtDoneName.Text)] [$($a.Name)]"
+ Require ($btnDoneNew.Text -ceq 'Bagong recording') "new button [$($btnDoneNew.Text)]"
+ # During a recording: the chip still opens an entry, and Itago hides it without touching the feed.
+ try{
+  $script:recordingSessionActive=$true
+  Hide-DonePanel
+  Require (-not $pnlDone.Visible -and -not $script:donePanelOn) 'Hide-DonePanel left the panel shown'
+  $txtLiveFeed.Text='[10:00:01] live na linya'
+  Invoke-DoneListPick -Id $b.Id
+  Require ($pnlDone.Visible -and $script:donePanelOn) 'not shown while recording'
+  Require ($btnDoneNew.Text -ceq 'Itago') "new button while recording [$($btnDoneNew.Text)]"
+  Invoke-DoneNew
+  Require (-not $pnlDone.Visible) 'Itago did not hide the panel'
+  Require ($txtLiveFeed.Text -ceq '[10:00:01] live na linya') "Itago touched the feed [$($txtLiveFeed.Text)]"
+ }finally{$script:recordingSessionActive=$false;$txtLiveFeed.Clear()}
+}
+
+Check 'a session cancelled during Stop still gets an entry and can be saved' {
+ Reset-Done
+ $f=New-DoneFixture 'cancel' -Open
+ try{
+  # The real cancel-at-Stop branch finishes and disposes the store (ruling 4: no pre-disposed store).
+  $script:liveStore=$f.Store;$script:masterWav=$f.Master;$script:liveSessionDir=$f.Live
+  Require (-not $f.Store.IsDisposed) 'fixture store already disposed'
+  Complete-CancelledStop -Note ''
+  Require ($f.Store.IsDisposed) 'the cancel branch did not dispose the store'
+  Require ((Read-StatusAt $f.Live).finished -eq $true) 'the cancel branch did not finish the store'
+  Require ([IO.File]::Exists($f.Master+'.transcription.log')) 'no diagnostic log'
+  $e=New-DoneEntry -Session $f.Session
+  Require ($null -eq $e.Job) 'a cancelled session has a job'
+  Require ((Get-DoneStateText $e) -ceq ($tick+' Handa')) "state [$(Get-DoneStateText $e)]"
+  $folder=New-SaveFolder
+  Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+  Request-DoneSave $e
+  Require ($e.State -eq 'waiting') "state after I-save dito [$($e.State)]"
+  Step-DoneUntil $e
+  Require ($e.State -eq 'saved') "state [$($e.State)] [$($e.Message)]"
+  foreach($n in @('Team.wav','Team.json','Team.wav.transcription.log','Team - Live\status.json','Team - Live\transcript.md')){
+   Require ([IO.File]::Exists((Join-Path $folder $n))) "missing $n"
+  }
+  Require (-not [IO.File]::Exists($f.Master) -and -not [IO.Directory]::Exists($f.Live)) 'sources left behind'
+  Require ((Read-StatusAt (Join-Path $folder 'Team - Live')).masterWav -eq (Join-Path $folder 'Team.wav')) 'status.json masterWav not rewritten'
+  Require ($lblDoneProgress.Text -ceq ($tick+' Na-save sa '+$folder)) "progress [$($lblDoneProgress.Text)]"
+ }finally{$script:liveStore=$null;$script:liveSessionDir='';$script:masterWav=Join-Path $fixture 'Recording_test.wav';$f.Store.Dispose()}
+}
+
+Check 'save waits for the final pass and the mux' {
+ Reset-Done
+ $f=New-DoneFixture 'wait'
+ $sj=@{State='waitmux';Wav=$f.Master;Mkv=(Join-Path $f.Dir 'Recording_wait_screen.mkv');Mp4=(Join-Path $f.Dir 'Recording_wait.mp4')}
+ [IO.File]::WriteAllBytes($sj.Mkv,[byte[]](1..16))
+ [void]$script:screenJobs.Add($sj);$f.Session.ScreenJob=$sj
+ $job=New-StubJob 'transcribing' 63;$job.Store=$f.Store;$job.ScreenJob=$sj;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ Require ($lblDoneFiles.Text.Contains('Screen recording (.mp4)')) "files [$($lblDoneFiles.Text)]"
+ Request-DoneSave $e
+ Require ($e.State -eq 'waiting') "state [$($e.State)]"
+ Require ($txtDoneName.ReadOnly -and -not $btnDoneSave.Enabled -and -not $btnDoneBrowse.Enabled) 'fields still editable while waiting'
+ for($i=0;$i -lt 3;$i++){Step-DoneSaves}
+ Require ($null -eq $e.Mover -and $e.State -eq 'waiting') 'moved while the final pass runs'
+ Require ($lblDoneProgress.Text -ceq 'Ise-save pagkatapos ng final transcript') "progress [$($lblDoneProgress.Text)]"
+ $job.State='done';$job.FinalTranscript=$f.Txt
+ for($i=0;$i -lt 3;$i++){Step-DoneSaves}
+ Require ($null -eq $e.Mover -and $e.State -eq 'waiting') 'moved before the mux finished'
+ # The mux finishes: the mp4 is in place, the mkv is gone and the job leaves the list.
+ [IO.File]::WriteAllBytes($sj.Mp4,[byte[]](1..32));[IO.File]::Delete($sj.Mkv);$script:screenJobs.Remove($sj)
+ Step-DoneUntil $e
+ Require ($e.State -eq 'saved') "state [$($e.State)] [$($e.Message)]"
+ foreach($n in @('Team.wav','Team - Transcript.txt','Team.json','Team - Screen.mp4','Team - Live\status.json')){
+  Require ([IO.File]::Exists((Join-Path $folder $n))) "missing $n"
+ }
+ $st=Read-StatusAt (Join-Path $folder 'Team - Live')
+ Require ($st.masterWav -eq (Join-Path $folder 'Team.wav')) "status masterWav [$($st.masterWav)]"
+ Require ($st.finalTranscript -eq (Join-Path $folder 'Team - Transcript.txt')) "status finalTranscript [$($st.finalTranscript)]"
+ Require ($script:Settings.LastSaveFolder -eq $folder) "LastSaveFolder [$($script:Settings.LastSaveFolder)]"
+ Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).LastSaveFolder -eq $folder) 'LastSaveFolder not exported'
+ Require ($job.MasterWav -eq (Join-Path $folder 'Team.wav') -and $job.FinalTranscript -eq (Join-Path $folder 'Team - Transcript.txt') -and $job.SessionDir -eq (Join-Path $folder 'Team - Live')) 'the job kept the old paths'
+}
+
+# The Complete-SessionMove set-up: a finished current session with a 130 s WAV (longer than the
+# 120 s ring, so sample 0 is read from the file), a snapshot and a final transcript, moved by SessionMove.
+function Write-CoreFast([int]$seconds){
+ $write=$ctype.GetMethod('WriteSamples',$cflags);$b=New-Object 'int16[]' 16000;for($i=0;$i -lt 16000;$i++){$b[$i]=[int16]$i}
+ for($k=0;$k -lt $seconds;$k++){[void]$write.Invoke($null,[object[]]@(,[int16[]]$b)+@([int]16000))}
+}
+function New-MovedSession{
+ $parent=Join-Path $fixture ('cm-'+[guid]::NewGuid().ToString('N').Substring(0,6))
+ $s=New-CopyStore ((Split-Path -Leaf $parent)+'\Recording_cm_live')
+ $live=$script:liveSessionDir
+ $master=Join-Path $parent 'Recording_cm.wav'
+ Open-CoreWav $master;Write-CoreFast 130
+ [void]$ctype.GetMethod('FinalizeRecordingFile',$cflags).Invoke($null,@())
+ $script:masterWav=$master
+ $snapDir=Join-Path $live 'snapshots';[void][IO.Directory]::CreateDirectory($snapDir)
+ $snap=Join-Path $snapDir 'snap_101500.jpg';$bmp=New-Object Drawing.Bitmap 40,30;$bmp.Save($snap,[Drawing.Imaging.ImageFormat]::Jpeg);$bmp.Dispose()
+ $script:liveLatestSnapshot=$snap
+ $txt=Join-Path $parent 'Recording_cm_Transcript.txt'
+ [IO.File]::WriteAllLines($txt,@(('='*78),'LIVE SESSION TRANSCRIPT',('='*78),"Master audio  : $master",('='*78),'','[00:00:01] kumusta po'),(New-Object Text.UTF8Encoding($true)))
+ $s.Finish($txt,'');$s.Dispose()
+ $job=New-StubJob 'done';$job.Store=$s;$job.MasterWav=$master;$job.SessionDir=$live;$job.FinalTranscript=$txt
+ $sess=New-DoneSession -SessionDir $live -MasterWav $master -StartLocal $s.Info.StartLocal -Duration '00:02:10' -Store $s -LatestSnapshot $snap
+ $e=New-DoneEntry -Session $sess -Job $job
+ $folder=New-SaveFolder;$e.Name='Team';$e.Folder=$folder
+ $items=@(Get-DoneMoveItems $e 'Team')
+ $m=[AudioEngine.SessionMove]::Begin($folder,(Join-Path $folder 'Team.move.json'),[AudioEngine.MoveItem[]]$items)
+ $w=[Diagnostics.Stopwatch]::StartNew();while(-not $m.Done -and $w.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 10}
+ Require ($m.Done -and $m.Ok) "move failed: $($m.ErrorKind) $($m.ErrorMessage)"
+ $map=@{};foreach($it in $items){$map[$it.Source]=$it.Target}
+ return @{Store=$s;Entry=$e;Job=$job;Folder=$folder;Old=$master;OldLive=$live;Ptr=(Join-Path $fixture ((Split-Path -Leaf $parent)+'\Recording_cm_live-ptr\current-session.json'));Map=$map}
+}
+
+Check 'Complete-SessionMove updates the app state' {
+ Reset-Done;$ptr=$script:LivePointerPath
+ try{
+  $x=New-MovedSession;$folder=$x.Folder
+  $script:LivePointerPath=$x.Ptr
+  Complete-SessionMove -Entry $x.Entry -Map $x.Map
+  $newWav=Join-Path $folder 'Team.wav';$newLive=Join-Path $folder 'Team - Live';$newTxt=Join-Path $folder 'Team - Transcript.txt'
+  Require ($script:masterWav -eq $newWav) "masterWav [$($script:masterWav)]"
+  Require ($script:liveSessionDir -eq $newLive) "liveSessionDir [$($script:liveSessionDir)]"
+  Require ($script:liveLatestSnapshot -eq (Join-Path $newLive 'snapshots\snap_101500.jpg')) "snapshot [$($script:liveLatestSnapshot)]"
+  Require (-not [IO.File]::Exists($x.Old)) 'old wav still there'
+  $buf=New-Object 'int16[]' 100
+  $n=[AudioEngine.CoreAudio]::ReadSamples(0,$buf,100)
+  Require ($n -eq 100 -and $buf[5] -eq 5) "ReadSamples after the move: n=$n buf[5]=$($buf[5])"
+  $md=[IO.File]::ReadAllText((Join-Path $newLive 'transcript.md'))
+  Require ($md.Contains("Final transcript: $newTxt")) 'transcript.md Final transcript line not rewritten'
+  Require ([IO.File]::ReadAllText($newTxt).Contains("Master audio  : $newWav")) 'transcript header not rewritten'
+  $st=Read-StatusAt $newLive
+  Require ($st.masterWav -eq $newWav -and $st.finalTranscript -eq $newTxt -and $st.latestSnapshot -eq (Join-Path $newLive 'snapshots\snap_101500.jpg')) "status [$($st.masterWav)] [$($st.finalTranscript)] [$($st.latestSnapshot)]"
+  Require ((Get-Content -LiteralPath $x.Ptr -Raw|ConvertFrom-Json).sessionDir -eq $newLive) 'pointer not moved'
+  Require ($x.Entry.Session.MasterWav -eq $newWav -and $x.Entry.Session.SessionDir -eq $newLive -and $x.Entry.Session.FinalTranscript -eq $newTxt) 'entry session kept the old paths'
+  Require ($x.Job.MasterWav -eq $newWav -and $x.Job.SessionDir -eq $newLive -and $x.Job.FinalTranscript -eq $newTxt) 'job kept the old paths'
+ }finally{$script:LivePointerPath=$ptr;Close-CoreWav;$script:liveLatestSnapshot='';$script:liveSessionDir='';$script:masterWav=Join-Path $fixture 'Recording_test.wav'}
+}
+
+Check 'Copy for AI works after the move, snapshot included' {
+ Use-ClipboardGuard {
+  Reset-Done;$ptr=$script:LivePointerPath
+  try{
+   $x=New-MovedSession;$script:LivePointerPath=$x.Ptr
+   Complete-SessionMove -Entry $x.Entry -Map $x.Map
+   $s=$x.Store;$script:liveStore=$s
+   Require ([IO.File]::Exists($script:liveLatestSnapshot) -and $script:liveLatestSnapshot.StartsWith($x.Folder)) "snapshot [$($script:liveLatestSnapshot)]"
+   $msg=Copy-ForAi -Minutes 0 -Now $script:copyNow
+   Require ($msg -eq 'Nakopya: buong meeting + snapshot') "msg [$msg]"
+   $want=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),$s.Partial,0,$script:copyNow)
+   Require ([Windows.Forms.Clipboard]::GetText() -ceq $want) 'clipboard text differs from the store golden'
+   Require ([Windows.Forms.Clipboard]::ContainsImage()) 'no image'
+  }finally{$script:LivePointerPath=$ptr;Close-CoreWav;$script:liveLatestSnapshot='';$script:liveSessionDir='';$script:masterWav=Join-Path $fixture 'Recording_test.wav'}
+ }
+}
+
+Check 'a pending save is written and removed when done' {
+ Reset-Done
+ $f=New-DoneFixture 'pend'
+ $job=New-StubJob 'done';$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live;$job.FinalTranscript=$f.Txt
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ Request-DoneSave $e
+ $p=Read-Pending
+ Require ($p.version -eq 1 -and @($p.entries).Count -eq 1) "pending after I-save dito: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
+ $x=@($p.entries)[0]
+ Require ($x.sessionDir -eq $f.Live -and $x.masterWav -eq $f.Master -and $x.finalTranscript -eq $f.Txt -and $x.name -ceq 'Team' -and $x.folder -eq $folder -and $x.journal -eq '') 'pending entry fields'
+ $r=@(Read-PendingSaves)
+ Require ($r.Count -eq 1 -and $r[0].name -ceq 'Team' -and $r[0].folder -eq $folder) 'Read-PendingSaves'
+ Step-DoneSaves
+ Require ($e.State -eq 'moving' -or $e.State -eq 'saved') "state after the first tick [$($e.State)] [$($e.Message)]"
+ if($e.State -eq 'moving'){Require ((@((Read-Pending).entries)[0]).journal -eq (Join-Path $folder 'Team.move.json')) 'the journal path is not in pending-save.json while moving'}
+ Step-DoneUntil $e
+ Require ($e.State -eq 'saved') "state [$($e.State)] [$($e.Message)]"
+ Require (@((Read-Pending).entries).Count -eq 0) "pending after saved: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
+ Require (@(Read-PendingSaves).Count -eq 0) 'Read-PendingSaves after saved'
+ Require (@(Get-ChildItem -LiteralPath $AppDataDir -Filter '*.tmp').Count -eq 0) 'temp file left behind'
+}
+
+Check 'save errors leave everything in place and show a plain message' {
+ Reset-Done
+ $f=New-DoneFixture 'err'
+ $job=New-StubJob 'done';$job.Store=$f.Store;$job.FinalTranscript=$f.Txt
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ [IO.Directory]::Delete($folder)
+ Request-DoneSave $e
+ Step-DoneUntil $e
+ Require ($e.State -eq 'error') "state [$($e.State)]"
+ Require ($e.Message -ceq ('Wala na ang folder na ito: '+$folder+' Walang nailipat; nasa dating lugar pa ang lahat ng file.')) "message [$($e.Message)]"
+ Require ($lblDoneProgress.Text -ceq $e.Message) "panel [$($lblDoneProgress.Text)]"
+ Require ((Get-DoneStateText $e) -ceq 'Hindi na-save') 'chip text'
+ foreach($p in @($f.Master,$f.Txt,(Join-Path $f.Live 'status.json'))){Require ([IO.File]::Exists($p)) "source moved: $p"}
+ Require (@((Read-Pending).entries).Count -eq 0) 'pending entry kept although nothing moved'
+ Require (-not $txtDoneName.ReadOnly -and $btnDoneSave.Enabled -and $btnDoneBrowse.Enabled) 'fields not editable again after the error'
+ Require ($script:Settings.LastSaveFolder -eq '') 'LastSaveFolder set by a failed save'
+ # The other kinds, exactly.
+ $F='D:\Pulong'
+ Require ((Get-DoneErrorText 'denied' $F $F) -ceq ('Walang pahintulot magsulat sa folder: D:\Pulong'+$tail)) 'denied'
+ Require ((Get-DoneErrorText 'full' $F $F) -ceq ('Puno na ang disk sa D:\Pulong.'+$tail)) 'full'
+ Require ((Get-DoneErrorText 'inuse' 'C:\rec\Recording_1.wav' $F) -ceq ('Ginagamit pa ng ibang app ang Recording_1.wav. Isara ito at subukan ulit.'+$tail)) 'inuse'
+ Require ((Get-DoneErrorText 'toolong' '' $F) -ceq ('Masyadong mahaba ang pangalan o folder path.'+$tail)) 'toolong'
+ Require ((Get-DoneErrorText 'other' '' $F 'boom') -ceq ('Hindi nailipat: boom'+$tail)) 'other'
+ Require ((Get-DoneErrorText 'leftover' 'C:\rec\Recording_1.wav' $F) -ceq 'Nailipat na, pero naiwan ang lumang kopya ng Recording_1.wav.') 'leftover'
+ # A retry after the folder is back saves the set.
+ [void][IO.Directory]::CreateDirectory($folder)
+ Request-DoneSave $e
+ Step-DoneUntil $e
+ Require ($e.State -eq 'saved' -and [IO.File]::Exists((Join-Path $folder 'Team.wav'))) "retry [$($e.State)] [$($e.Message)]"
+}
+
+Check 'Bagong recording never starts capture' {
+ Reset-Done
+ $s=New-DoneSession -SessionDir (Join-Path $fixture 'n_live') -MasterWav (Join-Path $fixture 'n.wav') -StartLocal $script:jobStart -Duration '00:01:00'
+ $e=New-DoneEntry -Session $s
+ Show-DoneEntry -Entry $e
+ $txtLiveFeed.Text='old feed'
+ Invoke-DoneNew
+ Require (-not [AudioEngine.CoreAudio]::IsRecording) 'capture started'
+ Require (-not $pnlDone.Visible -and -not $script:donePanelOn) 'panel still shown'
+ Require (-not $script:recordingSessionActive) 'a recording session started'
+ Require ($txtLiveFeed.Text -eq '') "feed not cleared [$($txtLiveFeed.Text)]"
+ $fn=$functions|Where-Object Name -eq 'Invoke-DoneNew'|Select-Object -First 1
+ Require ($null -ne $fn) 'Invoke-DoneNew not found'
+ Require (-not $fn.Extent.Text.Contains('StartRecording') -and -not $fn.Extent.Text.Contains('PerformClick')) 'Invoke-DoneNew can start capture'
+ Require ($source -match '\$btnDoneNew\.Add_Click\(\{\s*try \{ Invoke-DoneNew \} catch \{ \}\s*\}\)') 'Bagong recording is not wired to Invoke-DoneNew'
+}
+
+Check 'Stop makes an entry for every session, Record hides the panel, the timer steps the saves' {
+ $start=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$start)
+ $startPart=$source.Substring($start,$stop-$start)
+ $sr=$startPart.IndexOf('StartRecording(');$hd=$startPart.IndexOf('Hide-DonePanel')
+ Require ($hd -gt $sr) 'Record does not hide the Tapos na panel after capture starts'
+ $cancel=$source.IndexOf('if ($script:cancelRequested) {',$stop);$end=$source.IndexOf('# ==============================================================================',$stop)
+ $ds=$source.IndexOf('New-DoneSession',$stop);$de=$source.IndexOf('New-DoneEntry',$stop);$fj=$source.IndexOf('Add-FinalPassJob',$stop)
+ Require ($ds -gt $stop -and $ds -lt $cancel) 'the session record is not built before the cancel branch'
+ Require ($de -gt $fj -and $de -lt $end) 'the entry is not made after both branches'
+ Require ($source.Substring($de,$end-$de).Contains('Show-DoneEntry')) 'Stop does not show the entry'
+ Require ($source -match '\$finalPassTimer\.Add_Tick\(\{ try \{ Step-FinalPassJobs \} catch \{ \}; try \{ Step-DoneSaves \} catch \{ \} \}\)') 'the timer does not step the saves'
+ Require ($source -match "LastSaveFolder = ''") 'LastSaveFolder default missing'
+}
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
+ try{if($doneForm){$doneForm.Dispose()}}catch{}
  Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Output "LIVE UI RESULT $script:pass passed, $script:fail failed"

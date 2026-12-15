@@ -91,7 +91,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $progressBar.Value = 0.6
                 $pillLive.Tone = 'rec'; $pillLive.Pulse = 0.5
                 $pillLag.Tone = 'busy'; $pillLag.Caption = 'Live 7.3 s'
-                foreach ($control in @($header,$cardSrc,$btnTabLive,$vuSys,$progressBar,$pillLive,$pillLag)) {
+                foreach ($control in @($header,$cardSrc,$btnTabLive,$vuSys,$progressBar,$pillLive,$pillLag,$btnDoneList,$btnDoneSave)) {
                     # Render only our own isolated control into a memory bitmap.
                     # This never reads the desktop or another application's UI.
                     $bitmap = [Drawing.Bitmap]::new($control.Width,$control.Height)
@@ -181,6 +181,86 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($lblBanner.Width -ge [Math]::Floor(240 * $scale)) ('Banner text area too narrow: ' + $lblBanner.Width)
                     } finally { Set-FeedBanner $false }
                     Require-Layout ($txtLiveFeed.Top -eq $oldTop -and $txtLiveFeed.Bottom -eq $oldBottom) ('Transcript did not move back: ' + $txtLiveFeed.Bounds)
+                }
+                Check-Layout ($sizeLabel + ' Tapos na panel fits') {
+                    $gap = [Math]::Floor(8 * $scale)
+                    $oldFeed = $txtLiveFeed.Bounds; $oldCanvas = $pnlLive.Height; $oldRecord = $btnRecord.Bounds
+                    $lblDoneTitle.Text = [string][char]0x2713 + ' Tapos na ang recording ' + [char]0xB7 + ' 42:10'
+                    $lblDoneProgress.Text = 'Ginagawa ang final transcript' + [char]0x2026 + ' 63%'
+                    $lblDoneFiles.Text = 'Ililipat: Audio (.wav) ' + [char]0xB7 + ' Final transcript (.txt) ' + [char]0xB7 + ' Live notes (transcript.md + status + metrics) ' + [char]0xB7 + ' Snapshots ' + [char]0xB7 + ' Screen recording (.mp4)'
+                    $inner = @($lblDoneTitle,$lblDoneCost,$lblDoneProgress,$lblDoneNameCap,$txtDoneName,$lblDoneFolderCap,$txtDoneFolder,$btnDoneBrowse,$lblDoneFiles,$btnDoneSave,$btnDoneOpen,$btnDoneNew)
+                    $assertPanel = {
+                        Require-Layout ($pnlDone.Parent -eq $cardFeed) 'Tapos na panel is not in the feed card'
+                        Require-Layout ($pnlDone.Left -ge 0 -and $pnlDone.Right -le $cardFeed.ClientSize.Width -and $pnlDone.Bottom -le $cardFeed.ClientSize.Height) ('Panel is outside the feed card: ' + $pnlDone.Bounds)
+                        Require-Layout ($pnlDone.Top -ge $pillLive.Bottom -and $pnlDone.Top -ge $lblDuration.Bottom) 'Panel overlaps the header row'
+                        Require-Layout ($pnlDone.Bottom + $gap -le $txtLiveFeed.Top) ('Panel overlaps the transcript: ' + $pnlDone.Bounds + ' vs ' + $txtLiveFeed.Bounds)
+                        Require-Layout ($txtLiveFeed.Height -ge [Math]::Floor(120 * $scale)) ('Transcript too short under the panel: ' + $txtLiveFeed.Height)
+                        Require-Layout ($btnRecord.Top -ge $txtLiveFeed.Bottom + $gap) 'Record overlaps the transcript under the panel'
+                        Require-Layout ($btnRecord.Bottom -le $cardFeed.ClientSize.Height) 'Record is outside the feed card under the panel'
+                        Require-Layout ($cardFeed.Bottom -le $pnlLive.Height) 'Feed card extends outside the canvas under the panel'
+                        Require-Layout ($contentViewport.AutoScrollMinSize.Height -ge $pnlLive.Height + [Math]::Floor(20 * $scale)) 'The grown canvas is not reachable with a lower margin'
+                        $right = $pnlDone.ClientSize.Width - [Math]::Floor(16 * $scale)
+                        foreach ($c in $inner) {
+                            Require-Layout ($c.Parent -eq $pnlDone) ('Panel control is not in the panel: ' + $c.Text)
+                            Require-Layout ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $right -and $c.Bottom -le $pnlDone.ClientSize.Height) ('Panel control is clipped: ' + $c.Text + ' ' + $c.Bounds + ' in ' + $pnlDone.ClientSize)
+                        }
+                        for ($i = 0; $i -lt $inner.Count; $i++) { for ($j = $i + 1; $j -lt $inner.Count; $j++) {
+                            Require-Layout (-not $inner[$i].Bounds.IntersectsWith($inner[$j].Bounds)) ('Panel controls overlap: ' + $inner[$i].Text + ' ' + $inner[$i].Bounds + ' / ' + $inner[$j].Text + ' ' + $inner[$j].Bounds)
+                        } }
+                        foreach ($b in @($btnDoneBrowse,$btnDoneSave,$btnDoneOpen,$btnDoneNew)) {
+                            foreach ($t in @($b.Text,$(if ($b -eq $btnDoneNew) { 'Itago' }))) {
+                                if (-not $t) { continue }
+                                $tw = [Windows.Forms.TextRenderer]::MeasureText($t, $b.Font).Width
+                                Require-Layout ($tw -le $b.Width - $gap) ('Panel button label does not fit: ' + $t + ' ' + $tw + ' in ' + $b.Width)
+                            }
+                        }
+                        foreach ($c in @($lblDoneNameCap,$lblDoneFolderCap)) {
+                            $tw = [Windows.Forms.TextRenderer]::MeasureText($c.Text, $c.Font).Width
+                            Require-Layout ($tw -le $c.Width) ('Panel caption does not fit: ' + $c.Text)
+                        }
+                        Require-Layout ($txtDoneName.Width -ge [Math]::Floor(200 * $scale)) ('Name field too narrow: ' + $txtDoneName.Width)
+                        Require-Layout ($txtDoneFolder.Width -ge [Math]::Floor(160 * $scale)) ('Folder field too narrow: ' + $txtDoneFolder.Width)
+                        Require-Layout ($lblDoneTitle.Width -ge [Math]::Floor(240 * $scale)) ('Panel title too narrow: ' + $lblDoneTitle.Width)
+                    }
+                    Set-DonePanel $true
+                    try {
+                        & $assertPanel
+                        # With the lag banner too: banner, panel and transcript stack top to bottom.
+                        $btnBannerAction.Text = 'Lumipat sa Small ngayon'; $btnBannerAlt.Text = ''
+                        Set-FeedBanner $true
+                        try {
+                            & $assertPanel
+                            Require-Layout ($pnlBanner.Top -ge $pillLive.Bottom) 'Banner overlaps the header row under the panel'
+                            Require-Layout ($pnlBanner.Bottom + $gap -le $pnlDone.Top) ('Banner overlaps the panel: ' + $pnlBanner.Bounds + ' vs ' + $pnlDone.Bounds)
+                        } finally { Set-FeedBanner $false }
+                        & $assertPanel
+                    } finally { Set-DonePanel $false }
+                    Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed) ('Transcript did not move back: ' + $txtLiveFeed.Bounds + ' vs ' + $oldFeed)
+                    Require-Layout ($pnlLive.Height -eq $oldCanvas) ('Canvas did not shrink back: ' + $pnlLive.Height + ' vs ' + $oldCanvas)
+                    Require-Layout ($btnRecord.Bounds -eq $oldRecord) 'Record did not move back'
+                    # A relayout while the panel shows starts from the plain layout again.
+                    Set-DonePanel $true
+                    try { Update-AppLayout -WorkingArea $area; & $assertPanel } finally { Set-DonePanel $false }
+                    Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed -and $pnlLive.Height -eq $oldCanvas) ('Relayout with the panel left the transcript moved: ' + $txtLiveFeed.Bounds)
+                }
+                Check-Layout ($sizeLabel + ' finished meetings chip fits the tab strip') {
+                    $agentBefore = $btnConnectAgent.Bounds; $modelsBefore = $btnManageModels.Bounds
+                    $btnDoneList.Text = 'Mga natapos na meeting (99)'
+                    $script:doneListOn = $true
+                    Update-AppLayout -WorkingArea $area
+                    try {
+                        Require-Layout ($btnDoneList.Parent -eq $tabStrip) 'Chip is not in the tab strip'
+                        Require-Layout ($btnDoneList.Left -ge $btnTabFile.Right + [Math]::Floor(8 * $scale)) 'Chip overlaps the File tab button'
+                        Require-Layout ($btnConnectAgent.Left -ge $btnDoneList.Right + [Math]::Floor(8 * $scale)) 'Chip overlaps Connect AI agent'
+                        Require-Layout ($btnManageModels.Left -ge $btnConnectAgent.Right + [Math]::Floor(4 * $scale)) 'Connect AI agent overlaps the model manager with the chip'
+                        Require-Layout ($btnDoneList.Top -eq $btnTabFile.Top -and $btnDoneList.Height -eq $btnTabFile.Height) 'Chip is not aligned with the tab buttons'
+                        $tw = [Windows.Forms.TextRenderer]::MeasureText($btnDoneList.Text, $btnDoneList.Font).Width
+                        Require-Layout ($tw -le $btnDoneList.Width - [Math]::Floor(12 * $scale)) ('Chip label does not fit: ' + $tw + ' in ' + $btnDoneList.Width)
+                        if ($btnManageModels.Right -gt $tabStrip.ClientSize.Width) {
+                            Require-Layout ($tabStrip.AutoScroll -and $tabStrip.AutoScrollMinSize.Width -ge $btnManageModels.Right) 'Model manager is outside the tab strip with no scroll reachability'
+                        }
+                    } finally { $script:doneListOn = $false; $btnDoneList.Text = ''; Update-AppLayout -WorkingArea $area }
+                    Require-Layout ($btnConnectAgent.Bounds -eq $agentBefore -and $btnManageModels.Bounds -eq $modelsBefore) 'Tab actions did not return without the chip'
                 }
                 Check-Layout ($sizeLabel + ' file status remains reachable') { Assert-LayoutBody $pnlFile $cardFileRun $txtStatus $btnStart $scale }
                 Check-Layout ($sizeLabel + ' resizing fills header width') { Require-Layout ($header.Width -eq $form.ClientSize.Width) 'Header width failed after resize' }

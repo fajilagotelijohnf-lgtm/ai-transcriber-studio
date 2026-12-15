@@ -4930,6 +4930,7 @@ $script:Settings = @{
     RecordScreen = $false   # spec 5.8: optional low-fps screen recording, off by default
     LiveThreads = 0          # live v2 5.1.4: 0 = auto (min(LiveThreadsAutoCap, Threads)); 4-12 = fixed
     SmallPromptAnswer = ''   # live v2 5.1.1: '' = not asked yet, 'oo' or 'hindi' once answered
+    LastSaveFolder = ''      # live v2 5.5: the folder of the last I-save dito; SaveFolder stays the recording default
 }
 
 function Import-AppSettings {
@@ -5650,6 +5651,13 @@ $tabStrip.Controls.Add($btnManageModels)
 $btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - $M - 230 - 8 - 170) -Y 14 -W 170 -H 34 -Kind 'Subtle' -Radius 9
 $btnConnectAgent.Anchor = 'Top,Right'
 $tabStrip.Controls.Add($btnConnectAgent)
+# Spec 5.5 chip: "Mga natapos na meeting (N)", hidden while there are none (Update-DoneList).
+# Its menu lists the finished meetings; picking one shows it in the Tapos na panel.
+$btnDoneList = New-AppButton -Text '' -X ($M + 198 + 190 + 16) -Y 14 -W 220 -H 34 -Kind 'Subtle' -Radius 9
+$btnDoneList.Visible = $false
+$tabStrip.Controls.Add($btnDoneList)
+$mnuDoneList = New-Object System.Windows.Forms.ContextMenuStrip
+$script:doneListOn = $false
 
 # ------------------------------------------------------------------ panels --
 $ContentH = $FormH - $TopY - $M
@@ -5856,17 +5864,160 @@ $btnBannerClose.Anchor = 'Top,Right'
 $pnlBanner.Controls.Add($btnBannerClose)
 $script:feedBannerOn = $false
 
-# Places the banner and the transcript (called from Update-AppLayout and whenever the banner
-# shows or hides). The transcript keeps its bottom edge; its top moves below a showing banner.
+# Spec 5.5 "Tapos na" panel above the transcript, hidden until a Stop (or the chip) shows an
+# entry. One panel serves every entry: Show-DoneEntry fills it, Update-FeedLayout lays it out
+# under the banner (rows from Update-DoneLayout) and shrinks the transcript.
+$pnlDone = New-Object System.Windows.Forms.Panel
+$pnlDone.Location = [System.Drawing.Point]::new(20, 56)
+$pnlDone.Size = [System.Drawing.Size]::new($CardW - 45, 170)
+$pnlDone.Anchor = 'Top,Left,Right'
+$pnlDone.BackColor = $Theme.SuccessSoft
+$pnlDone.Visible = $false
+$cardFeed.Controls.Add($pnlDone)
+$lblDoneTitle = New-Object System.Windows.Forms.Label
+$lblDoneTitle.AutoEllipsis = $true
+$lblDoneTitle.TextAlign = 'MiddleLeft'
+$lblDoneTitle.Font = $FontTitle
+$lblDoneTitle.ForeColor = C 4 120 87
+$lblDoneTitle.BackColor = $Theme.SuccessSoft
+$lblDoneCost = New-Object System.Windows.Forms.Label   # Task 25 fills it; shown only when cloud was used
+$lblDoneCost.AutoEllipsis = $true
+$lblDoneCost.TextAlign = 'MiddleRight'
+$lblDoneCost.Font = $FontUI
+$lblDoneCost.ForeColor = $Theme.InkSoft
+$lblDoneCost.BackColor = $Theme.SuccessSoft
+$lblDoneCost.Visible = $false
+$lblDoneProgress = New-Object System.Windows.Forms.Label
+$lblDoneProgress.AutoEllipsis = $true
+$lblDoneProgress.TextAlign = 'MiddleLeft'
+$lblDoneProgress.Font = $FontUI
+$lblDoneProgress.ForeColor = $Theme.InkSoft
+$lblDoneProgress.BackColor = $Theme.SuccessSoft
+$lblDoneNameCap = New-Object System.Windows.Forms.Label
+$lblDoneNameCap.Text = 'Pangalan:'
+$lblDoneFolderCap = New-Object System.Windows.Forms.Label
+$lblDoneFolderCap.Text = 'I-save sa:'
+foreach ($cap in @($lblDoneNameCap, $lblDoneFolderCap)) {
+    $cap.TextAlign = 'MiddleLeft'; $cap.Font = $FontUISemi; $cap.ForeColor = $Theme.Ink; $cap.BackColor = $Theme.SuccessSoft
+}
+$txtDoneName = New-AppText -X 0 -Y 0 -W 260
+$txtDoneFolder = New-AppText -X 0 -Y 0 -W 300
+$txtDoneFolder.ReadOnly = $true
+$btnDoneBrowse = New-AppButton -Text ('Palitan' + [char]0x2026) -X 0 -Y 0 -W 90 -H 28 -Kind 'Subtle'
+$lblDoneFiles = New-Object System.Windows.Forms.Label
+$lblDoneFiles.AutoEllipsis = $true
+$lblDoneFiles.TextAlign = 'MiddleLeft'
+$lblDoneFiles.Font = $FontBrandSub
+$lblDoneFiles.ForeColor = $Theme.InkSoft
+$lblDoneFiles.BackColor = $Theme.SuccessSoft
+$btnDoneSave = New-AppButton -Text 'I-save dito' -X 0 -Y 0 -W 120 -H 32 -Kind 'Primary'
+$btnDoneOpen = New-AppButton -Text 'Buksan ang folder' -X 0 -Y 0 -W 150 -H 32 -Kind 'Subtle'
+$btnDoneNew = New-AppButton -Text 'Bagong recording' -X 0 -Y 0 -W 150 -H 32 -Kind 'Ghost'
+$pnlDone.Controls.AddRange(@($lblDoneTitle, $lblDoneCost, $lblDoneProgress, $lblDoneNameCap, $txtDoneName, $lblDoneFolderCap,
+                             $txtDoneFolder, $btnDoneBrowse, $lblDoneFiles, $btnDoneSave, $btnDoneOpen, $btnDoneNew))
+$script:donePanelOn = $false
+$script:feedGrowH = 0   # how much Update-FeedLayout grew the Live canvas so the transcript keeps its minimum under the panel
+
+# Lays out the Tapos na panel's rows for a panel $Width wide at scale $Scale and returns its height.
+# Row 1 title (+ the cost on the right), row 2 progress, row 3 name and folder, row 4 the files,
+# row 5 the buttons. 12 px left and 16 px right padding.
+function Update-DoneLayout {
+    param([int]$Width, [double]$Scale)
+    $s = $Scale
+    $padL = [int][Math]::Round(12 * $s); $padR = [int][Math]::Round(16 * $s); $gap = [int][Math]::Round(8 * $s)
+    $inner = [Math]::Max(1, $Width - $padL - $padR)
+    $y = [int][Math]::Round(10 * $s)
+    $costW = [int][Math]::Round(240 * $s)
+    $titleH = [Math]::Max([int][Math]::Round(24 * $s), $lblDoneTitle.Font.Height + 4)
+    $lblDoneTitle.Bounds = [System.Drawing.Rectangle]::new($padL, $y, [Math]::Max(1, $inner - $costW - $gap), $titleH)
+    $lblDoneCost.Bounds = [System.Drawing.Rectangle]::new($Width - $padR - $costW, $y, $costW, $titleH)
+    $y += $titleH + [int][Math]::Round(2 * $s)
+    $lineH = [Math]::Max([int][Math]::Round(20 * $s), $lblDoneProgress.Font.Height + 4)
+    $lblDoneProgress.Bounds = [System.Drawing.Rectangle]::new($padL, $y, $inner, $lineH)
+    $y += $lineH + $gap
+    $rowH = [Math]::Max([Math]::Max([int][Math]::Round(28 * $s), $txtDoneName.Height), $txtDoneFolder.Height)
+    $boxY = $y + [int][Math]::Floor(($rowH - $txtDoneName.Height) / 2)
+    $x = $padL
+    $capW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneNameCap.Text, $lblDoneNameCap.Font).Width + [int][Math]::Round(4 * $s)
+    $lblDoneNameCap.Bounds = [System.Drawing.Rectangle]::new($x, $y, $capW, $rowH)
+    $x += $capW + [int][Math]::Round(4 * $s)
+    $nameW = [int][Math]::Round(260 * $s)
+    $txtDoneName.Bounds = [System.Drawing.Rectangle]::new($x, $boxY, $nameW, $txtDoneName.Height)
+    $x += $nameW + [int][Math]::Round(16 * $s)
+    $capW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneFolderCap.Text, $lblDoneFolderCap.Font).Width + [int][Math]::Round(4 * $s)
+    $lblDoneFolderCap.Bounds = [System.Drawing.Rectangle]::new($x, $y, $capW, $rowH)
+    $x += $capW + [int][Math]::Round(4 * $s)
+    $browseW = [Math]::Max([int][Math]::Round(80 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($btnDoneBrowse.Text, $btnDoneBrowse.Font).Width + [int][Math]::Round(24 * $s))
+    $folderW = [Math]::Max(1, $Width - $padR - $browseW - $gap - $x)
+    $txtDoneFolder.Bounds = [System.Drawing.Rectangle]::new($x, $boxY, $folderW, $txtDoneFolder.Height)
+    $btnDoneBrowse.Bounds = [System.Drawing.Rectangle]::new($x + $folderW + $gap, $y, $browseW, $rowH)
+    $y += $rowH + $gap
+    $filesH = [Math]::Max([int][Math]::Round(20 * $s), $lblDoneFiles.Font.Height + 4)
+    $lblDoneFiles.Bounds = [System.Drawing.Rectangle]::new($padL, $y, $inner, $filesH)
+    $y += $filesH + $gap
+    $btnH = [int][Math]::Round(32 * $s)
+    $x = $padL
+    foreach ($b in @($btnDoneSave, $btnDoneOpen, $btnDoneNew)) {
+        $tw = [System.Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width
+        if ($b -eq $btnDoneNew) {   # its text is Itago while a recording runs; the width fits both
+            $tw = [Math]::Max([System.Windows.Forms.TextRenderer]::MeasureText('Bagong recording', $b.Font).Width,
+                              [System.Windows.Forms.TextRenderer]::MeasureText('Itago', $b.Font).Width)
+        }
+        $w = [Math]::Max([int][Math]::Round(120 * $s), $tw + [int][Math]::Round(32 * $s))
+        $b.Bounds = [System.Drawing.Rectangle]::new($x, $y, $w, $btnH)
+        $x += $w + $gap
+    }
+    $y += $btnH + [int][Math]::Round(10 * $s)
+    return [int]$y
+}
+
+# Undoes what Update-FeedLayout did for the panel: the transcript's top goes back to its plain
+# place (bottom kept, so the anchors never clamp it), then the canvas loses the extra height.
+function Reset-FeedGrowth {
+    if ($null -eq $txtLiveFeed) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $top = [int][Math]::Round(56 * $s)
+    if ($txtLiveFeed.Top -ne $top) {
+        $b = $txtLiveFeed.Bottom
+        $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $b - $top))
+    }
+    $grow = [int]$script:feedGrowH
+    $script:feedGrowH = 0
+    if ($grow -gt 0 -and $null -ne $pnlLive) { $pnlLive.Height = [Math]::Max(1, $pnlLive.Height - $grow) }
+}
+
+# Places the banner, the Tapos na panel and the transcript (called from Update-AppLayout and
+# whenever the banner or the panel shows or hides). They stack top to bottom; the transcript keeps
+# its bottom edge and its top moves below them. Under the panel the transcript keeps at least
+# 120 px: the Live canvas grows (the anchors move the bottom row down) and the viewport scrolls.
 function Update-FeedLayout {
     if ($null -eq $pnlBanner -or $null -eq $txtLiveFeed) { return }
+    Reset-FeedGrowth
     $s = [Math]::Max(1.0, [double]$script:UiScale)
     $bottom = $txtLiveFeed.Bottom
     $top = [int][Math]::Round(56 * $s)
     $bannerH = [int][Math]::Round(40 * $s)
+    $stackGap = [int][Math]::Round(8 * $s)
     $pnlBanner.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, $bannerH)
-    if ($script:feedBannerOn) { $top += $bannerH + [int][Math]::Round(8 * $s) }
+    if ($script:feedBannerOn) { $top += $bannerH + $stackGap }
+    if ($null -ne $pnlDone -and $script:donePanelOn) {
+        $doneH = Update-DoneLayout -Width $txtLiveFeed.Width -Scale $s
+        $pnlDone.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, $doneH)
+        $top += $doneH + $stackGap
+        $need = $top + [int][Math]::Round(120 * $s) - $bottom
+        if ($need -gt 0 -and $null -ne $pnlLive) {
+            $pnlLive.Height += $need
+            $script:feedGrowH = $need
+            $bottom = $txtLiveFeed.Bottom   # the anchors moved it down with the canvas
+        }
+    }
     $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $bottom - $top))
+    if ($null -ne $contentViewport -and $null -ne $pnlLive -and $null -ne $pnlFile) {
+        $body = if ($pnlFile.Visible) { $pnlFile } else { $pnlLive }   # Show-Tab runs this again
+        $scrollH = $body.Height + [int][Math]::Round($M * $s)
+        $min = $contentViewport.AutoScrollMinSize
+        if ($min.Height -ne $scrollH) { $contentViewport.AutoScrollMinSize = [System.Drawing.Size]::new($min.Width, $scrollH) }
+    }
     $pad = [int][Math]::Round(8 * $s)
     $bh = [int][Math]::Round(28 * $s)
     $by = [int][Math]::Floor(($bannerH - $bh) / 2)
@@ -5888,6 +6039,15 @@ function Set-FeedBanner {
     param([bool]$Visible)
     $script:feedBannerOn = $Visible
     $pnlBanner.Visible = $Visible
+    Update-FeedLayout
+}
+
+# Shows or hides the Tapos na panel. Visible reads false while the form is hidden, so the layout
+# follows $script:donePanelOn, as the banner follows $script:feedBannerOn.
+function Set-DonePanel {
+    param([bool]$Visible)
+    $script:donePanelOn = $Visible
+    $pnlDone.Visible = $Visible
     Update-FeedLayout
 }
 
@@ -6037,7 +6197,13 @@ function Update-AppLayout {
         $tabStrip.AutoScrollPosition = [Drawing.Point]::Empty
         $btnTabLive.Bounds = [Drawing.Rectangle]::new($margin,[int](14*$scale),[int](190*$scale),[int](34*$scale))
         $btnTabFile.Bounds = [Drawing.Rectangle]::new([int](($M+198)*$scale),[int](14*$scale),[int](190*$scale),[int](34*$scale))
-        $managerX = [int][Math]::Max($btnTabFile.Right+(16+170+8)*$scale,$form.ClientSize.Width-$margin-230*$scale)
+        # The finished-meetings chip sits after the File tab while it shows; the agent and model
+        # buttons move right of it, and the strip scrolls when they no longer fit.
+        $chipW = [int]([Windows.Forms.TextRenderer]::MeasureText('Mga natapos na meeting (99)',$btnDoneList.Font).Width+28*$scale)
+        $btnDoneList.Bounds = [Drawing.Rectangle]::new([int]($btnTabFile.Right+16*$scale),[int](14*$scale),$chipW,[int](34*$scale))
+        $btnDoneList.Visible = [bool]$script:doneListOn
+        $leftEdge = if ($script:doneListOn) { $btnDoneList.Right } else { $btnTabFile.Right }
+        $managerX = [int][Math]::Max($leftEdge+(16+170+8)*$scale,$form.ClientSize.Width-$margin-230*$scale)
         $btnManageModels.Bounds = [Drawing.Rectangle]::new($managerX,[int](14*$scale),[int](230*$scale),[int](34*$scale))
         $btnConnectAgent.Bounds = [Drawing.Rectangle]::new([int]($managerX-(170+8)*$scale),[int](14*$scale),[int](170*$scale),[int](34*$scale))
         $tabWidth = $btnManageModels.Right+$margin
@@ -6048,6 +6214,7 @@ function Update-AppLayout {
         $top = $headHeight+$tabHeight
         $contentViewport.Bounds = [Drawing.Rectangle]::new(0,$top,$form.ClientSize.Width,[Math]::Max(1,$form.ClientSize.Height-$top))
         $scroll = $contentViewport.AutoScrollPosition
+        Reset-FeedGrowth   # Update-FeedLayout below grows the canvas again for a showing panel
         for($pass=0;$pass -lt 2;$pass++) {
             $width=[int][Math]::Max(($FormW-2*$M)*$scale,$contentViewport.ClientSize.Width-2*$margin)
             $height=[int][Math]::Max($ContentH*$scale,$contentViewport.ClientSize.Height-$margin)
@@ -8433,6 +8600,7 @@ function Show-Tab([string]$Which) {
     $btnTabLive.Kind = if ($live) { 'Primary' } else { 'Ghost' }
     $btnTabFile.Kind = if ($live) { 'Ghost' } else { 'Primary' }
     $btnTabLive.Invalidate(); $btnTabFile.Invalidate()
+    try { Update-FeedLayout } catch { }   # the scroll extent follows the shown tab (a grown Live canvas)
     Sync-MicMonitor
 }
 $btnTabLive.Add_Click({ Show-Tab 'live' })
@@ -8620,7 +8788,7 @@ $screenTimer.Add_Tick({ try { Step-ScreenJobs } catch { } })
 # Stop or a File tab run is under way. Add-FinalPassJob starts it; it stops itself.
 $finalPassTimer = New-Object System.Windows.Forms.Timer
 $finalPassTimer.Interval = 250
-$finalPassTimer.Add_Tick({ try { Step-FinalPassJobs } catch { } })
+$finalPassTimer.Add_Tick({ try { Step-FinalPassJobs } catch { }; try { Step-DoneSaves } catch { } })
 
 # ==============================================================================
 #  COPY FOR AI / COPY AUDIO / CTRL+ALT+C
@@ -8979,6 +9147,546 @@ function Exit-RecordStop {
 }
 
 # ==============================================================================
+#  TAPOS NA PANEL / I-SAVE DITO (spec 5.5)
+# ==============================================================================
+# Every stopped session (a cancelled one too) becomes an entry: its session record, its final
+# pass job ($null when there is none), the name and folder typed for it, and its save state
+# ('idle', 'waiting', 'moving', 'saved' or 'error'). One panel shows one entry at a time; the
+# chip's menu reaches every entry until the app closes. I-save dito waits for the job and the
+# screen mux, then moves the whole set with SessionMove on its own thread; $finalPassTimer polls.
+$script:doneEntries  = New-Object System.Collections.ArrayList
+$script:doneSeq      = 0
+$script:doneShown    = $null    # the entry the panel shows
+$script:doneMoving   = $null    # the entry whose SessionMove runs (one at a time)
+$script:doneSig      = ''       # what the chip and the panel last showed
+$script:doneStepping = $false
+$script:DoneSuffixes = @('.wav', ' - Transcript.txt', '.json', '.wav.transcription.log', ' - Screen.mp4', ' - Screen.mkv', ' - Live')
+
+# The Stop part's record of a stopped session, read before the job takes its own copies.
+function New-DoneSession {
+    param([string]$SessionDir, [string]$MasterWav, [datetime]$StartLocal, [string]$Duration, $Store = $null,
+          [string]$LatestSnapshot = '', [double]$CloudSeconds = 0)
+    $screen = $null
+    foreach ($sj in @($script:screenJobs)) { if ($null -ne $sj -and $MasterWav -and [string]$sj.Wav -eq $MasterWav) { $screen = $sj } }
+    return @{
+        SessionDir = $SessionDir; MasterWav = $MasterWav; StartLocal = $StartLocal; Duration = $Duration
+        ScreenJob = $screen; Store = $Store; LatestSnapshot = $LatestSnapshot; CloudSeconds = $CloudSeconds; FinalTranscript = $null
+    }
+}
+
+function Get-DoneDefaultName {
+    param([datetime]$Start)
+    if ($Start -eq [datetime]::MinValue) { $Start = [datetime]::Now }
+    return ('Meeting ' + $Start.ToString('yyyy-MM-dd HH-mm', [Globalization.CultureInfo]::InvariantCulture))
+}
+
+# The last folder I-save dito used, while it exists; else the recording folder from Settings.
+function Get-DoneDefaultFolder {
+    $last = [string]$script:Settings['LastSaveFolder']
+    if ($last) { try { if ([IO.Directory]::Exists($last)) { return $last } } catch { } }
+    return [string]$script:Settings['SaveFolder']
+}
+
+# A new entry, added to the list. -Job $null: a session cancelled during Stop, or a restored
+# pending save; either counts as "final pass over".
+function New-DoneEntry {
+    param([hashtable]$Session, $Job = $null)
+    $script:doneSeq = [int]$script:doneSeq + 1
+    $entry = @{
+        Id = [int]$script:doneSeq; Session = $Session; Job = $Job
+        Name = (Get-DoneDefaultName $Session.StartLocal); Folder = (Get-DoneDefaultFolder)
+        State = 'idle'; Message = ''; Mover = $null; Journal = ''; Map = $null
+    }
+    if ($null -eq $script:doneEntries) { $script:doneEntries = New-Object System.Collections.ArrayList }
+    [void]$script:doneEntries.Add($entry)
+    return $entry
+}
+
+# The final transcript: the job's, else the session's; -Derive falls back to v1's name beside the WAV.
+function Get-DoneTranscriptPath {
+    param($Entry, [switch]$Derive)
+    if ($null -ne $Entry.Job -and $Entry.Job.FinalTranscript) { return [string]$Entry.Job.FinalTranscript }
+    if ($Entry.Session.FinalTranscript) { return [string]$Entry.Session.FinalTranscript }
+    if (-not $Derive) { return '' }
+    $wav = [string]$Entry.Session.MasterWav
+    if (-not $wav) { return '' }
+    return [IO.Path]::Combine([IO.Path]::GetDirectoryName($wav), [IO.Path]::GetFileNameWithoutExtension($wav) + '_Transcript.txt')
+}
+
+function Get-DoneScreenJob {
+    param($Entry)
+    if ($null -ne $Entry.Session.ScreenJob) { return $Entry.Session.ScreenJob }
+    if ($null -ne $Entry.Job) { return $Entry.Job.ScreenJob }
+    return $null
+}
+
+function Get-DoneTitleText {
+    param($Entry)
+    $d = [string]$Entry.Session.Duration
+    $ts = [TimeSpan]::Zero
+    if ([TimeSpan]::TryParse($d, [Globalization.CultureInfo]::InvariantCulture, [ref]$ts)) {
+        $h = [int][Math]::Floor($ts.TotalHours)
+        $d = if ($h -gt 0) { '{0}:{1:00}:{2:00}' -f $h, $ts.Minutes, $ts.Seconds } else { '{0:00}:{1:00}' -f $ts.Minutes, $ts.Seconds }
+    }
+    return ([string][char]0x2713 + ' Tapos na ang recording ' + [char]0xB7 + ' ' + $d)
+}
+
+# The panel's "what moves" lines.
+function Get-DoneFileList {
+    param($Entry)
+    $lines = New-Object System.Collections.ArrayList
+    [void]$lines.Add('Audio (.wav)')
+    [void]$lines.Add('Final transcript (.txt)')
+    [void]$lines.Add('Live notes (transcript.md + status + metrics)')
+    $dir = [string]$Entry.Session.SessionDir
+    try {
+        $snaps = [IO.Path]::Combine($dir, 'snapshots')
+        if ($dir -and [IO.Directory]::Exists($snaps) -and @([IO.Directory]::GetFiles($snaps, '*.jpg')).Count -gt 0) { [void]$lines.Add('Snapshots') }
+    } catch { }
+    $sj = Get-DoneScreenJob $Entry
+    $mp4 = $false
+    if ($null -ne $sj) {
+        $mp4 = ($sj.Mp4 -and [IO.File]::Exists([string]$sj.Mp4)) -or ($null -ne $script:screenJobs -and $script:screenJobs.Contains($sj))
+    } elseif ($Entry.Session.MasterWav) {
+        try { $mp4 = [IO.File]::Exists([IO.Path]::ChangeExtension([string]$Entry.Session.MasterWav, '.mp4')) } catch { }
+    }
+    if ($mp4) { [void]$lines.Add('Screen recording (.mp4)') }
+    return ,$lines.ToArray()
+}
+
+# The set's members that exist now, each with its target <folder>\<Resolved><suffix>.
+function Get-DoneMoveItems {
+    param($Entry, [string]$Resolved)
+    $s = $Entry.Session
+    $folder = [string]$Entry.Folder
+    $wav = [string]$s.MasterWav
+    if (-not $wav -or -not $folder) { return }
+    $dir = [IO.Path]::GetDirectoryName($wav)
+    $base = [IO.Path]::GetFileNameWithoutExtension($wav)
+    $txt = Get-DoneTranscriptPath $Entry -Derive
+    $outBase = if ($txt.EndsWith('_Transcript.txt', [StringComparison]::OrdinalIgnoreCase)) { $txt.Substring(0, $txt.Length - 15) } else { [IO.Path]::Combine($dir, $base) }
+    $sj = Get-DoneScreenJob $Entry
+    $mp4 = if ($null -ne $sj -and $sj.Mp4) { [string]$sj.Mp4 } else { [IO.Path]::Combine($dir, $base + '.mp4') }
+    $mkv = if ($null -ne $sj -and $sj.Mkv) { [string]$sj.Mkv } else { [IO.Path]::Combine($dir, $base + '_screen.mkv') }
+    $live = if ($s.SessionDir) { ([string]$s.SessionDir).TrimEnd('\', '/') } else { [IO.Path]::Combine($dir, $base + '_live') }
+    $set = @(
+        @($wav, '.wav', $false), @($txt, ' - Transcript.txt', $false), @(($outBase + '.json'), '.json', $false),
+        @(($wav + '.transcription.log'), '.wav.transcription.log', $false), @($mp4, ' - Screen.mp4', $false),
+        @($mkv, ' - Screen.mkv', $false), @($live, ' - Live', $true)
+    )
+    $seen = @{}
+    foreach ($m in $set) {
+        $src = [string]$m[0]
+        if (-not $src -or $seen.ContainsKey($src)) { continue }
+        $exists = if ($m[2]) { [IO.Directory]::Exists($src) } else { [IO.File]::Exists($src) }
+        if (-not $exists) { continue }
+        $seen[$src] = $true
+        $item = New-Object AudioEngine.MoveItem
+        $item.Source = $src
+        $item.Target = [IO.Path]::Combine($folder, $Resolved + [string]$m[1])
+        $item.IsDirectory = [bool]$m[2]
+        $item
+    }
+}
+
+# Chip item text (spec table, first match wins).
+function Get-DoneStateText {
+    param($Entry)
+    $ell = [string][char]0x2026
+    switch ([string]$Entry.State) {
+        'saved'  { return ([string][char]0x2713 + ' Na-save') }
+        'moving' { return ('Inililipat' + $ell) }
+        'error'  { return 'Hindi na-save' }
+    }
+    $job = $Entry.Job
+    if ($null -ne $job) {
+        if ($job.Paused) { return 'Naka-pause habang nagre-record' }
+        $st = [string]$job.State
+        if ($st -eq 'queued') { return 'Naghihintay' }
+        if (@('converting', 'gain', 'transcribing', 'formatting') -contains $st) { return ('Ginagawa' + $ell + ' ' + [int]$job.Progress + '%') }
+        if (@('failed', 'cancelled') -contains $st) { return 'Walang final transcript' }
+    }
+    return ([string][char]0x2713 + ' Handa')
+}
+
+# The panel's progress line (same table).
+function Get-DoneProgressText {
+    param($Entry)
+    $ell = [string][char]0x2026
+    switch ([string]$Entry.State) {
+        'saved'  {
+            $t = [string][char]0x2713 + ' Na-save sa ' + [string]$Entry.Folder
+            if ($Entry.Message) { $t += ' ' + [string]$Entry.Message }   # a leftover old copy
+            return $t
+        }
+        'moving' { return ('Inililipat ang mga file' + $ell) }
+        'error'  { return [string]$Entry.Message }
+    }
+    $job = $Entry.Job
+    if ($null -ne $job) {
+        if ($job.Paused) { return 'Naka-pause habang nagre-record' }
+        $st = [string]$job.State
+        if ($st -eq 'queued') { return 'Naghihintay ng final transcript' }
+        if (@('converting', 'gain', 'transcribing', 'formatting') -contains $st) {
+            if ($Entry.State -eq 'waiting') { return 'Ise-save pagkatapos ng final transcript' }
+            return ('Ginagawa ang final transcript' + $ell + ' ' + [int]$job.Progress + '%')
+        }
+        if (@('failed', 'cancelled') -contains $st) { return 'Hindi natapos ang final transcript.' }
+    }
+    return ([string][char]0x2713 + ' Final transcript handa na')
+}
+
+# Copies the typed name and folder into the entry the panel shows, while they are still editable.
+function Save-DoneEntryFields {
+    $e = $script:doneShown
+    if ($null -eq $e -or @('idle', 'error') -notcontains [string]$e.State) { return }
+    $e.Name = [string]$txtDoneName.Text
+    $e.Folder = [string]$txtDoneFolder.Text
+}
+
+# Refreshes the panel from the entry it shows (never touches the typed fields).
+function Update-DonePanel {
+    $e = $script:doneShown
+    if ($null -eq $e) { return }
+    $lblDoneTitle.Text = Get-DoneTitleText $e
+    $lblDoneProgress.Text = Get-DoneProgressText $e
+    $lblDoneCost.Visible = ([double]$e.Session.CloudSeconds -gt 0)
+    $prefix = if ($e.State -eq 'saved') { 'Nailipat: ' } else { 'Ililipat: ' }
+    $lblDoneFiles.Text = $prefix + ((Get-DoneFileList $e) -join (' ' + [char]0xB7 + ' '))
+    $locked = @('waiting', 'moving', 'saved') -contains [string]$e.State
+    $txtDoneName.ReadOnly = $locked
+    $btnDoneBrowse.Enabled = -not $locked
+    $btnDoneSave.Enabled = -not $locked
+    $btnDoneNew.Text = if ($script:recordingSessionActive) { 'Itago' } else { 'Bagong recording' }
+}
+
+function Show-DoneEntry {
+    param($Entry)
+    if ($null -eq $Entry) { return }
+    Save-DoneEntryFields
+    $script:doneShown = $Entry
+    $txtDoneName.Text = [string]$Entry.Name
+    $txtDoneFolder.Text = [string]$Entry.Folder
+    Update-DonePanel
+    Set-DonePanel $true
+}
+
+function Hide-DonePanel {
+    Save-DoneEntryFields
+    $script:doneShown = $null
+    Set-DonePanel $false
+}
+
+# $mnuDoneList item Click. Works while a recording runs: the panel then sits above the live feed.
+function Invoke-DoneListPick {
+    param([int]$Id)
+    foreach ($e in @($script:doneEntries)) {
+        if ($null -ne $e -and [int]$e.Id -eq $Id) { Show-DoneEntry -Entry $e; return }
+    }
+}
+
+# $btnDoneNew Click ("Bagong recording", "Itago" while recording). Spec 5.3: Record is the only
+# start path, so this only hides the panel, and clears the feed when no recording runs.
+function Invoke-DoneNew {
+    $busy = [bool]($script:recordingSessionActive -or $script:finalizing)
+    Hide-DonePanel
+    if ($busy) { return }
+    $txtLiveFeed.Clear()
+    Reset-LiveFeed
+    Set-Pill $pillLive 'IDLE' 'idle'
+}
+
+# $btnDoneOpen Click: the saved folder, else the folder the WAV is in now.
+function Invoke-DoneOpen {
+    $e = $script:doneShown
+    if ($null -eq $e) { return }
+    $dir = if ($e.State -eq 'saved') { [string]$e.Folder } else { [IO.Path]::GetDirectoryName([string]$e.Session.MasterWav) }
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-Toast 'Wala na ang folder'; return }
+    [void][Diagnostics.Process]::Start((Join-Path $env:WINDIR 'explorer.exe'), ('"' + $dir + '"'))
+}
+
+# The chip: text, visibility, and its menu rebuilt (oldest first; each item's Tag is the entry Id).
+function Update-DoneList {
+    $n = @($script:doneEntries).Count
+    $btnDoneList.Text = 'Mga natapos na meeting (' + $n + ')'
+    $on = $n -gt 0
+    $btnDoneList.Visible = $on
+    $mnuDoneList.Items.Clear()
+    foreach ($e in @($script:doneEntries)) {
+        if ($null -eq $e) { continue }
+        $mi = New-Object System.Windows.Forms.ToolStripMenuItem(([string]$e.Name + ' ' + [char]0x2014 + ' ' + (Get-DoneStateText $e)))
+        $mi.Tag = [int]$e.Id
+        $mi.Add_Click({ param($s, $a) try { Invoke-DoneListPick -Id ([int]$s.Tag) } catch { } })
+        [void]$mnuDoneList.Items.Add($mi)
+    }
+    if ($on -ne [bool]$script:doneListOn) {
+        $script:doneListOn = $on
+        Update-AppLayout
+    }
+}
+
+# Exact copy for a failed move. 'other' (and the mover's 'crash') carry the mover's message.
+function Get-DoneErrorText {
+    param([string]$Kind, [string]$Path, [string]$Folder, [string]$Message = '')
+    $tail = ' Walang nailipat; nasa dating lugar pa ang lahat ng file.'
+    $file = [string]$Path
+    try { if ($Path) { $file = [IO.Path]::GetFileName($Path.TrimEnd('\', '/')) } } catch { }
+    switch ($Kind) {
+        'missing'  { return ('Wala na ang folder na ito: ' + $Folder + $tail) }
+        'denied'   { return ('Walang pahintulot magsulat sa folder: ' + $Folder + $tail) }
+        'full'     { return ('Puno na ang disk sa ' + $Folder + '.' + $tail) }
+        'inuse'    { return ('Ginagamit pa ng ibang app ang ' + $file + '. Isara ito at subukan ulit.' + $tail) }
+        'toolong'  { return ('Masyadong mahaba ang pangalan o folder path.' + $tail) }
+        'leftover' { return ('Nailipat na, pero naiwan ang lumang kopya ng ' + $file + '.') }
+    }
+    return ('Hindi nailipat: ' + $Message + $tail)
+}
+
+# pending-save.json next to settings.json: every save asked for and not done, and an error whose
+# move journal is still there (the next start finishes it). Written atomically.
+function Write-PendingSaves {
+    $list = New-Object System.Collections.ArrayList
+    foreach ($e in @($script:doneEntries)) {
+        if ($null -eq $e) { continue }
+        $pending = (@('waiting', 'moving') -contains [string]$e.State) -or ($e.State -eq 'error' -and $e.Journal)
+        if (-not $pending) { continue }
+        [void]$list.Add([ordered]@{
+            sessionDir = [string]$e.Session.SessionDir; masterWav = [string]$e.Session.MasterWav
+            finalTranscript = [string](Get-DoneTranscriptPath $e); name = [string]$e.Name; folder = [string]$e.Folder; journal = [string]$e.Journal
+        })
+    }
+    $path = [IO.Path]::Combine($AppDataDir, 'pending-save.json')
+    $json = ConvertTo-Json -InputObject ([ordered]@{ version = 1; entries = @($list.ToArray()) }) -Depth 4
+    $temp = $path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding($false)))
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, [NullString]::Value) }   # a plain $null becomes '' and throws
+        else { [IO.File]::Move($temp, $path) }
+    } catch { }
+    finally { if ([IO.File]::Exists($temp)) { try { [IO.File]::Delete($temp) } catch { } } }
+}
+
+# The saved list, or nothing when the file is missing or unreadable. Each item has sessionDir,
+# masterWav, finalTranscript, name, folder and journal (Task 14 completes them at start).
+function Read-PendingSaves {
+    $path = [IO.Path]::Combine($AppDataDir, 'pending-save.json')
+    if (-not [IO.File]::Exists($path)) { return }
+    try { $o = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return }
+    if ($null -eq $o -or [int]$o.version -ne 1) { return }
+    foreach ($x in @($o.entries)) {
+        if ($null -eq $x) { continue }
+        [pscustomobject]@{
+            sessionDir = [string]$x.sessionDir; masterWav = [string]$x.masterWav; finalTranscript = [string]$x.finalTranscript
+            name = [string]$x.name; folder = [string]$x.folder; journal = [string]$x.journal
+        }
+    }
+}
+
+# I-save dito: the typed fields, a sanitized name, then the entry waits (Step-DoneSaves moves it).
+function Request-DoneSave {
+    param($Entry)
+    if ($null -eq $Entry) { return }
+    Save-DoneEntryFields
+    if (@('idle', 'error') -notcontains [string]$Entry.State) { return }
+    $Entry.Name = [AudioEngine.SessionNames]::Sanitize([string]$Entry.Name)
+    if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder }
+    if ($script:doneShown -eq $Entry) { $txtDoneName.Text = $Entry.Name; $txtDoneFolder.Text = $Entry.Folder }
+    $Entry.State = 'waiting'
+    $Entry.Message = ''
+    $Entry.Journal = ''
+    Write-PendingSaves
+    if ($script:doneShown -eq $Entry) { Update-DonePanel }
+    $script:doneSig = ''
+    if ($null -ne $finalPassTimer) { $finalPassTimer.Start() }
+}
+
+# The move may begin: the final pass is over, the store is finished and disposed (ruling 4: the
+# job disposes it on every ending; the cancel-at-Stop branch does too), and the mux is done.
+function Test-DoneReady {
+    param($Entry)
+    $job = $Entry.Job
+    if ($null -ne $job -and @('done', 'failed', 'cancelled') -notcontains [string]$job.State) { return $false }
+    $stores = @($Entry.Session.Store)
+    if ($null -ne $job) { $stores += $job.Store }
+    foreach ($st in $stores) {
+        if ($null -eq $st) { continue }
+        try { if (-not [bool]$st.IsDisposed) { return $false } } catch { return $false }
+    }
+    $sj = Get-DoneScreenJob $Entry
+    if ($null -ne $sj -and $null -ne $script:screenJobs -and $script:screenJobs.Contains($sj)) { return $false }
+    return $true
+}
+
+function Set-DoneError {
+    param($Entry, [string]$Kind, [string]$Path, [string]$Message)
+    if (-not $Kind -or $Kind -eq 'crash') { $Kind = 'other' }
+    $Entry.Message = Get-DoneErrorText $Kind $Path ([string]$Entry.Folder) $Message
+    $Entry.State = 'error'
+}
+
+# Resolves the names, records the journal in pending-save.json, then starts the mover thread.
+function Start-DoneMove {
+    param($Entry)
+    $folder = [string]$Entry.Folder
+    $err = $null
+    $resolved = $null
+    try { $resolved = [AudioEngine.SessionNames]::Resolve($folder, [string]$Entry.Name, [string[]]$script:DoneSuffixes, [ref]$err) }
+    catch { Set-DoneError $Entry 'other' $folder $_.Exception.Message; Write-PendingSaves; return }
+    if ($err -or -not $resolved) { Set-DoneError $Entry $(if ($err) { [string]$err } else { 'other' }) $folder 'walang malayang pangalan'; Write-PendingSaves; return }
+    $items = @(Get-DoneMoveItems $Entry $resolved)
+    if ($items.Count -eq 0) { Set-DoneError $Entry 'other' $folder 'wala nang file na ililipat'; Write-PendingSaves; return }
+    $Entry.Map = @{}
+    foreach ($it in $items) { $Entry.Map[$it.Source] = $it.Target }
+    $Entry.Journal = [IO.Path]::Combine($folder, $resolved + '.move.json')
+    $Entry.State = 'moving'
+    Write-PendingSaves
+    $script:doneMoving = $Entry
+    try { $Entry.Mover = [AudioEngine.SessionMove]::Begin($folder, $Entry.Journal, [AudioEngine.MoveItem[]]$items) }
+    catch {
+        $script:doneMoving = $null
+        $Entry.Journal = ''
+        Set-DoneError $Entry 'other' $folder $_.Exception.Message
+        Write-PendingSaves
+    }
+}
+
+# The mover is done: the app follows the new paths, or the entry shows the plain error.
+function Complete-DoneMove {
+    param($Entry)
+    $m = $Entry.Mover
+    $Entry.Mover = $null
+    if ($m.Ok -or $m.ErrorKind -eq 'leftover') {
+        try { Complete-SessionMove -Entry $Entry -Map $Entry.Map } catch { }
+        $Entry.State = 'saved'
+        $Entry.Message = if ($m.Ok) { '' } else { Get-DoneErrorText 'leftover' ([string]$m.ErrorPath) ([string]$Entry.Folder) }
+        $Entry.Journal = ''
+        $script:Settings.LastSaveFolder = [string]$Entry.Folder
+        Export-AppSettings
+    } else {
+        Set-DoneError $Entry ([string]$m.ErrorKind) ([string]$m.ErrorPath) ([string]$m.ErrorMessage)
+        # Nothing moved unless the mover kept its journal for the next start.
+        if (-not ($Entry.Journal -and [IO.File]::Exists($Entry.Journal))) { $Entry.Journal = '' }
+    }
+    Write-PendingSaves
+}
+
+# $finalPassTimer tick: polls the running move, begins the next ready one, refreshes the chip and
+# the panel when anything changed, and keeps the timer on while a save waits or the shown job runs.
+function Step-DoneSaves {
+    if ($script:doneStepping) { return }
+    $script:doneStepping = $true
+    try {
+        $m = $script:doneMoving
+        if ($null -ne $m -and ($null -eq $m.Mover -or $m.Mover.Done)) {
+            $script:doneMoving = $null
+            if ($null -ne $m.Mover) { Complete-DoneMove $m }
+        }
+        if ($null -eq $script:doneMoving) {
+            foreach ($e in @($script:doneEntries)) {
+                if ($null -ne $e -and $e.State -eq 'waiting' -and (Test-DoneReady $e)) { Start-DoneMove $e; break }
+            }
+        }
+        $sig = (@($script:doneEntries) | ForEach-Object { if ($null -ne $_) { [string]$_.Id + '|' + $_.Name + '|' + (Get-DoneStateText $_) + '|' + (Get-DoneProgressText $_) } }) -join "`n"
+        $sig += "`n" + [string]$script:recordingSessionActive
+        if ($sig -ne $script:doneSig) {
+            $script:doneSig = $sig
+            Update-DoneList
+            if ($null -ne $script:doneShown) { Update-DonePanel }
+        }
+        $need = $null -ne $script:doneMoving
+        foreach ($e in @($script:doneEntries)) {
+            if ($null -eq $e) { continue }
+            if ($e.State -eq 'waiting') { $need = $true }
+            if ($e -eq $script:doneShown -and $null -ne $e.Job -and @('done', 'failed', 'cancelled') -notcontains [string]$e.Job.State) { $need = $true }
+        }
+        if ($need -and $null -ne $finalPassTimer -and -not $finalPassTimer.Enabled) { $finalPassTimer.Start() }
+    } finally { $script:doneStepping = $false }
+}
+
+# After a move: status.json, the MCP pointer, transcript.md's "Final transcript:" line, the final
+# transcript's header, the app's own state (only for the session it still holds, between
+# recordings) and the entry and its job follow the new paths. Each step is best effort.
+function Complete-SessionMove {
+    param($Entry, [hashtable]$Map)
+    $s = $Entry.Session
+    $job = $Entry.Job
+    $oldDir = ([string]$s.SessionDir).TrimEnd('\', '/')
+    $oldWav = [string]$s.MasterWav
+    $oldTxt = Get-DoneTranscriptPath $Entry -Derive
+    $newDir = if ($oldDir -and $Map.ContainsKey($oldDir)) { [string]$Map[$oldDir] } else { $oldDir }
+    $newWav = if ($oldWav -and $Map.ContainsKey($oldWav)) { [string]$Map[$oldWav] } else { $oldWav }
+    $newTxt = if ($oldTxt -and $Map.ContainsKey($oldTxt)) { [string]$Map[$oldTxt] } else { '' }
+    if (-not $newTxt) { $oldTxt = '' }
+    $oldSnap = [string]$s.LatestSnapshot
+    if (-not $oldSnap -and $newDir) {
+        try { $oldSnap = [string](([IO.File]::ReadAllText([IO.Path]::Combine($newDir, 'status.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).latestSnapshot) } catch { $oldSnap = '' }
+    }
+    $newSnap = ''
+    if ($oldSnap -and $oldDir -and $oldSnap.StartsWith($oldDir + '\', [StringComparison]::OrdinalIgnoreCase)) { $newSnap = $newDir + $oldSnap.Substring($oldDir.Length) }
+    if ($newDir) { try { [void][AudioEngine.LiveStore]::RewriteStatusPaths($newDir, $newWav, $newTxt, $newSnap) } catch { } }
+    if ($oldDir -and $newDir -ne $oldDir) { try { [void][AudioEngine.LiveStore]::MovePointer([string]$script:LivePointerPath, $oldDir, $newDir) } catch { } }
+    if ($newTxt -and $newDir) { try { [void][AudioEngine.LiveStore]::RewriteFinalTranscriptLine([IO.Path]::Combine($newDir, 'transcript.md'), $oldTxt, $newTxt) } catch { } }
+    if ($newTxt) { try { [void](Update-TranscriptHeaderPaths -Path $newTxt -OldWav $oldWav -NewWav $newWav) } catch { } }
+    $current = ($oldDir -and [string]::Equals(([string]$script:liveSessionDir).TrimEnd('\', '/'), $oldDir, [StringComparison]::OrdinalIgnoreCase)) -or
+               ($oldWav -and [string]::Equals([string]$script:masterWav, $oldWav, [StringComparison]::OrdinalIgnoreCase))
+    $recording = [bool]$script:recordingSessionActive
+    try { if ([AudioEngine.CoreAudio]::IsRecording) { $recording = $true } } catch { }
+    if ($current -and -not $recording) {
+        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { }
+        $script:masterWav = $newWav
+        if ($oldDir) { $script:liveSessionDir = $newDir }
+        $snapNow = [string]$script:liveLatestSnapshot
+        if ($snapNow -and $oldDir -and $snapNow.StartsWith($oldDir + '\', [StringComparison]::OrdinalIgnoreCase)) { $script:liveLatestSnapshot = $newDir + $snapNow.Substring($oldDir.Length) }
+        elseif ($newSnap) { $script:liveLatestSnapshot = $newSnap }
+    }
+    if ($oldDir) { $s.SessionDir = $newDir }
+    $s.MasterWav = $newWav
+    if ($newTxt) { $s.FinalTranscript = $newTxt }
+    $s.LatestSnapshot = $newSnap
+    if ($null -ne $s.Store) { try { $s.Store.Info.MasterWav = $newWav; if ($newTxt) { $s.Store.Info.FinalTranscript = $newTxt } } catch { } }
+    if ($null -ne $job) {
+        if ($oldDir) { $job.SessionDir = $newDir }
+        $job.MasterWav = $newWav
+        if ($newTxt) { $job.FinalTranscript = $newTxt }
+    }
+}
+
+# The cancel-at-Stop branch (the app is closing; FormClosing deferred it during this Stop): no
+# final pass, as in v1. The store is finished with the undrained note and disposed here.
+function Complete-CancelledStop {
+    param([string]$note)
+    $failureMessage = 'Cancelled by user.'
+    $diagnosticLog = $script:masterWav + '.transcription.log'
+    Add-Line $txtLiveFeed "[error] $failureMessage"
+    try { [IO.File]::WriteAllText($diagnosticLog, ((Get-Date -Format s)+"`r`n"+$failureMessage+"`r`nAudio: "+$script:masterWav), (New-Object Text.UTF8Encoding($true))); Add-Line $txtLiveFeed "Diagnostic log: $diagnosticLog" } catch { }
+    $feedTimer.Stop()
+    if ($null -ne $script:liveStore) {
+        try { Update-LiveFeed -Force } catch { }
+        try { $script:liveStore.Finish($null, $(if ($note) { $note } else { Get-LiveEndNote $script:liveStore })) } catch { }
+        try { Update-LiveFeed -Force } catch { }
+        try { $script:liveStore.Dispose() } catch { }
+    }
+    Set-Pill $pillLive 'CANCELLED' 'error'
+    $lblStreamInfo.Text = 'Audio kept. ' + $failureMessage
+}
+
+# Panel and chip handlers (UI-thread Click events).
+$btnDoneList.Add_Click({ try { $mnuDoneList.Show($btnDoneList, 0, $btnDoneList.Height) } catch { } })
+$btnDoneSave.Add_Click({ try { if ($null -ne $script:doneShown) { Request-DoneSave $script:doneShown; Step-DoneSaves } } catch { } })
+$btnDoneOpen.Add_Click({ try { Invoke-DoneOpen } catch { } })
+$btnDoneNew.Add_Click({ try { Invoke-DoneNew } catch { } })
+$btnDoneBrowse.Add_Click({
+    try {
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        try {
+            $dlg.Description = 'Saan ise-save ang meeting?'
+            if ($txtDoneFolder.Text -and [IO.Directory]::Exists($txtDoneFolder.Text)) { $dlg.SelectedPath = $txtDoneFolder.Text }
+            if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $txtDoneFolder.Text = $dlg.SelectedPath; Save-DoneEntryFields }
+        } finally { $dlg.Dispose() }
+    } catch { }
+})
+
+# ==============================================================================
 #  RECORD BUTTON
 # ==============================================================================
 $btnRecord.Add_Click({
@@ -9056,6 +9764,7 @@ $btnRecord.Add_Click({
         $chkSys.Enabled = $false; $chkMic.Enabled = $false
         $cmbOutputDev.Enabled = $false; $cmbInputDev.Enabled = $false; $btnRefreshDev.Enabled = $false
         $btnTabFile.Enabled = $false
+        try { Hide-DonePanel } catch { }   # the chip still reaches every finished meeting
         $txtLiveFeed.Clear()
         Reset-LiveFeed
         Reset-LagWarning
@@ -9154,33 +9863,40 @@ $btnRecord.Add_Click({
 
     try { [AudioEngine.CoreAudio]::StopRecording() } catch { }
 
+    # Spec 5.5: the session record for the Tapos na entry, read before the job takes its copies.
+    $startLocal = $script:liveStart
+    if ($null -ne $script:liveStore) { try { $startLocal = $script:liveStore.Info.StartLocal } catch { } }
+    $doneSession = $null
+    try {
+        $doneSession = New-DoneSession -SessionDir $script:liveSessionDir -MasterWav $script:masterWav -StartLocal $startLocal `
+                                       -Duration $lblDuration.Text -Store $script:liveStore -LatestSnapshot $script:liveLatestSnapshot
+    } catch { }
+    $doneJob = $null
+
     if ($script:cancelRequested) {
         # The app is closing (FormClosing deferred it during this Stop): no final pass, as in v1.
-        $failureMessage = 'Cancelled by user.'
-        $diagnosticLog = $script:masterWav + '.transcription.log'
-        Add-Line $txtLiveFeed "[error] $failureMessage"
-        try { [IO.File]::WriteAllText($diagnosticLog, ((Get-Date -Format s)+"`r`n"+$failureMessage+"`r`nAudio: "+$script:masterWav), (New-Object Text.UTF8Encoding($true))); Add-Line $txtLiveFeed "Diagnostic log: $diagnosticLog" } catch { }
-        $feedTimer.Stop()
-        if ($null -ne $script:liveStore) {
-            try { Update-LiveFeed -Force } catch { }
-            try { $script:liveStore.Finish($null, $(if ($note) { $note } else { Get-LiveEndNote $script:liveStore })) } catch { }
-            try { Update-LiveFeed -Force } catch { }
-            try { $script:liveStore.Dispose() } catch { }
-        }
-        Set-Pill $pillLive 'CANCELLED' 'error'
-        $lblStreamInfo.Text = 'Audio kept. ' + $failureMessage
+        Complete-CancelledStop -Note $note
     } else {
         # Spec 5.7: the final pass is a background job with its own copy of what it
         # needs, read now; $finalPassTimer runs it, so Record is usable once this returns.
         $finalModel = Get-SelectedModel $cmbFinalModel
-        $startLocal = $script:liveStart
-        if ($null -ne $script:liveStore) { try { $startLocal = $script:liveStore.Info.StartLocal } catch { } }
         $job = New-FinalPassJob -Store $script:liveStore -MasterWav $script:masterWav -SessionDir $script:liveSessionDir -Model $finalModel `
                                 -Language (Get-FinalPassLanguage -Model $finalModel -Locked $finalLocked -Selected (Get-LangCode $cmbLang)) `
                                 -LiveLabel $liveLabel -Vocabulary $txtLiveKeywords.Text -Duration $lblDuration.Text -StartLocal $startLocal -Note $note
         Add-FinalPassJob $job
+        $doneJob = $job
         try { Update-LiveFeed -Force } catch { }
         $feedTimer.Stop()
+    }
+
+    # Every stopped session gets an entry, a cancelled one included; the panel shows it.
+    if ($null -ne $doneSession) {
+        try {
+            $doneEntry = New-DoneEntry -Session $doneSession -Job $doneJob
+            Update-DoneList
+            Show-DoneEntry -Entry $doneEntry
+            if ($null -ne $finalPassTimer) { $finalPassTimer.Start() }
+        } catch { }
     }
 
     $btnRecord.Text = 'Start Recording'
