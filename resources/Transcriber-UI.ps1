@@ -3468,7 +3468,7 @@ namespace ScreenTools
 # ==============================================================================
 $script:Settings = @{
     OutputDevice = ''; InputDevice = ''; UseSystem = $true; UseMic = $true
-    LiveModel = ''; FinalModel = ''; FileModel = ''; Language = 'auto'
+    LiveModel = ''; FinalModel = ''; FileModel = ''; Language = 'taglish'
     SaveFolder = [Environment]::GetFolderPath('Desktop'); Vocabulary = ''
     FileVocabulary = ''; SystemGain = 100; MicGain = 100
     CopyMinutes = 5   # Copy for AI range: 0 = whole meeting
@@ -4297,8 +4297,10 @@ $cardRec.Controls.Add($cmbFinalModel)
 
 $cardRec.Controls.Add((New-FieldLabel 'Language' (20 + ($colW + 12) * 2) 58))
 $cmbLang = New-AppCombo -X (20 + ($colW + 12) * 2) -Y 76 -W $colW
-$script:LangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')   # same order as the items
-[void]$cmbLang.Items.AddRange(@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))
+$script:LangCodes = @('taglish', 'tl', 'en', 'auto')   # same order as the items
+# live v2 5.3: a saved v1 code outside the four quick choices is appended as a fifth item at startup
+$script:LangExtraNames = @{es='Spanish';ja='Japanese';zh='Chinese';ko='Korean'}
+[void]$cmbLang.Items.AddRange(@('Taglish', 'Tagalog', 'English', 'Auto'))
 $cmbLang.SelectedIndex = 0
 $cardRec.Controls.Add($cmbLang)
 
@@ -4625,6 +4627,9 @@ function Remove-FeedPartial {
 
 function Get-LangCode($Combo) {
     switch ("$($Combo.SelectedItem)") {
+        'Taglish'            { 'taglish' }
+        'Tagalog'            { 'tl' }
+        'Auto'               { 'auto' }
         'Taglish (Tagalog + English)' { 'taglish' }
         'English'            { 'en' }
         'Filipino / Tagalog' { 'tl' }
@@ -6597,7 +6602,15 @@ function Update-ModelCombos {
 
 # Startup only. Never call this from a refresh: it would undo what the user picked since.
 function Restore-LanguageSelection {
-    $langIndex = [Array]::IndexOf($script:LangCodes, ([string]$script:Settings.Language))
+    $code = [string]$script:Settings.Language
+    $langIndex = [Array]::IndexOf($script:LangCodes, $code)
+    if ($langIndex -lt 0 -and $null -ne $script:LangExtraNames -and $script:LangExtraNames.ContainsKey($code)) {
+        # A v1 choice (es/ja/zh/ko) is kept as is: append it as an extra item so the bar shows it.
+        [void]$cmbLang.Items.Add([string]$script:LangExtraNames[$code])
+        $script:LangCodes = @($script:LangCodes) + $code
+        $langIndex = $script:LangCodes.Count - 1
+    }
+    if ($langIndex -lt 0) { $langIndex = [Array]::IndexOf($script:LangCodes, 'auto') }   # unknown values load as auto
     $cmbLang.SelectedIndex = if ($langIndex -ge 0) { $langIndex } else { 0 }
 }
 

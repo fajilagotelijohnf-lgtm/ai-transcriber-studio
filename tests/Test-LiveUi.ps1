@@ -440,11 +440,13 @@ Check 'stop handler reads the live language after the drain, and says not record
  Require ($sr -gt 0 -and $uf -gt $sr) 'status.json not told recording=false right after capture stops'
 }
 $form.Dispose()
-Check 'language combo offers the eight modes and file combo is unchanged' {
+Check 'language selector offers Taglish, Tagalog, English, Auto with Taglish default' {
  $src=$source
- Require ($src.Contains("@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean')")) 'live language items wrong'
- Require ($src.Contains("$cmbLang.Add_SelectedIndexChanged(")) 'combo change not wired'
- Require ($src.Contains("$script:LangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')")) 'LangCodes not defined in item order'
+ Require ($src.Contains('[void]$cmbLang.Items.AddRange(@(''Taglish'', ''Tagalog'', ''English'', ''Auto''))')) 'live language items wrong'
+ Require ($src.Contains('$cmbLang.Add_SelectedIndexChanged(')) 'combo change not wired'
+ Require ($src.Contains('$script:LangCodes = @(''taglish'', ''tl'', ''en'', ''auto'')')) 'LangCodes not defined in item order'
+ Require ($src.Contains('$script:LangExtraNames = @{es=''Spanish'';ja=''Japanese'';zh=''Chinese'';ko=''Korean''}')) 'extra language names missing'
+ Require ($src.Contains("Language = 'taglish'")) 'settings default is not taglish'
  Require ($src.Contains('$script:Settings.Language       = Get-LangCode $cmbLang')) 'language not saved on close'
 }
 Check 'changing the language combo drives the live transcriber, else the fallback path' {
@@ -482,6 +484,31 @@ Check 'language survives a model refresh and is restored once at startup' {
  Require ((Get-LangCode $cmbLang) -eq 'en') 'refresh reverted the language selection'
  Require ($script:modeCalls.Count -eq 0) 'refresh changed the live language'
  $script:recordingSessionActive=$false;$script:liveTranscriber=$null
+}
+
+# ---- Live v2 Task 4: quick language selector, Taglish default ----
+function New-QuickLangCombo {
+ $script:LangCodes=@('taglish','tl','en','auto')
+ $script:LangExtraNames=@{es='Spanish';ja='Japanese';zh='Chinese';ko='Korean'}
+ $c=New-Object Windows.Forms.ComboBox;[void]$c.Items.AddRange(@('Taglish','Tagalog','English','Auto'));$c.SelectedIndex=0
+ return $c
+}
+Check 'a saved v1 English choice is kept and shown on the bar' {
+ $cmbLang=New-QuickLangCombo
+ $script:Settings=@{Language='en'}
+ Restore-LanguageSelection
+ Require ($cmbLang.SelectedItem -eq 'English') "shown: $($cmbLang.SelectedItem)"
+ Require ((Get-LangCode $cmbLang) -eq 'en') "code: $(Get-LangCode $cmbLang)"
+ Require ($cmbLang.Items.Count -eq 4) "items: $($cmbLang.Items.Count)"
+}
+Check 'a saved Spanish choice is appended and shown' {
+ $cmbLang=New-QuickLangCombo
+ $script:Settings=@{Language='es'}
+ Restore-LanguageSelection
+ Require ($cmbLang.Items.Count -eq 5) "items: $($cmbLang.Items.Count)"
+ Require ($cmbLang.SelectedItem -eq 'Spanish') "shown: $($cmbLang.SelectedItem)"
+ Require ((Get-LangCode $cmbLang) -eq 'es') "code: $(Get-LangCode $cmbLang)"
+ Require (($script:LangCodes -join ',') -eq 'taglish,tl,en,auto,es') "codes: $($script:LangCodes -join ',')"
 }
 
 # ---- Live v2 Task 3: thread setting, Small-first realtime list, one-time Small prompt ----
