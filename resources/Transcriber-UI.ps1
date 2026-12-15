@@ -1613,7 +1613,8 @@ namespace AudioEngine
         }
     }
 
-    public sealed class InferenceOptions { public string Language; public string Prompt; public int AudioCtx; public bool Vad = true; }
+    public sealed class InferenceOptions { public string Language; public string Prompt; public int AudioCtx; public bool Vad = true;
+        public bool Partial; public string ResponseFormat = "verbose_json"; public float TemperatureInc = 0f; public bool NoTimestamps; }
     public sealed class InferenceResult { public bool Ok; public string Text; public string LanguageCode; public string Error; public int ElapsedMs; }
     public interface IWhisperBackend { InferenceResult Transcribe(short[] pcm, int count, InferenceOptions o); }
 
@@ -1766,12 +1767,14 @@ namespace AudioEngine
                 for (int i = 0; i < count; i++) bw.Write(pcm[i]);
                 bw.Flush();
                 byte[] crlf = Encoding.ASCII.GetBytes("\r\n"); body.Write(crlf, 0, 2);
-                Field(body, boundary, "response_format", "verbose_json");
+                Field(body, boundary, "response_format", string.IsNullOrEmpty(o.ResponseFormat) ? "verbose_json" : o.ResponseFormat);
                 Field(body, boundary, "language", string.IsNullOrEmpty(o.Language) ? "auto" : o.Language);
                 Field(body, boundary, "audio_ctx", o.AudioCtx.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 Field(body, boundary, "vad", o.Vad ? "true" : "false");
                 if (!string.IsNullOrEmpty(o.Prompt)) Field(body, boundary, "prompt", o.Prompt);
                 Field(body, boundary, "suppress_nst", "true");
+                Field(body, boundary, "temperature_inc", o.TemperatureInc.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (o.NoTimestamps) Field(body, boundary, "no_timestamps", "true");
                 byte[] end = Encoding.ASCII.GetBytes("--" + boundary + "--\r\n"); body.Write(end, 0, end.Length);
                 byte[] payload = body.ToArray();
 
@@ -2403,7 +2406,7 @@ namespace AudioEngine
             short[] pcm = ReadClip(from, count, out got);
             if (got <= 0) return;
             int gen;
-            InferenceOptions opt = BuildOptions(got, out gen);
+            InferenceOptions opt = BuildOptions(got, true, out gen);
             PublishOldest(true);
             InferenceResult r = Call(pcm, got, opt);
             if (r.Ok)
@@ -2441,7 +2444,7 @@ namespace AudioEngine
                 else
                 {
                     int gen;
-                    InferenceOptions opt = BuildOptions(got, out gen);
+                    InferenceOptions opt = BuildOptions(got, false, out gen);
                     PublishOldest(true);
                     InferenceResult r = Call(pcm, got, opt);
                     if (!r.Ok)
@@ -2612,7 +2615,9 @@ namespace AudioEngine
             return code;
         }
 
-        InferenceOptions BuildOptions(int samples, out int gen)
+        // Partials: json, no token timestamps, no VAD, and never "auto" (unlocked auto sends "tl"), so
+        // language detection runs only on commits. Both kinds send temperature_inc=0 (no fallback re-decodes).
+        InferenceOptions BuildOptions(int samples, bool partial, out int gen)
         {
             string lang; bool taglish;
             lock (_langLock)
@@ -2621,7 +2626,7 @@ namespace AudioEngine
                 if (_mode == "taglish") { lang = "tl"; taglish = true; }
                 else if (_mode == "auto")
                 {
-                    if (_autoLocked == null) { lang = "auto"; taglish = false; }
+                    if (_autoLocked == null) { lang = partial ? "tl" : "auto"; taglish = false; }
                     else { lang = _autoLocked; taglish = _autoLocked == "tl"; }
                 }
                 else { lang = _mode; taglish = false; }
@@ -2629,7 +2634,11 @@ namespace AudioEngine
             InferenceOptions o = new InferenceOptions();
             o.Language = lang;
             o.AudioCtx = Math.Min(1500, (int)Math.Ceiling(samples / (double)Rate * 50.0) + 64);
-            o.Vad = true;
+            o.Partial = partial;
+            o.Vad = !partial;
+            o.ResponseFormat = partial ? "json" : "verbose_json";
+            o.NoTimestamps = partial;
+            o.TemperatureInc = 0f;
             StringBuilder sb = new StringBuilder();
             string vocab = (_o.Vocabulary ?? "").Trim();
             if (vocab.Length > 0) sb.Append(vocab);

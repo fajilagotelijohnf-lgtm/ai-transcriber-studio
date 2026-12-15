@@ -221,11 +221,24 @@ Check 'client posts expected fields' {
   if($r.Text.Trim() -ne 'hola' -or $r.LanguageCode -ne 'es'){throw "result [$($r.Text)] [$($r.LanguageCode)]"}
   $b=$srv.LastBody
   foreach($pat in 'name="language"\r\n\r\ntl\r\n','name="audio_ctx"\r\n\r\n564\r\n','name="vad"\r\n\r\ntrue\r\n','name="response_format"\r\n\r\nverbose_json','name="suppress_nst"\r\n\r\ntrue','name="prompt"'){if($b -notmatch $pat){throw "missing $pat"}}
+  # default (commit) options: verbose_json, temperature_inc 0 after suppress_nst, no no_timestamps field
+  if($b -notmatch 'name="response_format"\r\n\r\nverbose_json\r\n' -or $b -notmatch 'name="temperature_inc"\r\n\r\n0\r\n'){throw 'commit body lacks verbose_json or temperature_inc 0'}
+  if($b -match 'name="no_timestamps"'){throw 'commit body sends no_timestamps'}
+  $order=@([regex]::Matches($b,'Content-Disposition: form-data; name="([^"]+)"')|%{$_.Groups[1].Value}) -join ','
+  if($order -ne 'file,response_format,language,audio_ctx,vad,prompt,suppress_nst,temperature_inc'){throw "commit field order $order"}
   if($b -notmatch 'name="file"; filename="[^"]*"\r\n[^\r]*\r\n\r\nRIFF'){throw 'file part not RIFF'}
   $u=[Text.Encoding]::UTF8.GetString([Text.Encoding]::GetEncoding(28591).GetBytes($b));if(-not $u.Contains('ma'+[char]0xF1+'ana')){throw 'prompt not utf8'}
   $o.Prompt='';$o.Vad=$false;[void]$c.Transcribe($pcm,1600,$o)
   if($srv.LastBody -match 'name="prompt"'){throw 'empty prompt sent'}
   if($srv.LastBody -notmatch 'name="vad"\r\n\r\nfalse'){throw 'vad false'}
+  $o=New-Object AudioEngine.InferenceOptions; $o.Language='tl'; $o.AudioCtx=200; $o.Vad=$false; $o.Partial=$true; $o.ResponseFormat='json'; $o.NoTimestamps=$true
+  [void]$c.Transcribe($pcm,$pcm.Length,$o); $b=$srv.LastBody
+  foreach($re in @('name="response_format"\r\n\r\njson\r\n','name="vad"\r\n\r\nfalse\r\n','name="temperature_inc"\r\n\r\n0\r\n','name="no_timestamps"\r\n\r\ntrue\r\n')){ if($b -notmatch $re){throw "partial body lacks $re"} }
+  $order=@([regex]::Matches($b,'Content-Disposition: form-data; name="([^"]+)"')|%{$_.Groups[1].Value}) -join ','
+  if($order -ne 'file,response_format,language,audio_ctx,vad,suppress_nst,temperature_inc,no_timestamps'){throw "partial field order $order"}
+  $o.ResponseFormat='';$o.NoTimestamps=$false;[void]$c.Transcribe($pcm,$pcm.Length,$o)
+  if($srv.LastBody -notmatch 'name="response_format"\r\n\r\nverbose_json\r\n'){throw 'empty ResponseFormat is not verbose_json'}
+  if($srv.LastBody -match 'name="no_timestamps"'){throw 'no_timestamps sent when NoTimestamps is false'}
  }finally{$srv.Dispose()}
 }
 Check 'client reports timeout' {
@@ -505,7 +518,8 @@ namespace LiveFakes
         }
     }
     public sealed class FakeReply { public string Text; public string Lang; public int DelayMs = -1; public bool Fail; }
-    public sealed class FakeCall { public string Language; public string Prompt; public int AudioCtx; public bool Vad; public int Count; public double Rms; public double Peak; }
+    public sealed class FakeCall { public string Language; public string Prompt; public int AudioCtx; public bool Vad; public int Count; public double Rms; public double Peak;
+        public bool Partial; public string ResponseFormat; public float TemperatureInc; public bool NoTimestamps; }
     // Replies are scripted per call index; past the script it answers Prefix + block number, where the
     // block number is encoded in the clip's tone amplitude (0.1 + 0.05 * N).
     public sealed class FakeBackend : AudioEngine.IWhisperBackend
@@ -525,6 +539,7 @@ namespace LiveFakes
         {
             FakeCall c = new FakeCall();
             c.Language = o.Language; c.Prompt = o.Prompt; c.AudioCtx = o.AudioCtx; c.Vad = o.Vad; c.Count = count;
+            c.Partial = o.Partial; c.ResponseFormat = o.ResponseFormat; c.TemperatureInc = o.TemperatureInc; c.NoTimestamps = o.NoTimestamps;
             double sum = 0, peak = 0;
             for (int i = 0; i < count; i++) { double v = pcm[i] / 32768.0; sum += v * v; if (Math.Abs(v) > peak) peak = Math.Abs(v); }
             c.Rms = count > 0 ? Math.Sqrt(sum / count) : 0; c.Peak = peak;
@@ -590,7 +605,7 @@ Check 'committed lines in order with no lost speech' {
   if($x.Store.Partial -ne ''){throw "partial left '$($x.Store.Partial)'"}
   if($x.Live.DelaySeconds -ne 0){throw "delay $($x.Live.DelaySeconds)"}
   if((Thread-Of $x).IsAlive){throw 'thread alive after Stop'}
-  $c0=$x.Backend.Call(0);if(-not $c0.Prompt.StartsWith('Marco, budget') -or -not $c0.Vad -or $c0.Language -ne 'auto'){throw "first call options [$($c0.Prompt)] $($c0.Language)"}
+  $c0=@(0..($x.Backend.CallCount-1)|%{$x.Backend.Call($_)}|?{-not $_.Partial})[0];if(-not $c0.Prompt.StartsWith('Marco, budget') -or -not $c0.Vad -or $c0.Language -ne 'auto'){throw "first call options [$($c0.Prompt)] $($c0.Language)"}
   $last=$x.Backend.Call($x.Backend.CallCount-1);if(-not $last.Prompt.Contains('line 4')){throw "prompt lacks committed text [$($last.Prompt)]"}
   $sec=$last.Count/16000.0;if($last.AudioCtx -ne [Math]::Min(1500,[Math]::Ceiling($sec*50)+64)){throw "audio_ctx $($last.AudioCtx) for $sec s"}
   $csv=[IO.File]::ReadAllLines($metrics)
@@ -658,6 +673,33 @@ Check 'language switch applies to next request' {
   if($x.Backend.Call(3).Prompt.Contains($taglishSentence)){throw 'taglish sentence after switch to en'}
   if($x.Live.LanguageLabel -ne 'English (en)' -or $x.Live.LockedLanguage -ne 'en'){throw "label $($x.Live.LanguageLabel)"}
  }finally{Close-Live $x}
+}
+Check 'partials and commits carry their own request knobs' {
+ $x=New-Live 'knobs' (New-Speech 2 3.0 1.0) 1 -1 'auto' 700
+ try{
+  $x.Live.Start();Wait-For {(Texts $x).Count -ge 2} 20000 'two commits'
+  $calls=@(0..($x.Backend.CallCount-1)|%{$x.Backend.Call($_)});$p=@($calls|?{$_.Partial});$c=@($calls|?{-not $_.Partial})
+  if($p.Count -lt 1){throw 'no partial'}
+  if($c.Count -lt 2){throw "only $($c.Count) commit calls"}
+  foreach($k in $p){if($k.ResponseFormat -ne 'json' -or $k.Vad -or -not $k.NoTimestamps -or $k.Language -ne 'tl' -or $k.TemperatureInc -ne 0){throw "bad partial $($k.Language) $($k.ResponseFormat) vad=$($k.Vad) nts=$($k.NoTimestamps) ti=$($k.TemperatureInc)"}}
+  foreach($k in $c){if($k.ResponseFormat -ne 'verbose_json' -or -not $k.Vad -or $k.NoTimestamps -or $k.Language -ne 'auto' -or $k.TemperatureInc -ne 0){throw "bad commit $($k.Language) $($k.ResponseFormat) vad=$($k.Vad) nts=$($k.NoTimestamps) ti=$($k.TemperatureInc)"}}
+  if($x.Live.LockedLanguage -ne $null){throw "locked early to $($x.Live.LockedLanguage)"}
+ }finally{Close-Live $x}
+}
+Check 'taglish and fixed modes send one language on both kinds' {
+ foreach($m in @(@('taglish','tl'),@('en','en'))){
+  $x=New-Live ('one-'+$m[0]) (New-Speech 1 3.0 1.0) 1 -1 $m[0] 700
+  try{
+   $x.Live.Start();Wait-For {(Texts $x).Count -ge 1} 20000 "one commit ($($m[0]))"
+   $calls=@(0..($x.Backend.CallCount-1)|%{$x.Backend.Call($_)})
+   if(@($calls|?{$_.Partial}).Count -lt 1 -or @($calls|?{-not $_.Partial}).Count -lt 1){throw "$($m[0]): want both kinds, got $($calls.Count) calls"}
+   foreach($k in $calls){
+    if($k.Language -ne $m[1]){throw "$($m[0]): partial=$($k.Partial) sent $($k.Language)"}
+    if($m[0] -eq 'taglish' -and -not $k.Prompt.EndsWith([AudioEngine.LiveTranscriber]::TaglishPrompt)){throw "taglish prompt missing (partial=$($k.Partial)) [$($k.Prompt)]"}
+    if($m[0] -eq 'en' -and $k.Prompt.Contains([AudioEngine.LiveTranscriber]::TaglishPrompt)){throw 'taglish prompt in en mode'}
+   }
+  }finally{Close-Live $x}
+ }
 }
 Check 'hallucinations and repetition loops are not committed' {
  # 17 frames of silence, then a 4-frame quiet tone: detected as speech, but the committed clip's RMS is ~0.003
