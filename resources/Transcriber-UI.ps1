@@ -4739,7 +4739,8 @@ $script:liveSessionDir      = ''
 $script:liveServerRestarts  = 0
 $script:liveLockedLanguage  = $null
 $script:liveLatestSnapshot  = ''
-$script:lagWarning          = $null   # AudioEngine.LagWarning for the current recording (spec 5.2)
+$script:livePendingNotes    = @()     # live-metrics.csv notes made before the transcriber exists
+$script:lagWarning         = $null   # AudioEngine.LagWarning for the current recording (spec 5.2)
 $script:lagClock            = $null   # Stopwatch the warning is stepped on; $null when not recording
 $script:bannerMode          = ''      # '' (hidden), 'lag' or 'offer'
 $script:bannerAction        = ''      # lag mode: 'small', 'settings' or ''
@@ -5190,10 +5191,18 @@ function Close-Banner {
           [long]$NowMs = $(if ($null -ne $script:lagClock) { $script:lagClock.ElapsedMilliseconds } else { 0 }))
     if ($script:bannerMode -eq 'lag') {
         if ($null -ne $script:lagWarning) { $script:lagWarning.Dismiss($Lag, $NowMs) }
-        $t = $script:liveTranscriber
-        if ($null -ne $t) { try { $t.NoteMetric('warning dismissed') } catch { } }
+        Add-LiveMetricNote 'warning dismissed'
     }
     Hide-Banner
+}
+
+# A live-metrics.csv note. Before the transcriber exists (the first model load) the note waits
+# and Set-LiveEngineReady hands it over; on the fallback engine there is no CSV, so it is dropped.
+function Add-LiveMetricNote {
+    param([string]$Note)
+    $t = $script:liveTranscriber
+    if ($null -ne $t) { try { $t.NoteMetric($Note) } catch { } }
+    elseif ($script:liveEngine -eq 'server') { $script:livePendingNotes = @(@($script:livePendingNotes) + $Note) }
 }
 
 # The banner's action button. 'settings' does nothing until Task 17 wires Show-SettingsPanel.
@@ -5205,6 +5214,9 @@ function Invoke-BannerAction {
             # The new server first catches up on the backlog; give it the 5 minutes x gives.
             if ($null -ne $script:lagWarning -and $null -ne $script:lagClock) { $script:lagWarning.Dismiss($lag, $script:lagClock.ElapsedMilliseconds) }
             Hide-Banner
+        } else {
+            # Refused (the engine fell back, or Small is gone): keep the text, drop the dead button.
+            Show-Banner -Mode 'lag' -Text $lblBanner.Text
         }
     }
 }
@@ -5215,7 +5227,6 @@ function Step-LagWarning {
     if ($null -eq $script:lagWarning) { $script:lagWarning = New-Object AudioEngine.LagWarning }
     $r = $script:lagWarning.Update($Lag, $NowMs)
     if (-not $r -or $script:bannerMode -eq 'offer') { return }
-    $t = $script:liveTranscriber
     if ($r -eq 'show') {
         $smallInstalled = @(@($script:ModelCatalog) | Where-Object { $null -ne $_ -and $_.File -eq 'ggml-small.bin' }).Count -gt 0
         $rank = if ($null -ne $script:liveModel) { [int]$script:liveModel.Rank } else { 0 }
@@ -5223,10 +5234,10 @@ function Step-LagWarning {
         # Task 24 replaces $false with (Get-CloudKeyPresent).
         $b = Get-LagBannerText -Lag $Lag -ModelRank $rank -SmallInstalled $smallInstalled -CloudKeyPresent $false -Engine $engine
         Show-Banner -Mode 'lag' -Text $b.Text -Action $b.Action -ButtonText $b.ButtonText
-        if ($null -ne $t) { try { $t.NoteMetric([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'warning shown; lag {0:0} s', $Lag)) } catch { } }
+        Add-LiveMetricNote ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'warning shown; lag {0:0} s', $Lag))
     } elseif ($r -eq 'hide') {
         if ($script:bannerMode -eq 'lag') { Hide-Banner }
-        if ($null -ne $t) { try { $t.NoteMetric('warning hidden') } catch { } }
+        Add-LiveMetricNote 'warning hidden'
     }
 }
 
@@ -5326,6 +5337,8 @@ function Set-LiveEngineReady {
         $t = New-Object AudioEngine.LiveTranscriber($audio, $script:liveGate, $script:liveStore, $o)
         $t.Start()
         $script:liveTranscriber = $t
+        foreach ($n in @($script:livePendingNotes)) { if ($null -ne $n) { try { $t.NoteMetric([string]$n) } catch { } } }
+        $script:livePendingNotes = @()
     }
     if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING MODEL') { Set-Pill $pillLive 'RECORDING' 'rec' }
 }
@@ -5364,7 +5377,7 @@ function Start-LiveEngine {
     $script:liveEngine = ''; $script:liveEngineState = ''
     $script:liveServer = $null; $script:liveClient = $null; $script:liveGate = $null; $script:liveTranscriber = $null
     $script:liveServerRestarts = 0; $script:liveServerAttemptsLeft = 2; $script:liveServerPort = 0; $script:liveServerLog = ''
-    $script:liveLockedLanguage = $null; $script:liveLatestSnapshot = ''
+    $script:liveLockedLanguage = $null; $script:liveLatestSnapshot = ''; $script:livePendingNotes = @()
     $script:liveSessionDir = $SessionDir
     $script:liveModel = $Model
     $script:liveLanguageMode = Get-LiveLanguageMode -Model $Model -Language $Language
@@ -5449,8 +5462,10 @@ function Step-LiveEngine {
 # v1 restart path. It never uses up the one automatic restart ($script:liveServerRestarts). Capture,
 # the master WAV, the ring buffer and the transcriber keep running; requests wait at the gate, so an
 # utterance in flight on the killed server and the backlog are transcribed by the new one.
+# It also acts while a model is still loading (the first load, or the automatic restart): a heavy
+# model that loads slowly is the case the banner offers Small for, so the load is replaced by Small.
 function Switch-LiveModelNow {
-    if ($script:liveEngine -ne 'server' -or $script:liveEngineState -ne 'ready') { return $false }
+    if ($script:liveEngine -ne 'server' -or ($script:liveEngineState -ne 'ready' -and $script:liveEngineState -ne 'loading')) { return $false }
     $catalog = @($script:ModelCatalog); $catIndex = -1
     for ($i = 0; $i -lt $catalog.Count; $i++) { if ($null -ne $catalog[$i] -and $catalog[$i].File -eq 'ggml-small.bin') { $catIndex = $i; break } }
     if ($catIndex -lt 0) { return $false }
@@ -5466,8 +5481,7 @@ function Switch-LiveModelNow {
         $pos = if ($cmbLiveModel.Tag -is [int[]]) { [Array]::IndexOf($cmbLiveModel.Tag, $catIndex) } else { $catIndex }
         if ($pos -ge 0 -and $pos -lt $cmbLiveModel.Items.Count) { $cmbLiveModel.SelectedIndex = $pos }
     }
-    $t = $script:liveTranscriber
-    if ($null -ne $t) { try { $t.NoteMetric('switched to small') } catch { } }
+    Add-LiveMetricNote 'switched to small'
     return $true
 }
 

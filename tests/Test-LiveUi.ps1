@@ -83,7 +83,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
  'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
  'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
- 'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction')
+ 'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -1203,6 +1203,82 @@ Check 'switch to small loses no audio' {
   Require ($srv2.LastPath) 'the Small server never got the utterance'
   Require ($script:liveServerRestarts -eq 0 -and $script:liveEngine -eq 'server') "restarts $($script:liveServerRestarts) engine [$($script:liveEngine)]"
  }finally{$srv.Dispose();$srv2.Dispose();$script:Settings=$savedSettings;$ca.GetField('_totalSamples',$flags).SetValue($null,[long]0);[Array]::Clear($tail,0,$tail.Length)}
+}
+Check 'switch to small works while the model is still loading' {
+ $srv=New-Object FakeWhisperServer;$srv2=New-Object FakeWhisperServer
+ $script:ModelCatalog=@($catSmall,$catMedium)
+ try{
+  $srv.HealthStatus=503   # Medium never finishes loading
+  Use-FakePort $srv.Port
+  $dir=New-SessionDir
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir $dir
+  Require ($script:liveEngineState -eq 'loading' -and $null -eq $script:liveTranscriber) "state [$($script:liveEngineState)]"
+  Reset-Banner
+  for($ms=0;$ms -le 20000;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require ($pnlBanner.Visible -and $script:bannerAction -eq 'small' -and $btnBannerAction.Visible) "switch not offered: [$($script:bannerAction)] [$($btnBannerAction.Text)]"
+  Use-FakePort $srv2.Port
+  Invoke-BannerAction
+  Require (-not $pnlBanner.Visible -and $script:bannerMode -eq '') "the banner stayed up: mode [$($script:bannerMode)]"
+  Require ($script:startCalls.Count -eq 2 -and $script:startCalls[1] -match 'ggml-small\.bin') ('start calls: '+($script:startCalls -join ' | '))
+  Require ($script:startCalls[1] -match ('--port '+$srv2.Port+' ')) 'not started on the new port'
+  Require ($script:runners[0].Killed) 'the loading Medium server was not killed'
+  Require ($script:liveServerRestarts -eq 0) "restarts $($script:liveServerRestarts)"
+  Require ($script:liveModel.File -eq 'ggml-small.bin' -and $script:liveStore.Info.Model -eq 'small') "model [$($script:liveModel.File)] store [$($script:liveStore.Info.Model)]"
+  Require ($script:liveEngineState -eq 'loading' -and $pillLive.Caption -eq 'LOADING MODEL') "state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
+  Step-LiveEngine
+  Require ($script:liveEngineState -eq 'ready' -and $null -ne $script:liveTranscriber) "Small did not become ready: [$($script:liveEngineState)]"
+  # The notes made before the transcriber existed still reach live-metrics.csv.
+  $null=Stop-LiveEngine -DrainMs 2000
+  $csv=Read-SharedLines (Join-Path $dir 'live-metrics.csv')
+  Require (@($csv|Where-Object{$_.EndsWith(',warning shown; lag 16 s')}).Count -eq 1) ('shown notes: '+($csv -join ' | '))
+  Require (@($csv|Where-Object{$_.EndsWith(',switched to small')}).Count -eq 1) ('switch notes: '+($csv -join ' | '))
+ }finally{$srv.Dispose();$srv2.Dispose();Reset-Banner}
+}
+Check 'switch to small works during the automatic restart' {
+ $srv=New-Object FakeWhisperServer;$srv2=New-Object FakeWhisperServer;$srv3=New-Object FakeWhisperServer
+ $script:ModelCatalog=@($catSmall,$catMedium)
+ try{
+  Use-FakePort $srv.Port
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngineState -eq 'ready') 'not ready on Medium'
+  $t=$script:liveTranscriber
+  # Medium dies; the automatic restart is still loading it.
+  $srv2.HealthStatus=503;Use-FakePort $srv2.Port
+  $script:runners[0].HasExited=$true
+  Step-LiveEngine
+  Require ($script:liveServerRestarts -eq 1 -and $script:liveEngineState -eq 'loading') "restarts $($script:liveServerRestarts) state [$($script:liveEngineState)]"
+  Reset-Banner
+  for($ms=0;$ms -le 20000;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require ($script:bannerAction -eq 'small' -and $btnBannerAction.Visible) 'switch not offered'
+  Use-FakePort $srv3.Port
+  Invoke-BannerAction
+  Require (-not $pnlBanner.Visible) 'the banner stayed up'
+  Require ($script:startCalls.Count -eq 3 -and $script:startCalls[2] -match 'ggml-small\.bin') ('start calls: '+($script:startCalls -join ' | '))
+  Require ($script:runners[1].Killed) 'the restarting Medium server was not killed'
+  Require ($script:liveServerRestarts -eq 1) "restarts $($script:liveServerRestarts)"
+  Step-LiveEngine
+  Require ($script:liveEngineState -eq 'ready' -and $script:liveEngine -eq 'server') "state [$($script:liveEngineState)] engine [$($script:liveEngine)]"
+  Require ([object]::ReferenceEquals($t,$script:liveTranscriber)) 'the transcriber was replaced'
+ }finally{$srv.Dispose();$srv2.Dispose();$srv3.Dispose();Reset-Banner}
+}
+Check 'a refused switch leaves no dead button' {
+ $srv=New-Object FakeWhisperServer
+ $script:ModelCatalog=@($catSmall,$catMedium)
+ try{
+  Use-FakePort $srv.Port
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngineState -eq 'ready') 'not ready on Medium'
+  Reset-Banner
+  for($ms=0;$ms -le 20000;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require ($script:bannerAction -eq 'small' -and $btnBannerAction.Visible) 'switch not offered'
+  $text=$lblBanner.Text
+  Switch-LiveFallback ''   # the server engine is gone; Small cannot be loaded now
+  $n=$script:startCalls.Count
+  Invoke-BannerAction
+  Require ($script:startCalls.Count -eq $n) 'a server was started after the fallback'
+  Require ($pnlBanner.Visible -and $script:bannerMode -eq 'lag' -and $lblBanner.Text -ceq $text) "banner [$($script:bannerMode)] [$($lblBanner.Text)]"
+  Require ($script:bannerAction -eq '' -and $btnBannerAction.Text -eq '' -and -not $btnBannerAction.Visible) "dead button left: [$($script:bannerAction)] [$($btnBannerAction.Text)]"
+ }finally{$srv.Dispose();Reset-Banner}
 }
 Check 'banner shows after 20 s and logs a note' {
  $srv=New-Object FakeWhisperServer
