@@ -679,6 +679,42 @@ Check 'committed lines in order with no lost speech' {
   foreach($row in $csv[1..5]){$f=$row.Split(',');if($f.Count -ne 11 -or [long]$f[0] -le 0 -or [int]$f[1] -lt 0 -or [int]$f[2] -lt 0){throw "row $row"}}
  }finally{Close-Live $x}
 }
+Check 'clip range vectors' {
+ $cr=[AudioEngine.ClipRange]
+ foreach($v in @(@(9600000,5,'4800000,9600000'),@(100000,5,'0,100000'),@(100000,0,'0,100000'),@(100000,-1,'0,100000'))){
+  $got=($cr::Last([long]$v[0],[int]$v[1]) -join ',');if($got -ne $v[2]){throw "Last($($v[0]),$($v[1])) = $got"}
+ }
+ $s=$cr::SampleAt([datetime]'2026-12-11 14:21:00',[datetime]'2026-12-11 14:21:01.5');if($s -ne 24000){throw "SampleAt $s"}
+ $s=$cr::SampleAt([datetime]'2026-12-11 14:21:00',[datetime]'2026-12-11 14:20:59.9999999');if($s -ne -1){throw "SampleAt before start floors to $s"}
+ $order='Dapat mas maaga ang Mula kaysa sa Hanggang.';$outside='Labas sa recording ang napiling oras.'
+ foreach($v in @(@(10,10,100,$order),@(-1,5,100,$outside),@(5,101,100,$outside),@(20,10,100,$order))){
+  $got=$cr::Check([long]$v[0],[long]$v[1],[long]$v[2]);if($got -cne $v[3]){throw "Check($($v[0]),$($v[1]),$($v[2])) = [$got]"}
+ }
+ if($null -ne $cr::Check(5,10,100)){throw 'Check(5,10,100) is not null'}
+ if($null -ne $cr::Check(0,100,100)){throw 'Check(0,100,100) is not null'}
+}
+Check 'line ranges use start and end samples, not wall clocks' {
+ $mk={param($start,$end,$wc)$l=New-Object AudioEngine.LiveLine;$l.StartSample=$start;$l.EndSample=$end;$l.WallClock=[datetime]$wc;$l.Text='x';$l}
+ # Wall clocks deliberately disagree with the samples: only the samples may count.
+ $ls=[AudioEngine.LiveLine[]]@((& $mk 16000 40000 '2026-12-11 09:00:00'),(& $mk 48000 0 '2026-12-11 08:00:00'),(& $mk 80000 0 '2026-12-11 23:00:00'))
+ foreach($v in @(@(0,0,'16000,40000'),@(1,1,'48000,80000'),@(1,2,'48000,120000'),@(0,2,'16000,120000'),@(0,1,'16000,80000'))){
+  $got=([AudioEngine.ClipRange]::FromLines($ls,$v[0],$v[1],120000) -join ',');if($got -ne $v[2]){throw "FromLines($($v[0]),$($v[1])) = $got"}
+ }
+ $ls[0].EndSample=16000   # an end that is not after the start is unknown: the next line's start wins
+ $got=([AudioEngine.ClipRange]::FromLines($ls,0,0,120000) -join ',');if($got -ne '16000,48000'){throw "end not after start: $got"}
+ $x=New-Live 'lt-ends' (New-Speech 3 1.5 1.0) 10
+ try{
+  $x.Backend.DelayMs=20;$x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 3 -and $x.Audio.Ended} 20000 '3 lines'
+  if(-not $x.Live.Stop(10000)){throw 'Stop returned false'}
+  $c=$x.Store.Lines();if($c.Count -ne 3){throw "lines $($c.Count)"}
+  for($i=0;$i -lt 3;$i++){
+   if($c[$i].EndSample -le $c[$i].StartSample){throw "line $i end $($c[$i].EndSample) <= start $($c[$i].StartSample)"}
+   if($i -lt 2 -and $c[$i].EndSample -gt $c[$i+1].StartSample){throw "line $i ends after the next line starts"}
+   $blockEnd=[long]((0.5+$i*2.5+1.5)*16000);if($c[$i].EndSample -lt $blockEnd-1600){throw "line $i ends at $($c[$i].EndSample), before its speech ends at $blockEnd"}
+  }
+ }finally{Close-Live $x}
+}
 Check 'metrics rows carry the v2 columns' {
  $metrics=Join-Path $fixture 'metrics-v2.csv'
  $x=New-Live 'lt-metrics' (New-Speech 3 1.5 1.0) 10 -metrics $metrics

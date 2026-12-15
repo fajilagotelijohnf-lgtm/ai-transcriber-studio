@@ -1974,7 +1974,55 @@ namespace AudioEngine
         }
     }
 
-    public sealed class LiveLine { public long StartSample; public DateTime WallClock; public string Text; public string Lang; }
+    // EndSample: the end of the committed utterance (exclusive); 0 = unknown (fallback chunk lines).
+    public sealed class LiveLine { public long StartSample; public long EndSample; public DateTime WallClock; public string Text; public string Lang; }
+
+    // Copy audio ranges (spec 5.6), in samples of the 16 kHz master: 960000 per minute, 625 ticks per sample.
+    public static class ClipRange
+    {
+        public const string OrderReason = "Dapat mas maaga ang Mula kaysa sa Hanggang.";
+        public const string OutsideReason = "Labas sa recording ang napiling oras.";
+
+        // The last N minutes, [max(0, total - N min), total]; N <= 0 is the whole recording.
+        public static long[] Last(long total, int minutes)
+        {
+            if (total < 0) total = 0;
+            if (minutes <= 0) return new long[] { 0, total };
+            return new long[] { Math.Max(0L, total - (long)minutes * 960000L), total };
+        }
+
+        // The sample at wall-clock time t: floor((t - startLocal) / 625 ticks), negative before the start.
+        public static long SampleAt(DateTime startLocal, DateTime t)
+        {
+            long ticks = (t - startLocal).Ticks;
+            long q = ticks / 625;
+            if (ticks % 625 != 0 && ticks < 0) q--;
+            return q;
+        }
+
+        // null when [from, to) is a valid range of a recording with total samples, else the reason shown.
+        public static string Check(long from, long to, long total)
+        {
+            if (from >= to) return OrderReason;
+            if (from < 0 || to > total) return OutsideReason;
+            return null;
+        }
+
+        // Lines first..last (inclusive): from the first line's start to the last line's own end when it is
+        // known (after its start), else to the next line's start, else to the end of the recording.
+        public static long[] FromLines(LiveLine[] lines, int first, int last, long total)
+        {
+            if (lines == null) throw new ArgumentNullException("lines");
+            if (first < 0 || last < first || last >= lines.Length) throw new ArgumentOutOfRangeException("first");
+            long from = lines[first].StartSample;
+            LiveLine l = lines[last];
+            long to;
+            if (l.EndSample > l.StartSample) to = l.EndSample;
+            else if (last + 1 < lines.Length) to = lines[last + 1].StartSample;
+            else to = total;
+            return new long[] { from, to };
+        }
+    }
 
     public sealed class LiveSessionInfo
     {
@@ -3207,8 +3255,8 @@ namespace AudioEngine
                 }
 
                 LiveLine line = null;
-                if (failed) line = MakeLine(p.From, FailedText, null);
-                else if (text != null) line = MakeLine(p.From, text, lang);
+                if (failed) line = MakeLine(p.From, p.To, FailedText, null);
+                else if (text != null) line = MakeLine(p.From, p.To, text, lang);
                 bool stored = false;
                 long storedAvail = -1;
                 lock (_commitLock)
@@ -3241,10 +3289,11 @@ namespace AudioEngine
             }
         }
 
-        LiveLine MakeLine(long from, string text, string lang)
+        LiveLine MakeLine(long from, long to, string text, string lang)
         {
             LiveLine l = new LiveLine();
             l.StartSample = from;
+            l.EndSample = to;
             l.WallClock = _o.StartLocal.AddTicks(from * TimeSpan.TicksPerSecond / Rate);
             l.Text = text; l.Lang = lang;
             return l;
@@ -7497,10 +7546,10 @@ function Invoke-CopyAudio {
 }
 
 # A quick-menu pick is remembered and copies at once, as Copy for AI's menu does.
-# -1 is "Pumili ng oras..." (spec 5.6 B): the range dialog, which Task 16 adds.
+# -1 is "Pumili ng oras..." (spec 5.6 B): the range dialog, which leaves the remembered choice alone.
 function Invoke-CopyAudioMenuItem {
     param([int]$Tag)
-    if ($Tag -lt 0) { return }
+    if ($Tag -lt 0) { Show-AudioRangeDialog; return }
     Set-CopyAudioMinutes $Tag
     Show-Toast (Copy-LiveAudio -Minutes $Tag)
 }
@@ -7626,6 +7675,366 @@ function New-ConnectAgentDialog {
 function Show-ConnectAgentDialog {
     $dlg = New-ConnectAgentDialog $WhisperDir
     try { [void]$dlg.ShowDialog($form) } finally { $dlg.Dispose() }
+}
+
+# ==============================================================================
+#  COPY AUDIO RANGE DIALOG
+# ==============================================================================
+# Spec 5.6 B ("Pumili ng oras..."): a timeline of the whole recording with two handles, the Mula and
+# Hanggang fields (HH:mm:ss wall clock, as the transcript shows it) kept in sync with the handles, the
+# duration, a preview of the first and last line inside the range, and [Buong meeting] / [Kopyahin].
+# While recording, the end can be "ngayon": the live end at the moment of copying. The dialog's state
+# is $rangeBar.Tag (samples of the master; 625 ticks per sample); Kopyahin sets the dialog's Tag to
+# @{From; To; Now}. All of it runs on the UI thread.
+
+# HH:mm:ss (or H:mm:ss) on StartLocal's date. A time earlier than the start's own second is the next
+# day (a meeting across midnight). $null when the text is not a time.
+function ConvertFrom-RangeTime {
+    param([string]$Text, [datetime]$StartLocal)
+    $t = [datetime]::MinValue
+    $formats = [string[]]@('HH:mm:ss', 'H:mm:ss')
+    if (-not [datetime]::TryParseExact(([string]$Text).Trim(), $formats, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$t)) { return $null }
+    $r = $StartLocal.Date.Add($t.TimeOfDay)
+    if ($r -lt $StartLocal.AddSeconds(-1)) { $r = $r.AddDays(1) }
+    return $r
+}
+
+function Get-RangeTimeText {
+    param([datetime]$StartLocal, [long]$Sample)
+    return $StartLocal.AddTicks($Sample * 625).ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-RangeDurationText {
+    param([long]$Samples)
+    $sec = [long][Math]::Floor([Math]::Max([long]0, $Samples) / 16000)
+    return ('{0:00}:{1:00}:{2:00}' -f [long][Math]::Floor($sec / 3600), [long][Math]::Floor(($sec % 3600) / 60), ($sec % 60))
+}
+
+# The first line index whose StartSample is at or after Sample (lines are in start order).
+function Get-RangeLineIndex {
+    param([object[]]$Lines, [long]$Sample)
+    $lo = 0; $hi = @($Lines).Count
+    while ($lo -lt $hi) {
+        $mid = [int][Math]::Floor(($lo + $hi) / 2)
+        if ([long]$Lines[$mid].StartSample -lt $Sample) { $lo = $mid + 1 } else { $hi = $mid }
+    }
+    return $lo
+}
+
+# The sample a time field names. The fields show whole seconds, so the text of the current value keeps
+# that value, and the start's and the end's own seconds are the start and the end.
+function Get-RangeTextSample {
+    param($State, [string]$Text, [long]$Current)
+    $t = ConvertFrom-RangeTime -Text $Text -StartLocal $State.StartLocal
+    if ($null -eq $t) { return $null }
+    $norm = $t.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    if ($norm -eq (Get-RangeTimeText -StartLocal $State.StartLocal -Sample $Current)) { return [long]$Current }
+    if ($norm -eq (Get-RangeTimeText -StartLocal $State.StartLocal -Sample 0)) { return [long]0 }
+    if ($norm -eq (Get-RangeTimeText -StartLocal $State.StartLocal -Sample $State.Total)) { return [long]$State.Total }
+    return [long][AudioEngine.ClipRange]::SampleAt($State.StartLocal, $t)
+}
+
+function New-AudioRangeDialog {
+    param([datetime]$StartLocal, [long]$TotalSamples, [bool]$Recording, [object[]]$Lines)
+    if ($null -eq $Lines) { $Lines = @() }
+    $total = [Math]::Max([long]0, $TotalSamples)
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.SuspendLayout()
+    $dlg.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
+    $dlg.AutoScaleMode = 'Dpi'
+    $dlg.Text = 'Pumili ng oras'
+    $dlg.FormBorderStyle = 'Sizable'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
+    $dlg.ClientSize = [System.Drawing.Size]::new(640, 300)
+    $dlg.MinimumSize = $dlg.Size   # scaled with the dialog: never smaller than its starting layout
+    if ($FontUI) { $dlg.Font = $FontUI }
+    $state = @{
+        StartLocal = $StartLocal; Total = $total; Recording = $Recording; Lines = $Lines
+        From = [long]0; To = $total; Now = $Recording; Drag = $null; Syncing = $false; TextError = $null
+    }
+
+    $rangeBar = New-Object System.Windows.Forms.Panel
+    $rangeBar.Name = 'rangeBar'
+    $rangeBar.Bounds = [System.Drawing.Rectangle]::new(14, 12, 612, 60)
+    $rangeBar.Anchor = 'Top, Left, Right'
+    $rangeBar.Cursor = [System.Windows.Forms.Cursors]::SizeWE
+    $rangeBar.Tag = $state
+    try { [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($rangeBar, $true, $null) } catch { }
+
+    $caps = @()
+    foreach ($cap in @(@('Mula', 14, 50), @('Hanggang', 172, 72), @('Haba', 452, 44))) {
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $cap[0]; $l.TextAlign = 'MiddleLeft'
+        $l.Bounds = [System.Drawing.Rectangle]::new($cap[1], 86, $cap[2], 24)
+        $caps += $l
+    }
+    $txtRangeFrom = New-Object System.Windows.Forms.TextBox
+    $txtRangeFrom.Name = 'txtRangeFrom'
+    $txtRangeFrom.Bounds = [System.Drawing.Rectangle]::new(66, 86, 90, 24)
+    $txtRangeTo = New-Object System.Windows.Forms.TextBox
+    $txtRangeTo.Name = 'txtRangeTo'
+    $txtRangeTo.Bounds = [System.Drawing.Rectangle]::new(246, 86, 90, 24)
+    $chkRangeNow = New-Object System.Windows.Forms.CheckBox
+    $chkRangeNow.Name = 'chkRangeNow'
+    $chkRangeNow.Text = 'ngayon'
+    $chkRangeNow.Bounds = [System.Drawing.Rectangle]::new(346, 86, 90, 24)
+    $chkRangeNow.Visible = $Recording
+    $chkRangeNow.Checked = $Recording
+    $txtRangeTo.Enabled = -not $Recording
+    $lblRangeDur = New-Object System.Windows.Forms.Label
+    $lblRangeDur.Name = 'lblRangeDur'; $lblRangeDur.TextAlign = 'MiddleLeft'
+    $lblRangeDur.Bounds = [System.Drawing.Rectangle]::new(498, 86, 90, 24)
+
+    $previews = @()
+    foreach ($p in @(@('lblRangeFirst', 124), @('lblRangeLast', 148))) {
+        $l = New-Object System.Windows.Forms.Label
+        $l.Name = $p[0]
+        $l.UseMnemonic = $false; $l.AutoEllipsis = $true
+        $l.Bounds = [System.Drawing.Rectangle]::new(14, $p[1], 612, 22)
+        $l.Anchor = 'Top, Left, Right'
+        if ($Theme) { $l.ForeColor = $Theme.InkSoft }
+        $previews += $l
+    }
+    $lblRangeError = New-Object System.Windows.Forms.Label
+    $lblRangeError.Name = 'lblRangeError'
+    $lblRangeError.Bounds = [System.Drawing.Rectangle]::new(14, 180, 612, 44)
+    $lblRangeError.Anchor = 'Top, Left, Right'
+    if ($Theme) { $lblRangeError.ForeColor = $Theme.Danger }
+
+    $btnRangeAll = New-Object System.Windows.Forms.Button
+    $btnRangeAll.Name = 'btnRangeAll'
+    $btnRangeAll.Text = 'Buong meeting'
+    $btnRangeAll.Bounds = [System.Drawing.Rectangle]::new(14, 254, 150, 32)
+    $btnRangeAll.Anchor = 'Bottom, Left'
+    $btnRangeCopy = New-Object System.Windows.Forms.Button
+    $btnRangeCopy.Name = 'btnRangeCopy'
+    $btnRangeCopy.Text = 'Kopyahin'
+    $btnRangeCopy.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $btnRangeCopy.Bounds = [System.Drawing.Rectangle]::new(426, 254, 96, 32)
+    $btnRangeCopy.Anchor = 'Bottom, Right'
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Name = 'btnRangeCancel'
+    $btnCancel.Text = 'Cancel'
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnCancel.Bounds = [System.Drawing.Rectangle]::new(530, 254, 96, 32)
+    $btnCancel.Anchor = 'Bottom, Right'
+
+    $dlg.Controls.AddRange([System.Windows.Forms.Control[]]@($rangeBar, $caps[0], $txtRangeFrom, $caps[1], $txtRangeTo, $chkRangeNow, $caps[2], $lblRangeDur,
+        $previews[0], $previews[1], $lblRangeError, $btnRangeAll, $btnRangeCopy, $btnCancel))
+    $dlg.AcceptButton = $btnRangeCopy; $dlg.CancelButton = $btnCancel; $dlg.ActiveControl = $txtRangeFrom
+    Sync-RangeFromHandles -Dialog $dlg
+
+    $rangeBar.Add_Paint({ param($s, $e) Invoke-RangeBarPaint -Bar $s -Graphics $e.Graphics })
+    $rangeBar.Add_MouseDown({ param($s, $e) Invoke-RangeBarMouse -Bar $s -X $e.X -Kind 'down' })
+    $rangeBar.Add_MouseMove({ param($s, $e) Invoke-RangeBarMouse -Bar $s -X $e.X -Kind 'move' })
+    $rangeBar.Add_MouseUp({ param($s, $e) Invoke-RangeBarMouse -Bar $s -X $e.X -Kind 'up' })
+    $rangeBar.Add_MouseCaptureChanged({ if ($null -ne $this.Tag) { $this.Tag.Drag = $null } })
+    $rangeBar.Add_Resize({ $this.Invalidate() })
+    $txtRangeFrom.Add_TextChanged({ Sync-RangeFromText -Dialog $this.FindForm() })
+    $txtRangeTo.Add_TextChanged({ Sync-RangeFromText -Dialog $this.FindForm() })
+    $chkRangeNow.Add_CheckedChanged({ Set-RangeNow -Dialog $this.FindForm() -Now $this.Checked })
+    $btnRangeAll.Add_Click({ Invoke-RangeAll -Dialog $this.FindForm() })
+    $btnRangeCopy.Add_Click({ Complete-AudioRangeDialog -Dialog $this.FindForm() })
+    $dlg.ResumeLayout($false)
+    return $dlg
+}
+
+# Error text, Kopyahin, duration, line preview and the bar, from the state.
+function Update-RangeDialog {
+    param($Dialog)
+    if ($null -eq $Dialog) { return }
+    $c = $Dialog.Controls
+    $st = $c['rangeBar'].Tag
+    $from = [long]$st.From
+    $to = if ($st.Now) { [long]$st.Total } else { [long]$st.To }
+    $reason = if ($null -ne $st.TextError) { [string]$st.TextError } else { [AudioEngine.ClipRange]::Check($from, $to, [long]$st.Total) }
+    $c['lblRangeError'].Text = [string]$reason
+    $c['btnRangeCopy'].Enabled = ($null -eq $reason)
+    $c['lblRangeDur'].Text = Get-RangeDurationText ($to - $from)
+    $first = ''; $last = ''
+    $lines = $st.Lines
+    if ($from -lt $to -and @($lines).Count -gt 0) {
+        $i = Get-RangeLineIndex -Lines $lines -Sample $from
+        $j = (Get-RangeLineIndex -Lines $lines -Sample $to) - 1
+        if ($i -le $j) {
+            $first = '[' + $lines[$i].WallClock.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + '] ' + [string]$lines[$i].Text
+            if ($j -gt $i) { $last = '[' + $lines[$j].WallClock.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + '] ' + [string]$lines[$j].Text }
+        }
+    }
+    $c['lblRangeFirst'].Text = $first
+    $c['lblRangeLast'].Text = $last
+    $c['rangeBar'].Invalidate()
+}
+
+# Handles -> fields. The fields' TextChanged runs Sync-RangeFromText, which Syncing stops here.
+function Sync-RangeFromHandles {
+    param($Dialog)
+    if ($null -eq $Dialog) { return }
+    $c = $Dialog.Controls
+    $st = $c['rangeBar'].Tag
+    $st.Syncing = $true
+    try {
+        $st.TextError = $null
+        $to = if ($st.Now) { [long]$st.Total } else { [long]$st.To }
+        $c['txtRangeFrom'].Text = Get-RangeTimeText -StartLocal $st.StartLocal -Sample $st.From
+        $c['txtRangeTo'].Text = Get-RangeTimeText -StartLocal $st.StartLocal -Sample $to
+    } finally { $st.Syncing = $false }
+    Update-RangeDialog -Dialog $Dialog
+}
+
+# Fields -> handles. A field that is not a time keeps its handle and refuses Kopyahin.
+function Sync-RangeFromText {
+    param($Dialog)
+    if ($null -eq $Dialog) { return }
+    $c = $Dialog.Controls
+    $st = $c['rangeBar'].Tag
+    if ($null -eq $st -or $st.Syncing) { return }
+    $st.TextError = $null
+    $from = Get-RangeTextSample -State $st -Text $c['txtRangeFrom'].Text -Current $st.From
+    if ($null -eq $from) { $st.TextError = 'Isulat ang oras bilang HH:mm:ss.' } else { $st.From = [long]$from }
+    if (-not $st.Now) {
+        $to = Get-RangeTextSample -State $st -Text $c['txtRangeTo'].Text -Current $st.To
+        if ($null -eq $to) { $st.TextError = 'Isulat ang oras bilang HH:mm:ss.' } else { $st.To = [long]$to }
+    }
+    Update-RangeDialog -Dialog $Dialog
+}
+
+# Moves one handle; a handle never passes the other one or the ends of the recording.
+function Set-RangeHandle {
+    param($Dialog, [ValidateSet('From', 'To')][string]$Which, [long]$Sample)
+    if ($null -eq $Dialog) { return }
+    $st = $Dialog.Controls['rangeBar'].Tag
+    $to = if ($st.Now) { [long]$st.Total } else { [long]$st.To }
+    if ($Which -eq 'From') { $st.From = [Math]::Max([long]0, [Math]::Min($Sample, $to)) }
+    elseif (-not $st.Now) { $st.To = [Math]::Min([long]$st.Total, [Math]::Max($Sample, [long]$st.From)) }
+    Sync-RangeFromHandles -Dialog $Dialog
+}
+
+# "ngayon" (recording only): the end follows the live end, so its field is locked.
+function Set-RangeNow {
+    param($Dialog, [bool]$Now)
+    if ($null -eq $Dialog) { return }
+    $st = $Dialog.Controls['rangeBar'].Tag
+    $st.Now = $Now -and [bool]$st.Recording
+    $Dialog.Controls['txtRangeTo'].Enabled = -not $st.Now
+    if ($st.Now) { $st.To = [long]$st.Total }
+    Sync-RangeFromHandles -Dialog $Dialog
+}
+
+# Buong meeting: the whole recording, up to "ngayon" while recording.
+function Invoke-RangeAll {
+    param($Dialog)
+    if ($null -eq $Dialog) { return }
+    $st = $Dialog.Controls['rangeBar'].Tag
+    $st.From = [long]0; $st.To = [long]$st.Total
+    if ($st.Recording) { $Dialog.Controls['chkRangeNow'].Checked = $true }
+    Set-RangeNow -Dialog $Dialog -Now ([bool]$st.Recording)
+}
+
+# Kopyahin: the result, only for a valid range (the button is disabled otherwise).
+function Complete-AudioRangeDialog {
+    param($Dialog)
+    if ($null -eq $Dialog) { return }
+    $st = $Dialog.Controls['rangeBar'].Tag
+    $to = if ($st.Now) { [long]$st.Total } else { [long]$st.To }
+    if ($null -ne $st.TextError -or $null -ne [AudioEngine.ClipRange]::Check([long]$st.From, $to, [long]$st.Total)) {
+        $Dialog.DialogResult = [System.Windows.Forms.DialogResult]::None
+        return
+    }
+    $Dialog.Tag = @{ From = [long]$st.From; To = $to; Now = [bool]$st.Now }
+}
+
+# Bar geometry: the track runs between two pads of 12 px (scaled), sample 0 to the total.
+function Get-RangeBarX {
+    param($Bar, [long]$Sample)
+    $pad = [int][Math]::Round(12 * [Math]::Max(1.0, [double]$script:UiScale))
+    $w = [Math]::Max(1, $Bar.ClientSize.Width - 2 * $pad)
+    $total = [Math]::Max([long]1, [long]$Bar.Tag.Total)
+    return $pad + [int][Math]::Round($w * ([double]$Sample / $total))
+}
+
+function Get-RangeBarSample {
+    param($Bar, [int]$X)
+    $pad = [int][Math]::Round(12 * [Math]::Max(1.0, [double]$script:UiScale))
+    $w = [Math]::Max(1, $Bar.ClientSize.Width - 2 * $pad)
+    $f = [Math]::Min(1.0, [Math]::Max(0.0, ($X - $pad) / [double]$w))
+    return [long][Math]::Round($f * [long]$Bar.Tag.Total)
+}
+
+# Mouse on the bar: a press takes the nearer handle (only Mula while "ngayon") and moves it there;
+# moves drag it until the button goes up.
+function Invoke-RangeBarMouse {
+    param($Bar, [int]$X, [ValidateSet('down', 'move', 'up')][string]$Kind)
+    try {
+        $st = $Bar.Tag
+        if ($null -eq $st) { return }
+        if ($Kind -eq 'up') { $st.Drag = $null; return }
+        if ($Kind -eq 'down') {
+            $to = if ($st.Now) { [long]$st.Total } else { [long]$st.To }
+            $dFrom = [Math]::Abs($X - (Get-RangeBarX $Bar $st.From)); $dTo = [Math]::Abs($X - (Get-RangeBarX $Bar $to))
+            $st.Drag = if ($st.Now) { 'From' } elseif ($dTo -lt $dFrom -or ($dTo -eq $dFrom -and $X -gt (Get-RangeBarX $Bar $st.From))) { 'To' } else { 'From' }
+        }
+        if ($null -eq $st.Drag) { return }
+        Set-RangeHandle -Dialog $Bar.FindForm() -Which $st.Drag -Sample (Get-RangeBarSample $Bar $X)
+    } catch { }
+}
+
+function Invoke-RangeBarPaint {
+    param($Bar, $Graphics)
+    try {
+        $st = $Bar.Tag
+        if ($null -eq $st) { return }
+        $s = [Math]::Max(1.0, [double]$script:UiScale)
+        $g = $Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $w = $Bar.ClientSize.Width
+        $hw = [int][Math]::Round(10 * $s); $hh = [int][Math]::Round(24 * $s); $th = [int][Math]::Round(6 * $s)
+        $cy = [int][Math]::Round(4 * $s) + [int]($hh / 2)
+        $to = if ($st.Now) { [long]$st.Total } else { [long]$st.To }
+        $x0 = Get-RangeBarX $Bar 0; $x1 = Get-RangeBarX $Bar $st.Total
+        $xf = Get-RangeBarX $Bar $st.From; $xt = Get-RangeBarX $Bar $to
+        $brush = New-Object System.Drawing.SolidBrush($Theme.Border)
+        try { $g.FillRectangle($brush, $x0, $cy - [int]($th / 2), [Math]::Max(1, $x1 - $x0), $th) } finally { $brush.Dispose() }
+        if ($xt -gt $xf) {
+            $brush = New-Object System.Drawing.SolidBrush($Theme.Accent)
+            try { $g.FillRectangle($brush, $xf, $cy - [int]($th / 2), $xt - $xf, $th) } finally { $brush.Dispose() }
+        }
+        $pen = New-Object System.Drawing.Pen($Theme.Accent, [single][Math]::Max(1.0, 2 * $s))
+        $fill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+        try {
+            foreach ($x in @($xf, $xt)) {
+                $r = [System.Drawing.Rectangle]::new($x - [int]($hw / 2), $cy - [int]($hh / 2), $hw, $hh)
+                $g.FillRectangle($fill, $r); $g.DrawRectangle($pen, $r)
+            }
+        } finally { $pen.Dispose(); $fill.Dispose() }
+        $ty = $cy + [int]($hh / 2) + [int][Math]::Round(4 * $s)
+        $flags = [System.Windows.Forms.TextFormatFlags]::NoPadding
+        $startText = Get-RangeTimeText -StartLocal $st.StartLocal -Sample 0
+        $endText = if ($st.Now) { 'ngayon' } else { Get-RangeTimeText -StartLocal $st.StartLocal -Sample $st.Total }
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $startText, $Bar.Font, [System.Drawing.Point]::new(0, $ty), $Theme.InkSoft, $flags)
+        $endW = [System.Windows.Forms.TextRenderer]::MeasureText($g, $endText, $Bar.Font, [System.Drawing.Size]::Empty, $flags).Width
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $endText, $Bar.Font, [System.Drawing.Point]::new([Math]::Max(0, $w - $endW), $ty), $Theme.InkSoft, $flags)
+    } catch { }
+}
+
+# "Pumili ng oras..." (spec 5.6 B), opened by the owner (so not a Show-AppPrompt): the range of the
+# current session, while recording or after Stop until the next Record. "ngayon" copies up to the
+# samples recorded at the moment of copying.
+function Show-AudioRangeDialog {
+    $dir = [string]$script:liveSessionDir
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-Toast 'Wala pang live recording'; return }
+    $total = [long][AudioEngine.CoreAudio]::RecordedSamples
+    if ($total -le 0) { Show-Toast 'Wala pang audio'; return }
+    $store = $script:liveStore
+    $startLocal = if ($null -ne $store) { [DateTime]$store.Info.StartLocal } else { [AudioEngine.CoreAudio]::RecordingStartUtc.ToLocalTime() }
+    $lines = if ($null -ne $store) { [object[]]$store.Lines() } else { [object[]]@() }
+    $dlg = New-AudioRangeDialog -StartLocal $startLocal -TotalSamples $total -Recording ([bool][AudioEngine.CoreAudio]::IsRecording) -Lines $lines
+    try {
+        if ([string]$dlg.ShowDialog($form) -ne 'OK' -or $null -eq $dlg.Tag) { return }
+        $r = $dlg.Tag
+        $to = if ($r.Now) { [long][AudioEngine.CoreAudio]::RecordedSamples } else { [long]$r.To }
+        Show-Toast (Start-CopyAudio -Kind range -From ([long]$r.From) -To $to)
+    } finally { $dlg.Dispose() }
 }
 
 # ==============================================================================

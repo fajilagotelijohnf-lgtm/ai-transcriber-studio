@@ -96,7 +96,9 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Complete-FinalPassStore','Read-SharedText','Read-SessionStatus','Test-PlaceholderDir','Get-SessionDisplayName','Get-SessionWavDuration','Get-DeclinedFinals','Add-DeclinedFinal','Get-RecoveryOfferText','Move-RecoverySessionDir',
  'Find-UnfinishedSessions','Get-RecoveredJobArgs','Get-RecoveryMap','Invoke-StartupRecovery','Show-NextRecoveryOffer','Invoke-RecoveryOfferAnswer','Clear-RecoveryOffers',
  'Start-CopyAudio','Step-CopyAudio','Get-CopyAudioMinutes','Get-CopyAudioButtonText','Set-CopyAudioMinutes','New-CopyAudioMenu','Initialize-CopyAudioMenu',
- 'Invoke-CopyAudio','Invoke-CopyAudioMenuItem','Initialize-SplitButton','Invoke-CopyForAiButton','Wait-CopyAudio','Complete-CopyAudio')
+ 'Invoke-CopyAudio','Invoke-CopyAudioMenuItem','Initialize-SplitButton','Invoke-CopyForAiButton','Wait-CopyAudio','Complete-CopyAudio',
+ 'ConvertFrom-RangeTime','Get-RangeTimeText','Get-RangeDurationText','Get-RangeLineIndex','Get-RangeTextSample','New-AudioRangeDialog','Update-RangeDialog','Sync-RangeFromHandles','Sync-RangeFromText',
+ 'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -109,7 +111,7 @@ function Check($name,[scriptblock]$test){try{&$test;$script:pass++;Write-Output 
 function Require($value,$message){if(-not $value){throw $message}}
 
 # UI stand-ins the functions read through dynamic scope.
-$Theme=@{Ink=[Drawing.Color]::FromArgb(15,23,42);InkSoft=[Drawing.Color]::FromArgb(71,85,105);InkMuted=[Drawing.Color]::FromArgb(130,143,163);Amber=[Drawing.Color]::FromArgb(217,119,6);AmberSoft=[Drawing.Color]::FromArgb(255,251,235);Danger=[Drawing.Color]::FromArgb(220,38,38)}
+$Theme=@{Ink=[Drawing.Color]::FromArgb(15,23,42);InkSoft=[Drawing.Color]::FromArgb(71,85,105);InkMuted=[Drawing.Color]::FromArgb(130,143,163);Amber=[Drawing.Color]::FromArgb(217,119,6);AmberSoft=[Drawing.Color]::FromArgb(255,251,235);Danger=[Drawing.Color]::FromArgb(220,38,38);Accent=[Drawing.Color]::FromArgb(37,99,235);AccentSoft=[Drawing.Color]::FromArgb(239,246,255);Border=[Drawing.Color]::FromArgb(226,232,240)}
 $form=New-Object Windows.Forms.Form
 $txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$txtLiveFeed.ForeColor=$Theme.Ink;$txtLiveFeed.DetectUrls=$false
 $form.Controls.Add($txtLiveFeed);$null=$txtLiveFeed.Handle
@@ -1609,6 +1611,215 @@ Check 'Start-CopyAudio names range and line clips by wall clock' {
     $b=[IO.File]::ReadAllBytes($f);Require ($b.Length -eq 44+2*32000 -and [BitConverter]::ToInt16($b,44) -eq 16000) "$k samples"
    }
   }finally{Remove-Item function:script:Get-Date -ErrorAction SilentlyContinue;Close-CoreWav;$s.Dispose()}
+ }
+}
+# ---- Copy audio range dialog and line ranges (Task 16) ----
+function New-RangeLines([datetime]$start,[long[]]$starts){
+ $i=0;foreach($s in $starts){$i++;$l=New-Object AudioEngine.LiveLine;$l.StartSample=$s;$l.WallClock=$start.AddTicks($s*625);$l.Text="line $i";$l}
+}
+function Get-RangePart($d,[string]$name){$c=$d.Controls[$name];if($null -eq $c){throw "no control $name"};$c}
+function Show-Offscreen($d){$d.StartPosition='Manual';$d.Location=New-Object Drawing.Point(-3000,-3000);$d.ShowInTaskbar=$false;$d.Show();[Windows.Forms.Application]::DoEvents()}
+$script:ctlGetState=[Windows.Forms.Control].GetMethod('GetState',[Reflection.BindingFlags]'Instance,NonPublic')
+function Test-OwnVisible($c){[bool]$script:ctlGetState.Invoke($c,@(2))}   # STATE_VISIBLE: the control's own Visible, shown parent or not
+$script:rangeOrder='Dapat mas maaga ang Mula kaysa sa Hanggang.';$script:rangeOutside='Labas sa recording ang napiling oras.'
+Check 'range across midnight maps to the right samples' {
+ $st=[datetime]'2026-12-14 23:58:00'
+ $t=ConvertFrom-RangeTime -Text '23:59:00' -StartLocal $st
+ Require ($t -eq [datetime]'2026-12-14 23:59:00') "23:59:00 -> $t"
+ Require ([AudioEngine.ClipRange]::SampleAt($st,$t) -eq 960000) "23:59:00 sample $([AudioEngine.ClipRange]::SampleAt($st,$t))"
+ $t=ConvertFrom-RangeTime -Text '00:01:00' -StartLocal $st
+ Require ($t -eq [datetime]'2026-12-15 00:01:00') "00:01:00 -> $t"
+ Require ([AudioEngine.ClipRange]::SampleAt($st,$t) -eq 2880000) "00:01:00 sample $([AudioEngine.ClipRange]::SampleAt($st,$t))"
+ foreach($bad in @('','abc','25:00:00','23:61:00','23:59')){Require ($null -eq (ConvertFrom-RangeTime -Text $bad -StartLocal $st)) "[$bad] parsed"}
+ # The start's own second never jumps a day ahead, even when the start has a fraction.
+ $t=ConvertFrom-RangeTime -Text '14:21:00' -StartLocal ([datetime]'2026-12-11 14:21:00.400')
+ Require ($t -eq [datetime]'2026-12-11 14:21:00') "start second -> $t"
+ $d=New-AudioRangeDialog -StartLocal $st -TotalSamples (16000*240) -Recording $false -Lines @()
+ try{
+  (Get-RangePart $d 'txtRangeFrom').Text='23:59:00';(Get-RangePart $d 'txtRangeTo').Text='00:01:00'
+  $r=(Get-RangePart $d 'rangeBar').Tag
+  Require ($r.From -eq 960000 -and $r.To -eq 2880000) "dialog range $($r.From)-$($r.To)"
+  Require ((Get-RangePart $d 'lblRangeDur').Text -ceq '00:02:00') "duration [$((Get-RangePart $d 'lblRangeDur').Text)]"
+  Require ((Get-RangePart $d 'btnRangeCopy').Enabled) 'Kopyahin disabled for a valid range across midnight'
+ }finally{$d.Dispose()}
+}
+Check 'range dialog fields and handles stay in sync' {
+ $st=[datetime]'2026-12-11 14:21:00';$total=[long]16000*600
+ $d=New-AudioRangeDialog -StartLocal $st -TotalSamples $total -Recording $false -Lines @(New-RangeLines $st @(16000,(16000*65),(16000*130),(16000*200)))
+ try{
+  $bar=Get-RangePart $d 'rangeBar';$from=Get-RangePart $d 'txtRangeFrom';$to=Get-RangePart $d 'txtRangeTo'
+  Require ($bar.Tag.From -eq 0 -and $bar.Tag.To -eq $total) "initial $($bar.Tag.From)-$($bar.Tag.To)"
+  Require ($from.Text -ceq '14:21:00' -and $to.Text -ceq '14:31:00') "initial text [$($from.Text)] [$($to.Text)]"
+  $x0=Get-RangeBarX $bar $bar.Tag.From
+  $from.Text='14:22:00'
+  Require ($bar.Tag.From -eq 960000) "typing From: handle at $($bar.Tag.From)"
+  Require ((Get-RangeBarX $bar $bar.Tag.From) -gt $x0) 'typing From did not move the handle'
+  $to.Text='14:24:00'
+  Require ($bar.Tag.To -eq 2880000) "typing To: handle at $($bar.Tag.To)"
+  Require ((Get-RangePart $d 'lblRangeDur').Text -ceq '00:02:00') "duration [$((Get-RangePart $d 'lblRangeDur').Text)]"
+  Require ((Get-RangePart $d 'lblRangeFirst').Text -ceq '[14:22:05] line 2') "first [$((Get-RangePart $d 'lblRangeFirst').Text)]"
+  Require ((Get-RangePart $d 'lblRangeLast').Text -ceq '[14:23:10] line 3') "last [$((Get-RangePart $d 'lblRangeLast').Text)]"
+  Set-RangeHandle -Dialog $d -Which From -Sample (16000*90+8000)
+  Require ($from.Text -ceq '14:22:30') "handle -> From text [$($from.Text)]"
+  Require ($bar.Tag.From -eq 16000*90+8000) "the text round trip moved the handle to $($bar.Tag.From)"
+  Set-RangeHandle -Dialog $d -Which To -Sample (16000*150)
+  Require ($to.Text -ceq '14:23:30') "handle -> To text [$($to.Text)]"
+  Require ((Get-RangePart $d 'lblRangeDur').Text -ceq '00:00:59') "duration after handles [$((Get-RangePart $d 'lblRangeDur').Text)]"
+  Require ((Get-RangePart $d 'lblRangeFirst').Text -ceq '[14:23:10] line 3' -and (Get-RangePart $d 'lblRangeLast').Text -ceq '') 'one line in range: first shows it, last is empty'
+  Set-RangeHandle -Dialog $d -Which From -Sample ($total*2)
+  Require ($bar.Tag.From -eq $bar.Tag.To) "a handle never passes the other one: $($bar.Tag.From)-$($bar.Tag.To)"
+  Set-RangeHandle -Dialog $d -Which From -Sample 0
+  # Real mouse messages: drag the From handle to 14:22:00.
+  Show-Offscreen $d
+  $y=[int]($bar.ClientSize.Height/4);$xa=Get-RangeBarX $bar 0;$xb=Get-RangeBarX $bar 960000
+  [ClipHolder]::Mouse($bar.Handle,0x201,$xa,$y);[ClipHolder]::Mouse($bar.Handle,0x200,[int](($xa+$xb)/2),$y);[ClipHolder]::Mouse($bar.Handle,0x200,$xb,$y);[ClipHolder]::Mouse($bar.Handle,0x202,$xb,$y)
+  [Windows.Forms.Application]::DoEvents()
+  $px=[long][Math]::Ceiling($total/[double]((Get-RangeBarX $bar $total)-(Get-RangeBarX $bar 0)))
+  Require ([Math]::Abs($bar.Tag.From-960000) -le $px) "dragged From to $($bar.Tag.From), want 960000 +- $px"
+  Require ($bar.Tag.To -eq 16000*150) "the drag moved To: $($bar.Tag.To)"
+  Require ($from.Text -ceq (Get-RangeTimeText -StartLocal $st -Sample $bar.Tag.From)) "drag text [$($from.Text)]"
+  # A click near the To handle takes the To handle.
+  $xt=Get-RangeBarX $bar (16000*150);$xn=Get-RangeBarX $bar (16000*200)
+  [ClipHolder]::Mouse($bar.Handle,0x201,$xt+1,$y);[ClipHolder]::Mouse($bar.Handle,0x200,$xn,$y);[ClipHolder]::Mouse($bar.Handle,0x202,$xn,$y)
+  [Windows.Forms.Application]::DoEvents()
+  Require ([Math]::Abs($bar.Tag.To-16000*200) -le $px) "dragged To to $($bar.Tag.To)"
+  [ClipHolder]::Mouse($bar.Handle,0x200,$xa,$y);[Windows.Forms.Application]::DoEvents()
+  Require ([Math]::Abs($bar.Tag.To-16000*200) -le $px) 'a move after the button went up still drags'
+ }finally{$d.Dispose()}
+}
+Check 'invalid ranges disable Kopyahin and say why' {
+ $st=[datetime]'2026-12-11 14:21:00';$total=[long]16000*600
+ $d=New-AudioRangeDialog -StartLocal $st -TotalSamples $total -Recording $false -Lines @()
+ try{
+  $from=Get-RangePart $d 'txtRangeFrom';$to=Get-RangePart $d 'txtRangeTo';$btn=Get-RangePart $d 'btnRangeCopy';$err=Get-RangePart $d 'lblRangeError'
+  Require ($btn.Enabled -and $err.Text -eq '') "initial whole range [$($err.Text)]"
+  $from.Text='14:25:00';$to.Text='14:24:00'
+  Require ($btn.Enabled -eq $false) 'Kopyahin enabled with From after To'
+  Require ($err.Text -ceq $script:rangeOrder) "order reason [$($err.Text)]"
+  $from.Text='14:24:00'
+  Require ($btn.Enabled -eq $false -and $err.Text -ceq $script:rangeOrder) "From = To [$($err.Text)]"
+  $from.Text='14:22:00';$to.Text='14:40:00'
+  Require ($btn.Enabled -eq $false -and $err.Text -ceq $script:rangeOutside) "To after the end [$($err.Text)]"
+  $to.Text='14:20:00'   # earlier than the start reads as the next day (midnight rule): past the end
+  Require ($btn.Enabled -eq $false -and $err.Text -ceq $script:rangeOutside) "To before the start [$($err.Text)]"
+  $to.Text='14:24:00';$from.Text='14:20:00'
+  Require ($btn.Enabled -eq $false -and $err.Text -ceq $script:rangeOrder) "From before the start [$($err.Text)]"
+  $from.Text='14:22:00'
+  Require ($btn.Enabled -and $err.Text -eq '') "a fixed range stays refused [$($err.Text)]"
+  $from.Text='14:2x:00'
+  Require ($btn.Enabled -eq $false -and $err.Text -ceq 'Isulat ang oras bilang HH:mm:ss.') "unreadable time [$($err.Text)]"
+  Require ($d.Tag -eq $null) 'the dialog has a result before Kopyahin'
+ }finally{$d.Dispose()}
+ # A start with a fraction: its own second, as shown, is the start, not "outside".
+ $d=New-AudioRangeDialog -StartLocal ([datetime]'2026-12-11 14:21:00.400') -TotalSamples $total -Recording $false -Lines @()
+ try{
+  $from=Get-RangePart $d 'txtRangeFrom';$to=Get-RangePart $d 'txtRangeTo'
+  $to.Text='14:23:00';$from.Text='14:22:00';$from.Text='14:21:00'
+  Require ((Get-RangePart $d 'rangeBar').Tag.From -eq 0 -and (Get-RangePart $d 'btnRangeCopy').Enabled) "start second: From $((Get-RangePart $d 'rangeBar').Tag.From) [$((Get-RangePart $d 'lblRangeError').Text)]"
+ }finally{$d.Dispose()}
+}
+Check 'ngayon follows the live end' {
+ $st=[datetime]'2026-12-11 14:21:00';$total=[long]16000*600
+ $d=New-AudioRangeDialog -StartLocal $st -TotalSamples $total -Recording $true -Lines @()
+ try{
+  $chk=Get-RangePart $d 'chkRangeNow';$to=Get-RangePart $d 'txtRangeTo';$copy=Get-RangePart $d 'btnRangeCopy'
+  Require ($chk.Text -ceq 'ngayon' -and (Test-OwnVisible $chk)) 'ngayon hidden while recording'
+  Require ($chk.Checked -and -not $to.Enabled) 'while recording the end starts at ngayon'
+  Show-Offscreen $d
+  (Get-RangePart $d 'txtRangeFrom').Text='14:22:00'
+  $copy.PerformClick()
+  Require ($null -ne $d.Tag) 'Kopyahin set no result'
+  Require ($d.Tag.Now -eq $true -and $d.Tag.From -eq 960000 -and $d.Tag.To -eq $total) "result $($d.Tag.From)-$($d.Tag.To) now=$($d.Tag.Now)"
+  $chk.Checked=$false
+  Require ($to.Enabled) 'To stays locked without ngayon'
+  $to.Text='14:24:00';$copy.PerformClick()
+  Require ($d.Tag.Now -eq $false -and $d.Tag.To -eq 2880000) "result without ngayon $($d.Tag.From)-$($d.Tag.To) now=$($d.Tag.Now)"
+  $chk.Checked=$true
+  Require ((Get-RangePart $d 'rangeBar').Tag.To -eq $total -and $to.Text -ceq '14:31:00') "ngayon moves the end back to the live end: $((Get-RangePart $d 'rangeBar').Tag.To) [$($to.Text)]"
+  (Get-RangePart $d 'txtRangeFrom').Text='14:23:00';$chk.Checked=$false;$to.Text='14:22:00'
+  (Get-RangePart $d 'btnRangeAll').PerformClick()
+  $r=(Get-RangePart $d 'rangeBar').Tag
+  Require ($r.From -eq 0 -and $r.To -eq $total -and $chk.Checked) "Buong meeting while recording: $($r.From)-$($r.To) ngayon=$($chk.Checked)"
+ }finally{$d.Dispose()}
+ $d=New-AudioRangeDialog -StartLocal $st -TotalSamples $total -Recording $false -Lines @()
+ try{
+  Require (-not (Test-OwnVisible (Get-RangePart $d 'chkRangeNow'))) 'ngayon shown after Stop'
+  Show-Offscreen $d
+  (Get-RangePart $d 'btnRangeCopy').PerformClick()
+  Require ($d.Tag.Now -eq $false -and $d.Tag.From -eq 0 -and $d.Tag.To -eq $total) "stopped result $($d.Tag.From)-$($d.Tag.To) now=$($d.Tag.Now)"
+ }finally{$d.Dispose()}
+}
+Check 'range dialog fits at every scale' {
+ $FontUI=New-Object Drawing.Font('Segoe UI',9)
+ $savedScale=$script:UiScale
+ $st=[datetime]'2026-12-11 23:58:00'
+ try{
+  foreach($rec in @($true,$false)){
+   foreach($k in @(1.0,1.25,1.5,2.0)){
+    $script:UiScale=$k
+    $d=New-AudioRangeDialog -StartLocal $st -TotalSamples ([long]16000*36000) -Recording $rec -Lines @(New-RangeLines $st @(16000,(16000*30)))
+    try{
+     $d.Scale([Drawing.SizeF]::new($k,$k))
+     $cs=$d.ClientSize
+     Require ([Math]::Abs($cs.Width-[int](640*$k)) -le 2 -and [Math]::Abs($cs.Height-[int](300*$k)) -le 2) "k=$k client $cs"
+     Require ($d.MinimumSize -eq $d.Size) "k=$k minimum $($d.MinimumSize) is not the starting size $($d.Size)"
+     $ctls=@($d.Controls|Where-Object{Test-OwnVisible $_})
+     Require ((Test-OwnVisible (Get-RangePart $d 'chkRangeNow')) -eq $rec) "k=$k recording=$rec ngayon visibility"
+     foreach($n in @('rangeBar','txtRangeFrom','txtRangeTo','lblRangeDur','lblRangeFirst','lblRangeLast','lblRangeError','btnRangeAll','btnRangeCopy')){Require (@($ctls|Where-Object Name -eq $n).Count -eq 1) "k=$k $n not shown"}
+     Require ((Get-RangePart $d 'btnRangeAll').Text -ceq 'Buong meeting' -and (Get-RangePart $d 'btnRangeCopy').Text -ceq 'Kopyahin') 'button texts'
+     Require (@($ctls|Where-Object{$_ -is [Windows.Forms.Button] -and $_.Text -ceq 'Cancel'}).Count -eq 1) 'Cancel button'
+     foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("k=$k outside the dialog: "+$c.Name+' '+$c.Bounds+' in '+$cs)}
+     for($i=0;$i -lt $ctls.Count;$i++){for($j=$i+1;$j -lt $ctls.Count;$j++){Require (-not $ctls[$i].Bounds.IntersectsWith($ctls[$j].Bounds)) ("k=$k overlap: "+$ctls[$i].Name+' '+$ctls[$i].Text+' / '+$ctls[$j].Name+' '+$ctls[$j].Text)}}
+     foreach($b in @($ctls|Where-Object{$_ -is [Windows.Forms.Button]})){$w=[Windows.Forms.TextRenderer]::MeasureText($b.Text,$b.Font).Width;Require ($w+16 -le $b.Width) ("k=$k button text '"+$b.Text+"' needs $w px in "+$b.Width)}
+     foreach($c in @($ctls|Where-Object{$_ -is [Windows.Forms.CheckBox]})){$w=[Windows.Forms.TextRenderer]::MeasureText($c.Text,$c.Font).Width;Require ($w+24 -le $c.Width) ("k=$k check box text '"+$c.Text+"' needs $w px in "+$c.Width)}
+     foreach($c in @($ctls|Where-Object{$_ -is [Windows.Forms.TextBox]})){$w=[Windows.Forms.TextRenderer]::MeasureText('00:00:00',$c.Font).Width;Require ($w+8 -le $c.Width) ("k=$k time field needs $w px in "+$c.Width)}
+     $err=Get-RangePart $d 'lblRangeError'
+     foreach($text in @($script:rangeOrder,$script:rangeOutside,'Isulat ang oras bilang HH:mm:ss.')){$err.Text=$text
+      $sz=[Windows.Forms.TextRenderer]::MeasureText($text,$err.Font,[Drawing.Size]::new($err.Width,0),[Windows.Forms.TextFormatFlags]::WordBreak)
+      Require ($sz.Width -le $err.Width -and $sz.Height -le $err.Height) "k=$k error text needs $sz in $($err.Size)"}
+     (Get-RangePart $d 'lblRangeDur').Text='00:00:00';(Get-RangePart $d 'lblRangeDur').Text='10:00:00'
+     foreach($l in @($ctls|Where-Object{$_ -is [Windows.Forms.Label] -and $_.Name -ne 'lblRangeError'})){$sz=[Windows.Forms.TextRenderer]::MeasureText($l.Text,$l.Font);Require ($sz.Width -le $l.Width -and $sz.Height -le $l.Height) ("k=$k label '"+$l.Text+"' needs $sz in "+$l.Size)}
+    }finally{$d.Dispose()}
+   }
+  }
+ }finally{$script:UiScale=$savedScale}
+}
+Check 'Pumili ng oras opens the range dialog and copies the chosen range' {
+ $savedNew=${function:New-AudioRangeDialog};$savedStart=${function:Start-CopyAudio};$savedSettings=$script:Settings;$savedMenu=$script:mnuCopyAudio
+ $script:rangeCalls=New-Object Collections.ArrayList;$script:copyCalls=New-Object Collections.ArrayList
+ $script:rangeAnswer=$null
+ $dir=Join-Path $fixture 'range-pick';[void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $script:Settings=@{CopyMinutes=15;CopyAudioMinutes=5}
+  $s=New-CopyStore 'range-pick-store';$script:liveSessionDir=$dir
+  Set-CoreField '_totalSamples' ([long]16000*120);Set-CoreField '_recRunning' $true
+  Set-Item function:script:New-AudioRangeDialog {
+   param([datetime]$StartLocal,[long]$TotalSamples,[bool]$Recording,[object[]]$Lines)
+   [void]$script:rangeCalls.Add(@{StartLocal=$StartLocal;Total=$TotalSamples;Recording=$Recording;Lines=@($Lines).Count})
+   $o=[pscustomobject]@{Tag=$null}
+   $o|Add-Member ScriptMethod ShowDialog {param($owner)Set-CoreField '_totalSamples' ([long]16000*125);$this.Tag=$script:rangeAnswer;if($null -ne $this.Tag){'OK'}else{'Cancel'}}
+   $o|Add-Member ScriptMethod Dispose {}
+   $o
+  }
+  Set-Item function:script:Start-CopyAudio {param([long]$From,[long]$To,[string]$Kind='full',[int]$Minutes=0)[void]$script:copyCalls.Add("$Kind $From $To");''}
+  $script:mnuCopyAudio=New-CopyAudioMenu;Initialize-CopyAudioMenu $mnuCopyAudio
+  $pick=@($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq -1})[0]
+  $script:rangeAnswer=@{From=[long]16000*10;To=[long]16000*20;Now=$true};$pick.PerformClick()
+  Require ($script:rangeCalls.Count -eq 1) "dialogs opened $($script:rangeCalls.Count)"
+  $c=$script:rangeCalls[0]
+  Require ($c.StartLocal -eq [datetime]'2026-12-11 14:21:00' -and $c.Total -eq 16000*120 -and $c.Recording -and $c.Lines -eq $s.Lines().Count) "dialog args $($c.StartLocal) $($c.Total) $($c.Recording) $($c.Lines)"
+  Require (($script:copyCalls -join '|') -eq "range 160000 $(16000*125)") "ngayon copy: $($script:copyCalls -join '|')"
+  $script:copyCalls.Clear();$script:rangeAnswer=@{From=[long]16000*10;To=[long]16000*20;Now=$false};$pick.PerformClick()
+  Require (($script:copyCalls -join '|') -eq 'range 160000 320000') "fixed copy: $($script:copyCalls -join '|')"
+  $script:copyCalls.Clear();$script:rangeAnswer=$null;$pick.PerformClick()
+  Require ($script:copyCalls.Count -eq 0) 'Cancel copied'
+  Require ($script:Settings.CopyAudioMinutes -eq 5) 'the range dialog changed the remembered quick choice'
+  $script:liveSessionDir='';$script:rangeCalls.Clear();$pick.PerformClick()
+  Require ($script:rangeCalls.Count -eq 0) 'the dialog opened with no session'
+ }finally{
+  Set-Item function:script:New-AudioRangeDialog $savedNew;Set-Item function:script:Start-CopyAudio $savedStart
+  Set-CoreField '_recRunning' $false;Set-CoreField '_totalSamples' ([long]0)
+  if($script:mnuCopyAudio -ne $savedMenu){$script:mnuCopyAudio.Dispose()};$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$script:liveSessionDir=''
  }
 }
 Check 'hotkey presses during a busy period copy at once and are never queued' {
