@@ -5060,6 +5060,61 @@ namespace ScreenTools
             return s;
         }
     }
+
+    // Spec 5.4 transcript: the feed timer edits the RichTextBox with redraw off and puts the
+    // user's scroll position back, so new text never moves the view or the selection.
+    public static class FeedNative
+    {
+        const int WM_SETREDRAW = 0x000B;
+        const int WM_VSCROLL = 0x0115;
+        const int SB_BOTTOM = 7;
+        const int EM_GETFIRSTVISIBLELINE = 0x00CE;
+        const int EM_LINESCROLL = 0x00B6;
+        const int EM_GETSCROLLPOS = 0x04DD;
+        const int EM_SETSCROLLPOS = 0x04DE;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X; public int Y; }
+
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref POINT lParam);
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        public static System.Drawing.Point GetScrollPos(IntPtr hWnd)
+        {
+            POINT p = new POINT();
+            SendMessage(hWnd, EM_GETSCROLLPOS, IntPtr.Zero, ref p);
+            return new System.Drawing.Point(p.X, p.Y);
+        }
+
+        public static void SetScrollPos(IntPtr hWnd, int x, int y)
+        {
+            POINT p = new POINT();
+            p.X = x; p.Y = y;
+            SendMessage(hWnd, EM_SETSCROLLPOS, IntPtr.Zero, ref p);
+        }
+
+        public static void SetRedraw(IntPtr hWnd, bool on)
+        {
+            SendMessage(hWnd, WM_SETREDRAW, new IntPtr(on ? 1 : 0), IntPtr.Zero);
+        }
+
+        // Shows the end of the text without moving the caret or the selection.
+        public static void ScrollToBottom(IntPtr hWnd)
+        {
+            SendMessage(hWnd, WM_VSCROLL, new IntPtr(SB_BOTTOM), IntPtr.Zero);
+        }
+
+        public static int FirstVisibleLine(IntPtr hWnd)
+        {
+            return SendMessage(hWnd, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero).ToInt32();
+        }
+
+        // Scrolls by whole display lines (negative = up).
+        public static void ScrollLines(IntPtr hWnd, int lines)
+        {
+            SendMessage(hWnd, EM_LINESCROLL, IntPtr.Zero, new IntPtr(lines));
+        }
+    }
 }
 '@
 }
@@ -6204,6 +6259,42 @@ $txtLiveFeed.Font = $FontMono
 $txtLiveFeed.BorderStyle = 'FixedSingle'
 $cardFeed.Controls.Add($txtLiveFeed)
 
+# Spec 5.4 / 5.6 C: floats over the transcript. "New lines" shows when lines arrive while the view
+# is scrolled up (a click goes to the end). The selection bar sits next to the selected lines and
+# offers Copy audio and Copy text; the right-click menu offers the same. Update-NewLinesPlace and
+# Update-FeedSelection place them at run time.
+$btnNewLines = New-AppButton -Text ([string][char]0x2193 + ' New lines') -X 0 -Y 0 -W 120 -H 28 -Kind 'Primary'
+$btnNewLines.Visible = $false
+$cardFeed.Controls.Add($btnNewLines)
+$btnNewLines.BringToFront()
+$pnlSelBar = New-Object System.Windows.Forms.Panel
+$pnlSelBar.BackColor = $Theme.Border
+$pnlSelBar.Size = [System.Drawing.Size]::new(314, 30)
+$pnlSelBar.Visible = $false
+$btnSelAudio = New-AppButton -Text 'Copy audio of selection (1 line)' -X 1 -Y 1 -W 220 -H 28 -Kind 'Primary'
+$btnSelText = New-AppButton -Text 'Copy text' -X 222 -Y 1 -W 91 -H 28 -Kind 'Subtle'
+$pnlSelBar.Controls.AddRange(@($btnSelAudio, $btnSelText))
+$cardFeed.Controls.Add($pnlSelBar)
+$pnlSelBar.BringToFront()
+$mnuFeed = New-Object System.Windows.Forms.ContextMenuStrip
+$mnuFeedAudio = New-Object System.Windows.Forms.ToolStripMenuItem('Copy audio of selection')
+$mnuFeedText = New-Object System.Windows.Forms.ToolStripMenuItem('Copy text')
+[void]$mnuFeed.Items.Add($mnuFeedAudio)
+[void]$mnuFeed.Items.Add($mnuFeedText)
+$txtLiveFeed.ContextMenuStrip = $mnuFeed
+
+# "New lines" sits at the transcript's lower right, left of its scroll bar.
+function Update-NewLinesPlace {
+    if ($null -eq $btnNewLines -or $null -eq $txtLiveFeed) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $h = [int][Math]::Round(28 * $s)
+    $w = [System.Windows.Forms.TextRenderer]::MeasureText($btnNewLines.Text, $btnNewLines.Font).Width + [int][Math]::Round(28 * $s)
+    $pad = [int][Math]::Round(10 * $s)
+    $x = $txtLiveFeed.Right - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - $pad - $w
+    $y = $txtLiveFeed.Bottom - $pad - $h
+    $btnNewLines.Bounds = [System.Drawing.Rectangle]::new([Math]::Max($txtLiveFeed.Left, $x), [Math]::Max($txtLiveFeed.Top, $y), $w, $h)
+}
+
 # Spec 5.5 "Tapos na" panel above the transcript, hidden until a Stop (or the chip) shows an
 # entry. One panel serves every entry: Show-DoneEntry fills it, Update-FeedLayout lays it out
 # under the stream info (rows from Update-DoneLayout) and shrinks the transcript.
@@ -6388,6 +6479,7 @@ function Update-FeedLayout {
     }
     $left = [int][Math]::Round(12 * $s)
     $lblBanner.Bounds = [System.Drawing.Rectangle]::new($left, 0, [Math]::Max(1, $x - $left), $bannerH)
+    Update-NewLinesPlace
 }
 
 function Set-FeedBanner {
@@ -7056,24 +7148,147 @@ try {
 function Add-Line {
     param($Box, [string]$Text, $Color = $null)
     if ($null -eq $Box -or $Box.IsDisposed) { return }
-    $rich = $Box -is [System.Windows.Forms.RichTextBox]
-    if ($rich) {
-        # The gray partial line must stay last; drop it before anything is appended.
-        Remove-FeedPartial $Box
-        $Box.SelectionStart = $Box.TextLength; $Box.SelectionLength = 0
-        $Box.SelectionColor = if ($null -ne $Color) { $Color } else { $Box.ForeColor }
+    if ($Box -is [System.Windows.Forms.RichTextBox]) {
+        # The transcript feed: an info line (map -1). The ongoing line stays last and is drawn again
+        # on the next feed tick; the user's selection and view stay where they are.
+        $st = Enter-FeedEdit $Box
+        try {
+            Remove-FeedPartial $Box
+            Add-FeedLine $Box @(@{ T = $Text; C = $Color }) -1
+            $st.Added++
+            $st.Removed += Limit-FeedLength $Box
+        } finally { Exit-FeedEdit $Box $st }
+        return
     }
     $Box.AppendText($Text + "`r`n")
-    if($Box.TextLength -gt 262144){
-        $readOnly=$Box.ReadOnly; if($rich){$Box.ReadOnly=$false}
-        try{$Box.Select(0,$Box.TextLength-196608);$Box.SelectedText=''}finally{$Box.ReadOnly=$readOnly}
-    }
+    if($Box.TextLength -gt 262144){ $Box.Select(0,$Box.TextLength-196608);$Box.SelectedText='' }
     $Box.SelectionStart = $Box.TextLength
     $Box.ScrollToCaret()
 }
 
-# The live feed's ongoing line: where it starts in $txtLiveFeed (-1 = none).
-$script:feedPartialStart = -1
+# ---- Live transcript feed (spec 5.4, 5.1.7, 5.6 C) ----
+# $txtLiveFeed holds one paragraph per line, joined by line breaks with none after the last, so
+# $script:feedLineMap has exactly one entry per $txtLiveFeed.Lines entry: the LiveLine index, or -1
+# for an info line and for the ongoing (partial) line, which is always last.
+# Every edit runs between Enter-FeedEdit and Exit-FeedEdit: redraw off, the user's selection and
+# scroll position put back, and the view follows the end only when it was at the end before.
+# Read-only RichTextBoxes ignore SelectedText edits, so removals lift ReadOnly for that instant.
+$script:feedPartialStart = -1   # where the ongoing line (with its leading line break) starts, -1 = none
+$script:feedLineMap = New-Object 'System.Collections.Generic.List[int]'
+$script:feedEditing = $false
+
+# True when the last character is in view (or there is no text).
+function Test-FeedAtBottom {
+    param($Box)
+    $n = $Box.TextLength
+    if ($n -le 0) { return $true }
+    return ($Box.GetPositionFromCharIndex($n - 1).Y -lt $Box.ClientSize.Height)
+}
+
+function Enter-FeedEdit {
+    param($Box)
+    if ($null -eq $script:feedLineMap) { $script:feedLineMap = New-Object 'System.Collections.Generic.List[int]' }
+    if ($Box.TextLength -eq 0) { $script:feedLineMap.Clear(); $script:feedPartialStart = -1 }   # cleared without Reset-LiveFeed
+    $h = $Box.Handle
+    $st = @{
+        Start = $Box.SelectionStart; Length = $Box.SelectionLength
+        Scroll = [ScreenTools.FeedNative]::GetScrollPos($h)
+        Top = $Box.GetCharIndexFromPosition([System.Drawing.Point]::new(0, 0))
+        AtBottom = [bool](Test-FeedAtBottom $Box)
+        Added = 0; Removed = 0
+    }
+    $script:feedEditing = $true
+    [ScreenTools.FeedNative]::SetRedraw($h, $false)
+    return $st
+}
+
+# $State.Removed is how many characters a trim took off the top; $State.Added counts new lines.
+function Exit-FeedEdit {
+    param($Box, $State)
+    $h = $Box.Handle
+    try {
+        $removed = [int]$State.Removed
+        $start = [int]$State.Start - $removed; $len = [int]$State.Length
+        if ($start -lt 0) { $len = [Math]::Max(0, $len + $start); $start = 0 }
+        $n = $Box.TextLength
+        if ($start -gt $n) { $start = $n }
+        if ($start + $len -gt $n) { $len = $n - $start }
+        $Box.Select($start, $len)
+        if ($State.AtBottom) { [ScreenTools.FeedNative]::ScrollToBottom($h) }
+        else {
+            $top = [Math]::Max(0, [int]$State.Top - $removed)
+            if ($removed -eq 0) { [ScreenTools.FeedNative]::SetScrollPos($h, $State.Scroll.X, $State.Scroll.Y) }
+            if ($Box.GetCharIndexFromPosition([System.Drawing.Point]::new(0, 0)) -ne $top) {
+                # A trim moved the text up: scroll by display lines back to the same first character.
+                $want = $Box.GetLineFromCharIndex($top)
+                [ScreenTools.FeedNative]::ScrollLines($h, $want - [ScreenTools.FeedNative]::FirstVisibleLine($h))
+            }
+        }
+    } finally {
+        [ScreenTools.FeedNative]::SetRedraw($h, $true)
+        $Box.Invalidate()
+        $script:feedEditing = $false
+    }
+    if ($null -ne $btnNewLines) {
+        if ($State.AtBottom) { if ($btnNewLines.Visible) { $btnNewLines.Visible = $false } }
+        elseif ([int]$State.Added -gt 0 -and -not $btnNewLines.Visible) {
+            Update-NewLinesPlace
+            $btnNewLines.Visible = $true
+            $btnNewLines.BringToFront()
+        }
+    }
+    if (($null -ne $pnlSelBar -and $pnlSelBar.Visible) -or [int]$State.Removed -gt 0) { Update-FeedSelection }
+}
+
+$script:feedItalicFont = $null; $script:feedItalicBase = $null
+function Add-FeedText {
+    param($Box, [string]$Text, $Color = $null, [switch]$Italic)
+    if (-not $Text) { return }
+    $Box.SelectionStart = $Box.TextLength; $Box.SelectionLength = 0
+    $Box.SelectionColor = if ($null -ne $Color) { $Color } else { $Box.ForeColor }
+    if ($Italic) {
+        if ($null -eq $script:feedItalicFont -or -not [object]::ReferenceEquals($script:feedItalicBase, $Box.Font)) {
+            $script:feedItalicFont = New-Object System.Drawing.Font($Box.Font, [System.Drawing.FontStyle]::Italic)
+            $script:feedItalicBase = $Box.Font
+        }
+        $Box.SelectionFont = $script:feedItalicFont
+    } else { $Box.SelectionFont = $Box.Font }
+    $Box.AppendText($Text)
+}
+
+# Appends one feed line made of runs (@{ T = text; C = colour; I = italic }) and gives each
+# paragraph it makes $Index in the line map. An empty first line makes no paragraph of its own.
+function Add-FeedLine {
+    param($Box, [object[]]$Runs, [int]$Index = -1)
+    $all = ''
+    foreach ($r in $Runs) { $all += [string]$r.T }
+    $all = $all -replace "`r`n|`r", "`n"
+    if ($Box.TextLength -eq 0 -and $all.Length -eq 0) { return }
+    if ($Box.TextLength -gt 0) { Add-FeedText $Box "`r`n" }
+    foreach ($r in $Runs) { Add-FeedText $Box ([string]$r.T -replace "`r`n|`r|`n", "`r`n") $r.C -Italic:([bool]$r.I) }
+    $count = 1 + $all.Length - $all.Replace("`n", '').Length
+    for ($k = 0; $k -lt $count; $k++) { $script:feedLineMap.Add($Index) }
+}
+
+# Past 262144 characters, whole lines are taken off the top until about 196608 are left, with
+# their line map entries. Returns how many characters went.
+function Limit-FeedLength {
+    param($Box)
+    if ($Box.TextLength -le 262144) { return 0 }
+    $t = $Box.Text
+    $nl = $t.IndexOf("`n", [Math]::Max(0, $t.Length - 196608 - 1))
+    if ($nl -lt 0) { return 0 }
+    $cut = $nl + 1
+    $pre = $t.Substring(0, $cut)
+    $lines = $pre.Length - $pre.Replace("`n", '').Length
+    $readOnly = $Box.ReadOnly; $Box.ReadOnly = $false
+    try { $Box.Select(0, $cut); $Box.SelectedText = '' } finally { $Box.ReadOnly = $readOnly }
+    $script:feedLineMap.RemoveRange(0, [Math]::Min($lines, $script:feedLineMap.Count))
+    if ($script:feedPartialStart -ge 0) { $script:feedPartialStart = [Math]::Max(0, $script:feedPartialStart - $cut) }
+    return $cut
+}
+
+# Removes the ongoing line (with the line break before it) and its map entry.
 function Remove-FeedPartial {
     param($Box)
     $start = $script:feedPartialStart
@@ -7081,6 +7296,7 @@ function Remove-FeedPartial {
     if ($null -eq $Box -or $Box.IsDisposed -or $start -lt 0 -or $start -ge $Box.TextLength) { return }
     $readOnly = $Box.ReadOnly; $Box.ReadOnly = $false
     try { $Box.Select($start, $Box.TextLength - $start); $Box.SelectedText = '' } finally { $Box.ReadOnly = $readOnly }
+    if ($null -ne $script:feedLineMap -and $script:feedLineMap.Count -gt 0) { $script:feedLineMap.RemoveAt($script:feedLineMap.Count - 1) }
 }
 
 function Get-LangCode($Combo) {
@@ -8145,6 +8361,132 @@ function Initialize-CopyAudioMenu {
         $mi.Checked = ([int]$mi.Tag -eq $m)
         $mi.Add_Click({ param($s, $e) Invoke-CopyAudioMenuItem ([int]$s.Tag) })
     }
+}
+
+# ---- Transcript line selection (spec 5.6 C) ----
+# The paragraph index of character $At in the feed text (line breaks read as "`n").
+function Get-FeedLineAt {
+    param([string]$Text, [int]$At)
+    if ($At -le 0 -or -not $Text) { return 0 }
+    $pre = $Text.Substring(0, [Math]::Min($At, $Text.Length))
+    return $pre.Length - $pre.Replace("`n", '').Length
+}
+
+# The LiveLine indices the feed selection covers, in order; info lines and the ongoing line are
+# skipped. With no selection (a click), the line under the caret.
+function Get-FeedSelectionLines {
+    $box = $txtLiveFeed; $map = $script:feedLineMap
+    if ($null -eq $box -or $box.IsDisposed -or $null -eq $map -or $map.Count -eq 0) { return [int[]]@() }
+    $t = $box.Text
+    $s = $box.SelectionStart; $n = $box.SelectionLength
+    $e = if ($n -gt 0) { $s + $n - 1 } else { $s }
+    $a = Get-FeedLineAt $t $s; $b = Get-FeedLineAt $t $e
+    $out = New-Object 'System.Collections.Generic.List[int]'
+    for ($i = $a; $i -le $b -and $i -lt $map.Count; $i++) {
+        $v = $map[$i]
+        if ($v -ge 0 -and ($out.Count -eq 0 -or $out[$out.Count - 1] -ne $v)) { $out.Add($v) }
+    }
+    return [int[]]$out.ToArray()
+}
+
+function Get-FeedSelectionLabel {
+    param([int]$Count)
+    if ($Count -eq 1) { return 'Copy audio of selection (1 line)' }
+    return 'Copy audio of selection ({0} lines)' -f $Count
+}
+
+# The selected lines as '[HH:mm:ss] text', joined with "`n": the Copy for AI line format, no header.
+function Get-FeedSelectionText {
+    param([int[]]$Indices)
+    $lines = $script:liveStore.Lines()
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $parts = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($i in $Indices) {
+        if ($i -ge 0 -and $i -lt $lines.Length) { $parts.Add('[' + $lines[$i].WallClock.ToString('HH:mm:ss', $inv) + '] ' + [string]$lines[$i].Text) }
+    }
+    return [string]::Join("`n", $parts.ToArray())
+}
+
+# Shows the selection bar next to the selected lines (below them, or above when there is no room),
+# or hides it when no LiveLine is selected. Runs on every selection change; never throws.
+function Update-FeedSelection {
+    if ($script:feedEditing -or $null -eq $pnlSelBar) { return }
+    try {
+        $sel = @(Get-FeedSelectionLines)
+        if ($sel.Count -eq 0 -or $null -eq $script:liveStore) { if ($pnlSelBar.Visible) { $pnlSelBar.Visible = $false }; return }
+        $btnSelAudio.Text = Get-FeedSelectionLabel $sel.Count
+        $btnSelText.Text = 'Copy text'
+        $s = [Math]::Max(1.0, [double]$script:UiScale)
+        $h = [int][Math]::Round(28 * $s)
+        $wa = [System.Windows.Forms.TextRenderer]::MeasureText($btnSelAudio.Text, $btnSelAudio.Font).Width + [int][Math]::Round(24 * $s)
+        $wt = [System.Windows.Forms.TextRenderer]::MeasureText($btnSelText.Text, $btnSelText.Font).Width + [int][Math]::Round(24 * $s)
+        $btnSelAudio.Bounds = [System.Drawing.Rectangle]::new(1, 1, $wa, $h)
+        $btnSelText.Bounds = [System.Drawing.Rectangle]::new(2 + $wa, 1, $wt, $h)
+        $pnlSelBar.Size = [System.Drawing.Size]::new($wa + $wt + 3, $h + 2)
+        $box = $txtLiveFeed
+        $start = $box.SelectionStart; $n = $box.SelectionLength
+        $end = if ($n -gt 0) { $start + $n - 1 } else { $start }
+        $gap = [int][Math]::Round(4 * $s)
+        $pe = $box.GetPositionFromCharIndex($end)
+        $x = $box.Left + [Math]::Max($gap, [Math]::Min($pe.X, $box.ClientSize.Width - $pnlSelBar.Width - $gap))
+        $y = $box.Top + $pe.Y + $box.Font.Height + $gap
+        if ($y + $pnlSelBar.Height -gt $box.Bottom - $gap) { $y = $box.Top + $box.GetPositionFromCharIndex($start).Y - $pnlSelBar.Height - $gap }
+        $y = [Math]::Max($box.Top + $gap, [Math]::Min($y, $box.Bottom - $pnlSelBar.Height - $gap))
+        $pnlSelBar.Location = [System.Drawing.Point]::new($x, $y)
+        if (-not $pnlSelBar.Visible) { $pnlSelBar.Visible = $true }
+        $pnlSelBar.BringToFront()
+    } catch { try { $pnlSelBar.Visible = $false } catch { } }
+}
+
+# The right-click menu's items follow the selection when it opens.
+function Update-FeedMenu {
+    $n = 0
+    try { if ($null -ne $script:liveStore) { $n = @(Get-FeedSelectionLines).Count } } catch { $n = 0 }
+    $mnuFeedAudio.Text = if ($n -gt 0) { Get-FeedSelectionLabel $n } else { 'Copy audio of selection' }
+    $mnuFeedAudio.Enabled = $n -gt 0
+    $mnuFeedText.Text = 'Copy text'
+    $mnuFeedText.Enabled = $n -gt 0
+}
+
+# Copy text: the selected lines on the clipboard (same call and busy handling as Copy-ForAi).
+# Returns the note text; never throws.
+function Copy-SelectedText {
+    $sel = @(Get-FeedSelectionLines)
+    if ($sel.Count -eq 0 -or $null -eq $script:liveStore) { return 'No transcript lines selected' }
+    try {
+        $data = New-Object System.Windows.Forms.DataObject
+        $data.SetText((Get-FeedSelectionText $sel), [System.Windows.Forms.TextDataFormat]::UnicodeText)
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
+        if ($sel.Count -eq 1) { return 'Copied 1 line' }
+        return 'Copied {0} lines' -f $sel.Count
+    } catch {
+        if (Test-ClipboardBusy $_) { return 'Clipboard busy, try again' }
+        return 'Could not copy: ' + $_.Exception.Message
+    }
+}
+
+function Invoke-FeedCopyText {
+    Show-Toast (Copy-SelectedText)
+}
+
+# Copy audio of the selection: from the first selected line's start to the last one's end
+# (ClipRange.FromLines, the v1 sample mapping), written as an audio_<from>-<to> clip.
+function Invoke-FeedCopyAudio {
+    $sel = @(Get-FeedSelectionLines)
+    $store = $script:liveStore
+    if ($sel.Count -eq 0 -or $null -eq $store) { Show-Toast 'No transcript lines selected'; return }
+    try {
+        $total = [long][AudioEngine.CoreAudio]::RecordedSamples
+        $r = [AudioEngine.ClipRange]::FromLines($store.Lines(), [int]$sel[0], [int]$sel[$sel.Count - 1], $total)
+        Show-Toast (Start-CopyAudio -Kind lines -From $r[0] -To $r[1])
+    } catch { Show-Toast ('Could not copy the audio: ' + $_.Exception.Message) }
+}
+
+# "New lines" click: show the end of the transcript and hide the button.
+function Invoke-FeedNewLines {
+    if ($null -ne $txtLiveFeed -and -not $txtLiveFeed.IsDisposed) { [ScreenTools.FeedNative]::ScrollToBottom($txtLiveFeed.Handle) }
+    if ($null -ne $btnNewLines) { $btnNewLines.Visible = $false }
+    if ($null -ne $pnlSelBar -and $pnlSelBar.Visible) { Update-FeedSelection }
 }
 
 function Set-CopyMinutes {
@@ -9347,14 +9689,18 @@ function Stop-Snapshots {
 }
 
 function Reset-LiveFeed {
-    $script:feedPartialStart = -1; $script:feedPartialText = ''
+    $script:feedPartialStart = -1; $script:feedPartialText = ''; $script:feedPrevPartial = ''; $script:feedPartialPrefix = ''
     $script:feedLineCount = 0; $script:feedVersion = -1; $script:feedStatusClock = $null
+    if ($null -ne $txtLiveFeed -and -not $txtLiveFeed.IsDisposed -and $txtLiveFeed.TextLength -gt 0) { $txtLiveFeed.Clear() }
+    if ($null -eq $script:feedLineMap) { $script:feedLineMap = New-Object 'System.Collections.Generic.List[int]' } else { $script:feedLineMap.Clear() }
+    if ($null -ne $btnNewLines) { $btnNewLines.Visible = $false }
+    if ($null -ne $pnlSelBar) { $pnlSelBar.Visible = $false }
 }
 
-# $feedTimer tick: renders new committed lines (ink) and the ongoing line
-# (muted gray, always last), refreshes the stream-info label, keeps the store's
-# language label in step with the transcriber, and writes status.json at most
-# once per second.
+# $feedTimer tick: renders new committed lines (muted timestamp, ink text) and the ongoing line
+# (always last: the stable prefix in soft grey, the rest in light italic, spec 5.1.7), refreshes
+# the stream-info label, keeps the store's language label in step with the transcriber, and writes
+# status.json at most once per second. The user's selection and scroll position stay put.
 function Update-LiveFeed {
     param([switch]$Force)
     $store = $script:liveStore
@@ -9388,23 +9734,35 @@ function Update-LiveFeed {
         if ([int]$script:feedLineCount -gt $lines.Length) { $script:feedLineCount = $lines.Length }
         $partial = [string]$store.Partial
         $newLines = $lines.Length -gt [int]$script:feedLineCount
-        if ($newLines -or $partial -ne [string]$script:feedPartialText -or $script:feedPartialStart -lt 0) {
-            Remove-FeedPartial $box
-            for ($i = [int]$script:feedLineCount; $i -lt $lines.Length; $i++) {
-                $l = $lines[$i]
-                Add-Line $box ('[{0}]  {1}' -f $l.WallClock.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $l.Text) $Theme.Ink
-            }
-            $script:feedLineCount = $lines.Length
-            $script:feedPartialText = $partial
-            if ($partial) {
-                $start = $box.TextLength
-                $box.SelectionStart = $start; $box.SelectionLength = 0; $box.SelectionColor = $Theme.InkMuted
-                $box.AppendText(('[{0}]  {1}' -f (Get-Date -Format 'HH:mm:ss'), $partial))
-                $box.SelectionColor = $box.ForeColor
-                $script:feedPartialStart = $start
-                $box.SelectionStart = $box.TextLength
-                $box.ScrollToCaret()
-            }
+        if ($newLines -or $partial -ne [string]$script:feedPartialText -or ($partial -and $script:feedPartialStart -lt 0)) {
+            $st = Enter-FeedEdit $box
+            try {
+                Remove-FeedPartial $box
+                $inv = [Globalization.CultureInfo]::InvariantCulture
+                for ($i = [int]$script:feedLineCount; $i -lt $lines.Length; $i++) {
+                    $l = $lines[$i]
+                    $script:feedPrevPartial = ''   # a new utterance never shares a stable prefix with the last one
+                    Add-FeedLine $box @(@{ T = ('[' + $l.WallClock.ToString('HH:mm:ss', $inv) + '] '); C = $Theme.InkMuted },
+                                        @{ T = (' ' + $l.Text); C = $Theme.Ink }) $i
+                    $st.Added++
+                }
+                $script:feedLineCount = $lines.Length
+                $script:feedPartialText = $partial
+                if ($partial) {
+                    # Display only: Copy for AI and MCP read the whole partial from the store.
+                    if ($partial -ne [string]$script:feedPrevPartial) {
+                        $script:feedPartialPrefix = [AudioEngine.LiveFormat]::StablePrefix([string]$script:feedPrevPartial, $partial)
+                        $script:feedPrevPartial = $partial
+                    }
+                    $prefix = [string]$script:feedPartialPrefix
+                    $start = $box.TextLength
+                    Add-FeedLine $box @(@{ T = ('[' + (Get-Date -Format 'HH:mm:ss') + '] '); C = $Theme.InkMuted },
+                                        @{ T = (' ' + $prefix); C = $Theme.InkSoft },
+                                        @{ T = $partial.Substring($prefix.Length); C = $Theme.InkMuted; I = $true }) -1
+                    $script:feedPartialStart = $start
+                }
+                $st.Removed += Limit-FeedLength $box
+            } finally { Exit-FeedEdit $box $st }
         }
     }
 
@@ -10097,6 +10455,27 @@ foreach ($mi in $mnuCopyAi.Items) {
 }
 Initialize-SplitButton -Button $btnCopyAudio -OnClick 'Invoke-CopyAudio'
 Initialize-CopyAudioMenu $mnuCopyAudio
+# Spec 5.4 / 5.6 C: the transcript's floats and right-click menu. A right-click outside the
+# selection puts the caret on the clicked line first, so the menu copies that line.
+$btnNewLines.Add_Click({ Invoke-FeedNewLines })
+$btnSelAudio.Add_Click({ Invoke-FeedCopyAudio })
+$btnSelText.Add_Click({ Invoke-FeedCopyText })
+$mnuFeedAudio.Add_Click({ Invoke-FeedCopyAudio })
+$mnuFeedText.Add_Click({ Invoke-FeedCopyText })
+$mnuFeed.Add_Opening({ Update-FeedMenu })
+$txtLiveFeed.Add_SelectionChanged({ Update-FeedSelection })
+$txtLiveFeed.Add_Resize({ Update-FeedSelection })
+$txtLiveFeed.Add_VScroll({
+    if ($script:feedEditing) { return }
+    if ($btnNewLines.Visible -and (Test-FeedAtBottom $txtLiveFeed)) { $btnNewLines.Visible = $false }
+    if ($pnlSelBar.Visible) { Update-FeedSelection }
+})
+$txtLiveFeed.Add_MouseDown({
+    param($s, $e)
+    if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+    $i = $s.GetCharIndexFromPosition($e.Location)
+    if ($i -lt $s.SelectionStart -or $i -ge $s.SelectionStart + [Math]::Max(1, $s.SelectionLength)) { $s.Select($i, 0) }
+})
 $btnCopyAudio.Text = Get-CopyAudioButtonText (Get-CopyAudioMinutes)   # spec 5.6 A: the face shows the remembered choice
 # Spec 5.6: the clip is written on a worker thread; this UI timer polls it and sets the clipboard.
 $script:copyAudioJob = $null

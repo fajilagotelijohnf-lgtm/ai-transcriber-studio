@@ -17,6 +17,9 @@ $match=[regex]::Match($source,"Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@
 $engineDll=Join-Path $fixture 'AudioEngine.LiveUiTest.dll'
 Add-Type -TypeDefinition $match.Groups[1].Value -OutputAssembly $engineDll
 Add-Type -Path $engineDll
+# The ScreenTools block too: the transcript feed keeps its view with ScreenTools.FeedNative (Task 20).
+$stBlocks=[regex]::Matches($source,"Add-Type (?:-ReferencedAssemblies [^\r\n]+ )?-TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@")
+if(-not ('ScreenTools.HotkeyWindow' -as [type])){Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition $stBlocks[1].Groups[1].Value}
 
 # Test-only fake whisper-server (same as tests\Test-LiveEngine.ps1).
 Add-Type -TypeDefinition @'
@@ -100,7 +103,9 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'ConvertFrom-RangeTime','Get-RangeTimeText','Get-RangeDurationText','Get-RangeLineIndex','Get-RangeTextSample','New-AudioRangeDialog','Update-RangeDialog','Sync-RangeFromHandles','Sync-RangeFromText',
  'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog',
  'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
- 'Update-LevelDots')
+ 'Update-LevelDots',
+ 'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
+ 'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -131,6 +136,12 @@ $cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.Ad
 $lblEngineLocked=New-Object Windows.Forms.Label;$lblEngineLocked.Visible=$false
 $cmbDefaultLang=New-Object Windows.Forms.ComboBox
 $picLevels=New-Object Windows.Forms.PictureBox   # Task 18 control bar level dots
+# Task 20 transcript floats and menu. Parentless, so Visible reads back what was set; the click is wired as the app wires it.
+$btnNewLines=New-Object Windows.Forms.Button;$btnNewLines.Visible=$false;$btnNewLines.Add_Click({Invoke-FeedNewLines})
+$pnlSelBar=New-Object Windows.Forms.Panel;$pnlSelBar.Visible=$false
+$btnSelAudio=New-Object Windows.Forms.Button;$btnSelText=New-Object Windows.Forms.Button;$pnlSelBar.Controls.AddRange(@($btnSelAudio,$btnSelText))
+$mnuFeed=New-Object Windows.Forms.ContextMenuStrip;$mnuFeedAudio=New-Object Windows.Forms.ToolStripMenuItem;$mnuFeedText=New-Object Windows.Forms.ToolStripMenuItem
+[void]$mnuFeed.Items.Add($mnuFeedAudio);[void]$mnuFeed.Items.Add($mnuFeedText)
 function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
 function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle'){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone}}
 $liveEngineTimer=$null
@@ -410,7 +421,8 @@ Check 'feed shows committed lines in ink and the partial in muted gray' {
  Require ($lines[1] -eq '[14:21:01]  line 1' -and $lines[2] -eq '[14:21:02]  line 2') ("committed lines: "+($lines -join '|'))
  Require ($lines[-1] -match 'ongoing words$') ("partial not last: "+($lines -join '|'))
  $at=$txtLiveFeed.Text.LastIndexOf('ongoing');$txtLiveFeed.Select($at,1)
- Require ($txtLiveFeed.SelectionColor.ToArgb() -eq $Theme.InkMuted.ToArgb()) "partial colour $($txtLiveFeed.SelectionColor)"
+ # A first partial has no stable prefix yet (Task 20): all of it is the light italic part.
+ Require ($txtLiveFeed.SelectionColor.ToArgb() -eq $Theme.InkMuted.ToArgb() -and $txtLiveFeed.SelectionFont.Italic) "partial colour $($txtLiveFeed.SelectionColor) italic $($txtLiveFeed.SelectionFont.Italic)"
  $at=$txtLiveFeed.Text.IndexOf('line 2');$txtLiveFeed.Select($at,1)
  Require ($txtLiveFeed.SelectionColor.ToArgb() -eq $Theme.Ink.ToArgb()) "committed colour $($txtLiveFeed.SelectionColor)"
  $l=New-Object AudioEngine.LiveLine;$l.StartSample=48000;$l.WallClock=$info.StartLocal.AddSeconds(3);$l.Text='line 3';$script:liveStore.Commit($l)
@@ -3306,6 +3318,211 @@ Check 'level dots follow the meters' {
  Require ($tick -match 'Set-VuLevel -Meter \$vuMic -Value \$micLevel\b') 'the mic meter does not take $micLevel'
  Require ($tick -match 'Update-LevelDots -Sys \$sysLevel -Mic \$micLevel') 'the meter timer does not feed the level dots'
 }
+# ---- Live v2 Task 20: selection-safe transcript, stable prefix, line selection (spec 5.1.7, 5.4, 5.6 C) ----
+# A feed box of a known size on its own form; the earlier sections' box comes back at the end.
+$feedBoxSaved=$txtLiveFeed
+$feedForm=New-Object Windows.Forms.Form;$feedForm.ClientSize=New-Object Drawing.Size(520,160)
+$txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$txtLiveFeed.DetectUrls=$false;$txtLiveFeed.ForeColor=$Theme.Ink
+$txtLiveFeed.Font=New-Object Drawing.Font('Consolas',9);$txtLiveFeed.Bounds=New-Object Drawing.Rectangle(0,0,500,150)
+$feedForm.Controls.Add($txtLiveFeed);$null=$txtLiveFeed.Handle;$txtLiveFeed.Add_SelectionChanged({Update-FeedSelection})   # as the shell wires it
+# Lines at 14:21:01, 14:21:07, 14:21:13, ... ('line 1', 'line 2', ...), one every 6 s.
+function Add-FeedTestLine($s,[int]$k,[string]$text=''){
+ $x=New-Object AudioEngine.LiveLine;$sec=1+6*$k;$x.StartSample=[long]$sec*16000;$x.WallClock=$s.Info.StartLocal.AddSeconds($sec)
+ $x.Text=$(if($text){$text}else{'line '+($k+1)});$x.Lang='tl';$s.Commit($x)
+}
+function New-FeedStore([string]$name,[int]$count){
+ $d=Join-Path $fixture $name
+ $i=New-Object AudioEngine.LiveSessionInfo;$i.StartLocal=[datetime]'2026-12-11 14:21:00';$i.Model='small';$i.LanguageLabel='Taglish (tl)';$i.Engine='whisper-server';$i.MasterWav='';$i.FinalTranscript=''
+ $s=New-Object AudioEngine.LiveStore($d,$i,(Join-Path $fixture "$name-ptr\current-session.json"))
+ for($k=0;$k -lt $count;$k++){Add-FeedTestLine $s $k}
+ $script:liveStore=$s;$script:liveSessionDir=$d;$script:liveLatestSnapshot='';$script:liveEngine='server';$script:liveEngineState='ready'
+ $txtLiveFeed.Clear();Reset-LiveFeed
+ $s
+}
+function Get-FeedLineStart([int]$n){$t=$txtLiveFeed.Text;$at=0;for($k=0;$k -lt $n;$k++){$at=$t.IndexOf("`n",$at)+1};$at}
+function Get-FeedChar([int]$at){$txtLiveFeed.Select($at,1);[pscustomobject]@{Color=$txtLiveFeed.SelectionColor.ToArgb();Italic=[bool]$txtLiveFeed.SelectionFont.Italic;Char=$txtLiveFeed.SelectedText}}
+function Get-FeedTopChar{$txtLiveFeed.GetCharIndexFromPosition((New-Object Drawing.Point(0,0)))}
+function Test-FeedLastVisible{$p=$txtLiveFeed.GetPositionFromCharIndex($txtLiveFeed.TextLength-1);($p.Y -ge 0 -and $p.Y -lt $txtLiveFeed.ClientSize.Height)}
+
+Check 'selection survives partial updates' {
+ $s=New-CopyStore 'feed-sel'
+ $txtLiveFeed.Clear();Reset-LiveFeed;Update-LiveFeed -Force
+ $a=Get-FeedLineStart 2;$len=(Get-FeedLineStart 3)-1-$a
+ $txtLiveFeed.Select($a,$len)
+ foreach($p in @('ang','ang budget','ang budget natin','ang budget natin ay','ang budget natin ay okay')){
+  $s.SetPartial($p);Update-LiveFeed -Force
+  Require ($txtLiveFeed.Text.EndsWith($p)) "partial [$p] not rendered last"
+  Require ($txtLiveFeed.SelectionStart -eq $a -and $txtLiveFeed.SelectionLength -eq $len) "selection moved to $($txtLiveFeed.SelectionStart),$($txtLiveFeed.SelectionLength) (was $a,$len) at [$p]"
+ }
+}
+Check 'scrolled up: no auto-scroll and New lines shows' {
+ $s=New-FeedStore 'feed-scroll' 60
+ Update-LiveFeed -Force
+ Require (Test-FeedLastVisible) 'the first render did not follow the end'
+ Require (-not $btnNewLines.Visible) 'New lines shows while at the bottom'
+ [ScreenTools.FeedNative]::SetScrollPos($txtLiveFeed.Handle,0,0)
+ $top=Get-FeedTopChar
+ Require ($top -eq 0 -and -not (Test-FeedLastVisible)) "not scrolled to the top: $top"
+ Add-FeedTestLine $s 60;Update-LiveFeed -Force
+ Require ((Get-FeedTopChar) -eq $top) "the view moved: top char $(Get-FeedTopChar), was $top"
+ Require ($btnNewLines.Visible) 'New lines does not show'
+ Require ($source.Contains("([string][char]0x2193 + ' New lines')")) 'New lines text'
+ $s.SetPartial('may bago');Update-LiveFeed -Force
+ Require ((Get-FeedTopChar) -eq $top) 'a partial update moved the view'
+ $btnNewLines.PerformClick()
+ Require (-not $btnNewLines.Visible) 'New lines still shows after the click'
+ Require (Test-FeedLastVisible) 'the last line is not visible after the click'
+ Add-FeedTestLine $s 61;Update-LiveFeed -Force
+ Require ((Test-FeedLastVisible) -and -not $btnNewLines.Visible) 'at the bottom again: no auto-scroll or New lines shows'
+}
+Check 'stable prefix grey, rest light italic' {
+ $s=New-FeedStore 'feed-stable' 2
+ Update-LiveFeed -Force
+ $s.SetPartial('ang budget natin');Update-LiveFeed -Force
+ $s.SetPartial('ang budget natin ay okay');Update-LiveFeed -Force
+ $t=$txtLiveFeed.Text;$p=$t.LastIndexOf('ang budget natin ay okay')
+ Require ($p -gt 0 -and $t.EndsWith('ang budget natin ay okay')) "partial not last [$t]"
+ $c=Get-FeedChar $p
+ Require ($c.Color -eq $Theme.InkSoft.ToArgb() -and -not $c.Italic) "prefix start colour $($c.Color) italic $($c.Italic)"
+ $c=Get-FeedChar ($p+'ang budget nati'.Length)
+ Require ($c.Color -eq $Theme.InkSoft.ToArgb() -and -not $c.Italic) "prefix end colour $($c.Color) italic $($c.Italic)"
+ $c=Get-FeedChar ($p+'ang budget natin '.Length)
+ Require ($c.Char -eq 'a' -and $c.Color -eq $Theme.InkMuted.ToArgb() -and $c.Italic) "[ay] colour $($c.Color) italic $($c.Italic) char [$($c.Char)]"
+ # Display only: the store keeps the whole partial for Copy for AI and MCP.
+ Require ($s.Partial -ceq 'ang budget natin ay okay') "store partial [$($s.Partial)]"
+}
+Check 'stable prefix resets at each commit' {
+ $s=New-FeedStore 'feed-reset' 1
+ Update-LiveFeed -Force
+ $s.SetPartial('ang budget natin');Update-LiveFeed -Force
+ Add-FeedTestLine $s 1 'ang budget natin ay okay'
+ $s.SetPartial('ang bagong usapan');Update-LiveFeed -Force
+ $t=$txtLiveFeed.Text;$p=$t.LastIndexOf('ang bagong usapan')
+ Require ($p -gt 0 -and $t.EndsWith('ang bagong usapan')) "partial not last [$t]"
+ for($k=0;$k -lt 'ang bagong usapan'.Length;$k++){
+  $c=Get-FeedChar ($p+$k)
+  Require ($c.Color -ne $Theme.InkSoft.ToArgb()) "char $k [$($c.Char)] is the stable grey"
+  Require ($c.Color -eq $Theme.InkMuted.ToArgb() -and $c.Italic) "char $k [$($c.Char)] colour $($c.Color) italic $($c.Italic)"
+ }
+}
+Check 'timestamps are muted grey' {
+ Use-ClipboardGuard {
+  $s=New-FeedStore 'feed-stamp' 1
+  Update-LiveFeed -Force
+  Require ($txtLiveFeed.Text -ceq '[14:21:01]  line 1') "feed text [$($txtLiveFeed.Text)]"
+  $c=Get-FeedChar 1
+  Require ($c.Color -eq $Theme.InkMuted.ToArgb() -and -not $c.Italic) "timestamp colour $($c.Color) italic $($c.Italic)"
+  $c=Get-FeedChar ($txtLiveFeed.Text.IndexOf('] ')+2)
+  Require ($c.Color -eq $Theme.Ink.ToArgb() -and -not $c.Italic) "first char after '] ' colour $($c.Color)"
+  $c=Get-FeedChar ($txtLiveFeed.Text.IndexOf('line 1'))
+  Require ($c.Color -eq $Theme.Ink.ToArgb() -and -not $c.Italic) "text colour $($c.Color)"
+  $txtLiveFeed.Select(3,4)
+  $msg=Copy-SelectedText
+  Require ([Windows.Forms.Clipboard]::GetText() -ceq '[14:21:01] line 1') "clipboard [$([Windows.Forms.Clipboard]::GetText())] [$msg]"
+ }
+}
+Check 'line selection maps to LiveLines and ignores info lines' {
+ $s=New-FeedStore 'feed-map' 0
+ Add-Line $txtLiveFeed 'Session started'
+ Add-Line $txtLiveFeed 'Audio: 16 kHz mono'
+ foreach($k in 0..2){Add-FeedTestLine $s $k}
+ Update-LiveFeed -Force
+ $map=@($script:feedLineMap)
+ Require (($map -join ',') -eq '-1,-1,0,1,2') "map [$($map -join ',')]"
+ Require ($map.Count -eq $txtLiveFeed.Lines.Count) "map $($map.Count) vs lines $($txtLiveFeed.Lines.Count)"
+ $a=$txtLiveFeed.Text.IndexOf('Audio')+2;$b=$txtLiveFeed.Text.IndexOf('line 2')+2
+ $txtLiveFeed.Select($a,$b-$a);Update-FeedSelection
+ $sel=@(Get-FeedSelectionLines)
+ Require (($sel -join ',') -eq '0,1') "selection lines [$($sel -join ',')]"
+ Require ($pnlSelBar.Visible) 'the selection bar does not show'
+ Require ($btnSelAudio.Text -ceq 'Copy audio of selection (2 lines)') "bar audio [$($btnSelAudio.Text)]"
+ Require ($btnSelText.Text -ceq 'Copy text') "bar text [$($btnSelText.Text)]"
+ Update-FeedMenu
+ Require ($mnuFeedAudio.Text -ceq 'Copy audio of selection (2 lines)' -and $mnuFeedAudio.Enabled) "menu audio [$($mnuFeedAudio.Text)]"
+ Require ($mnuFeedText.Text -ceq 'Copy text' -and $mnuFeedText.Enabled) "menu text [$($mnuFeedText.Text)]"
+ # A click (no selection) on a transcript line selects that line; info lines alone select nothing.
+ $txtLiveFeed.Select(($txtLiveFeed.Text.IndexOf('line 3')+1),0);Update-FeedSelection
+ Require ((@(Get-FeedSelectionLines) -join ',') -eq '2' -and $btnSelAudio.Text -ceq 'Copy audio of selection (1 line)') "click [$(@(Get-FeedSelectionLines) -join ',')] [$($btnSelAudio.Text)]"
+ $txtLiveFeed.Select(2,5);Update-FeedSelection
+ Require (@(Get-FeedSelectionLines).Count -eq 0 -and -not $pnlSelBar.Visible) 'an info-line selection shows the bar'
+ Update-FeedMenu
+ Require (-not $mnuFeedAudio.Enabled -and -not $mnuFeedText.Enabled) 'the menu offers a copy with no transcript line selected'
+ # The ongoing line is not a LiveLine.
+ $s.SetPartial('hindi pa tapos');Update-LiveFeed -Force
+ Require ($script:feedLineMap.Count -eq $txtLiveFeed.Lines.Count -and $script:feedLineMap[$script:feedLineMap.Count-1] -eq -1) 'the partial line is not mapped to -1'
+ $txtLiveFeed.Select(($txtLiveFeed.Text.IndexOf('hindi')),3);Update-FeedSelection
+ Require (@(Get-FeedSelectionLines).Count -eq 0) 'the partial line counts as a LiveLine'
+}
+Check 'Copy text uses the Copy for AI line format' {
+ Use-ClipboardGuard {
+  $s=New-FeedStore 'feed-copy' 3
+  $s.SetPartial('ongoing');Update-LiveFeed -Force
+  $a=$txtLiveFeed.Text.IndexOf('line 1')+2;$b=$txtLiveFeed.Text.IndexOf('line 2')+2
+  $txtLiveFeed.Select($a,$b-$a)
+  $msg=Copy-SelectedText
+  Require ([Windows.Forms.Clipboard]::GetText() -ceq "[14:21:01] line 1`n[14:21:07] line 2") "clipboard [$([Windows.Forms.Clipboard]::GetText())]"
+  Require ($msg -ceq 'Copied 2 lines') "msg [$msg]"
+  $txtLiveFeed.Select(($txtLiveFeed.Text.IndexOf('ongoing')),3)
+  Require ((Copy-SelectedText) -ceq 'No transcript lines selected') 'the partial was copied as a line'
+ }
+}
+Check 'feed trim keeps the line map aligned' {
+ $s=New-FeedStore 'feed-trim' 0
+ Add-Line $txtLiveFeed 'Session started'
+ $pad='x'*1200
+ for($k=0;$k -lt 240;$k++){Add-FeedTestLine $s $k ("line $($k+1) $pad");if($k % 40 -eq 39){Update-LiveFeed -Force}}
+ Update-LiveFeed -Force
+ Require ($txtLiveFeed.TextLength -le 262144 -and $txtLiveFeed.TextLength -gt 150000) "length $($txtLiveFeed.TextLength)"
+ $lines=$txtLiveFeed.Lines;$map=$script:feedLineMap
+ Require ($map.Count -eq $lines.Count) "map $($map.Count) vs lines $($lines.Count)"
+ Require ($map[$map.Count-1] -eq 239) "last entry $($map[$map.Count-1])"
+ for($i=0;$i -lt $lines.Count;$i++){
+  $m=[regex]::Match($lines[$i],'^\[\d\d:\d\d:\d\d\]  line (\d+) x+$')
+  Require ($m.Success) "line $i is not a whole line [$($lines[$i].Substring(0,[Math]::Min(30,$lines[$i].Length)))]"
+  Require ($map[$i] -eq [int]$m.Groups[1].Value-1) "line $i maps to $($map[$i])"
+ }
+ # Scrolled up to a line a trim keeps: the trim takes lines off the top and that line stays first in view.
+ $at=$txtLiveFeed.Text.IndexOf('line 200 ');$txtLiveFeed.Select($at,4);$txtLiveFeed.ScrollToCaret();$txtLiveFeed.Select(0,0)
+ $topLine=$txtLiveFeed.Lines[(Get-FeedLineAt $txtLiveFeed.Text (Get-FeedTopChar))]
+ Require ($topLine -match '  line (\d+) ' -and [int]$matches[1] -ge 190 -and -not (Test-FeedLastVisible)) "not scrolled near line 200 [$($topLine.Substring(0,24))]"
+ $before=$txtLiveFeed.TextLength
+ for($k=240;$k -lt 300;$k++){Add-FeedTestLine $s $k ("line $($k+1) $pad")}
+ Update-LiveFeed -Force
+ Require ($txtLiveFeed.TextLength -lt $before+60*1225) 'no trim happened'
+ $now=$txtLiveFeed.Lines[(Get-FeedLineAt $txtLiveFeed.Text (Get-FeedTopChar))]
+ Require ($now -ceq $topLine) "the view moved after a trim: top [$($now.Substring(0,24))]"
+ Require ($script:feedLineMap.Count -eq $txtLiveFeed.Lines.Count -and $script:feedLineMap[$script:feedLineMap.Count-1] -eq 299) 'map after the second trim'
+ Require ($btnNewLines.Visible) 'New lines does not show after lines arrived above a scrolled-up view'
+}
+Check 'selection Copy audio copies the selected lines range' {
+ Use-ClipboardGuard {
+  $s=New-FeedStore 'feed-audio' 3
+  try{
+   Open-CoreWav (Join-Path $fixture 'feed-audio.wav');Write-CoreRamp 20
+   Update-LiveFeed -Force
+   $a=$txtLiveFeed.Text.IndexOf('line 1');$b=$txtLiveFeed.Text.IndexOf('line 2')+2
+   $txtLiveFeed.Select($a,$b-$a)
+   Invoke-FeedCopyAudio
+   $msg=Wait-CopyAudio
+   $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   Require ([IO.Path]::GetFileName($f) -like 'audio_142101-142113_*.wav') "name [$f] [$msg]"
+   $bytes=[IO.File]::ReadAllBytes($f)
+   Require ($bytes.Length -eq 44+2*192000 -and [BitConverter]::ToInt16($bytes,44) -eq 16000) "samples: length $($bytes.Length) first $([BitConverter]::ToInt16($bytes,44))"
+  }finally{Close-CoreWav;Hide-Toast}
+ }
+}
+Check 'transcript floats and menu are wired in the shell' {
+ Require ($source.Contains('$txtLiveFeed.ContextMenuStrip = $mnuFeed')) 'the feed has no right-click menu'
+ Require ($source -match '\$txtLiveFeed\.Add_SelectionChanged\(\{\s*Update-FeedSelection') 'a selection change does not update the bar'
+ Require ($source -match '\$btnNewLines\.Add_Click\(\{\s*Invoke-FeedNewLines') 'New lines is not wired'
+ Require ($source -match '\$btnSelAudio\.Add_Click\(\{\s*Invoke-FeedCopyAudio' -and $source -match '\$mnuFeedAudio\.Add_Click\(\{\s*Invoke-FeedCopyAudio') 'Copy audio of selection is not wired'
+ Require ($source -match '\$btnSelText\.Add_Click\(\{\s*Invoke-FeedCopyText' -and $source -match '\$mnuFeedText\.Add_Click\(\{\s*Invoke-FeedCopyText') 'Copy text is not wired'
+ Require ($source -match '\$mnuFeed\.Add_Opening\(\{\s*Update-FeedMenu') 'the menu is not refreshed when it opens'
+ $fn=$functions|Where-Object Name -eq 'Invoke-DoneNew'|Select-Object -First 1
+ Require ($fn.Extent.Text.Contains('Reset-LiveFeed')) 'clearing the feed does not reset the line map'
+}
+$txtLiveFeed=$feedBoxSaved
+try{$feedForm.Dispose()}catch{}
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
  try{if($doneForm){$doneForm.Dispose()}}catch{}

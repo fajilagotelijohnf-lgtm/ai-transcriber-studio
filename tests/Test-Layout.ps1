@@ -211,6 +211,10 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($txtLiveFeed.Parent -eq $cardFeed) 'Transcript is not in the transcript card'
                     Require-Layout ($txtLiveFeed.Left -ge 0 -and $txtLiveFeed.Right -le $cardFeed.ClientSize.Width -and $txtLiveFeed.Bottom -le $cardFeed.ClientSize.Height) ('Transcript is clipped by its card: ' + $txtLiveFeed.Bounds)
                     Require-Layout ($txtLiveFeed.Height -ge [Math]::Floor(160 * $scale)) ('Transcript collapsed: ' + $txtLiveFeed.Bounds)
+                    # Task 20: "New lines" sits inside the transcript, clear of its scroll bar, and its text fits.
+                    Require-Layout ($btnNewLines.Parent -eq $cardFeed -and $pnlSelBar.Parent -eq $cardFeed) 'Transcript floats are not in the transcript card'
+                    Require-Layout ($btnNewLines.Left -ge $txtLiveFeed.Left -and $btnNewLines.Top -ge $txtLiveFeed.Top -and $btnNewLines.Bottom -le $txtLiveFeed.Bottom -and $btnNewLines.Right -le $txtLiveFeed.Right - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth) ('New lines is outside the transcript: ' + $btnNewLines.Bounds + ' vs ' + $txtLiveFeed.Bounds)
+                    Require-Layout ([Windows.Forms.TextRenderer]::MeasureText($btnNewLines.Text, $btnNewLines.Font).Width -le $btnNewLines.Width - [Math]::Floor(12 * $scale)) ('New lines text does not fit: ' + $btnNewLines.Width)
                     $margin = [Math]::Round(24 * $scale)
                     Require-Layout ($pnlLive.Width -ge [Math]::Floor(616 * $scale) -and $pnlLive.Height -ge [Math]::Floor(360 * $scale)) ('Live canvas below its minimum: ' + $pnlLive.Size)
                     Require-Layout ($pnlLive.Height -ge $contentViewport.ClientSize.Height - $margin) ('Transcript does not fill the window height: ' + $pnlLive.Height + ' in ' + $contentViewport.ClientSize)
