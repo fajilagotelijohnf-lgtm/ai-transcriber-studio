@@ -122,6 +122,11 @@ namespace AudioEngine
         public string Error = "";
         StreamWriter _in;
         readonly object _inLock = new object();
+        readonly object _suspendLock = new object();
+        bool _suspended;
+
+        [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr processHandle);
+        [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr processHandle);
 
         public bool Start(string exe, string args, string workDir, bool redirect)
         {
@@ -221,6 +226,52 @@ namespace AudioEngine
             lock (_lock) { string s = _err.ToString(); _err.Length = 0; return s; }
         }
 
+        // Freezes the child (every thread) so a running final pass leaves the CPU to a
+        // new recording. Only this runner's own process: whisper-cli and ffmpeg start no
+        // children, and the shared ChildJob also holds the new recording's processes.
+        // The child stays in the kill-on-close job, and Kill still ends it.
+        // Idempotent: a second Suspend does not deepen the suspend count. False when
+        // the child never started or has exited.
+        public bool Suspend()
+        {
+            lock (_suspendLock)
+            {
+                try
+                {
+                    if (_p == null || !_started || _p.HasExited) return false;
+                    if (_suspended) return true;
+                    if (NtSuspendProcess(_p.Handle) != 0) return false;
+                    _suspended = true;
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
+        // Undoes Suspend. False when the child is not suspended by this runner.
+        public bool Resume()
+        {
+            lock (_suspendLock)
+            {
+                if (!_suspended) return false;
+                _suspended = false;
+                try { return _p != null && NtResumeProcess(_p.Handle) == 0; }
+                catch { return false; }
+            }
+        }
+
+        public bool IsSuspended
+        {
+            get
+            {
+                lock (_suspendLock)
+                {
+                    if (!_suspended) return false;
+                    try { return _p != null && !_p.HasExited; } catch { return false; }
+                }
+            }
+        }
+
         public void Kill()
         {
             try { if (_p != null && !_p.HasExited) _p.Kill(); } catch { }
@@ -233,6 +284,8 @@ namespace AudioEngine
 
         public void Dispose()
         {
+            // Never leave a frozen child behind a disposed runner.
+            Resume();
             lock (_inLock) { try { if (_in != null) _in.Dispose(); } catch { } _in = null; }
             try { if (_p != null) _p.Dispose(); } catch { }
             _p = null;
@@ -2123,7 +2176,98 @@ namespace AudioEngine
             }
             StopHeartbeat();
             WriteStatus(true);
-            WritePointer("finished");
+            // The pointer follows the newest recording: an older session whose final pass
+            // ends after a newer Record never moves it back. Written when it is missing or
+            // unreadable, or still names this session.
+            if (!string.IsNullOrEmpty(_pointerPath))
+            {
+                string cur = ReadPointerDir(_pointerPath);
+                if (cur == null || NormalDir(cur) == null || SameDir(cur, _dir)) WritePointer("finished");
+            }
+        }
+
+        // True when the pointer file names sessionDir (full paths, case-insensitive, a
+        // trailing separator ignored). False when it is missing, unreadable or names another.
+        public static bool PointerNames(string pointerPath, string sessionDir)
+        {
+            if (string.IsNullOrEmpty(pointerPath) || string.IsNullOrEmpty(sessionDir)) return false;
+            string cur = ReadPointerDir(pointerPath);
+            return cur != null && SameDir(cur, sessionDir);
+        }
+
+        static bool SameDir(string a, string b)
+        {
+            string x = NormalDir(a), y = NormalDir(b);
+            return x != null && y != null && string.Equals(x, y, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static string NormalDir(string p)
+        {
+            if (string.IsNullOrEmpty(p)) return null;
+            try
+            {
+                string f = Path.GetFullPath(p);
+                string root = Path.GetPathRoot(f) ?? "";
+                while (f.Length > root.Length && (f.EndsWith("\\") || f.EndsWith("/"))) f = f.Substring(0, f.Length - 1);
+                return f;
+            }
+            catch (Exception) { return null; }
+        }
+
+        // The pointer's "sessionDir" string, or null when the file is missing or unreadable.
+        static string ReadPointerDir(string pointerPath)
+        {
+            string text = null;
+            for (int i = 0; i < 3 && text == null; i++)
+            {
+                try
+                {
+                    if (!File.Exists(pointerPath)) return null;
+                    using (FileStream fs = new FileStream(pointerPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamReader r = new StreamReader(fs, Encoding.UTF8))
+                        text = r.ReadToEnd();
+                }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+                catch (IOException) { Thread.Sleep(20); }
+                catch (UnauthorizedAccessException) { Thread.Sleep(20); }
+            }
+            if (text == null) return null;
+            int k = text.IndexOf("\"sessionDir\"", StringComparison.Ordinal);
+            if (k < 0) return null;
+            int i2 = k + 12;
+            while (i2 < text.Length && char.IsWhiteSpace(text[i2])) i2++;
+            if (i2 >= text.Length || text[i2] != ':') return null;
+            i2++;
+            while (i2 < text.Length && char.IsWhiteSpace(text[i2])) i2++;
+            if (i2 >= text.Length || text[i2] != '"') return null;
+            i2++;
+            StringBuilder sb = new StringBuilder();
+            while (i2 < text.Length)
+            {
+                char c = text[i2++];
+                if (c == '"') return sb.ToString();
+                if (c != '\\') { sb.Append(c); continue; }
+                if (i2 >= text.Length) return null;
+                char e = text[i2++];
+                switch (e)
+                {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        int code;
+                        if (i2 + 4 > text.Length || !int.TryParse(text.Substring(i2, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code)) return null;
+                        sb.Append((char)code); i2 += 4; break;
+                    default: return null;
+                }
+            }
+            return null;
         }
 
         public void Dispose()

@@ -1026,6 +1026,121 @@ Check 'a child dies when its host process is killed' {
   if($null -ne $child -and -not $child.HasExited){try{$child.Kill()}catch{}}
  }
 }
+
+# ---- suspend/resume of a child (the final pass while a new recording runs) ----
+$ticker=Join-Path $fixture 'ticker.exe'
+Add-Type -OutputType ConsoleApplication -OutputAssembly $ticker -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+public static class TickerMain
+{
+    public static void Main(string[] args)
+    {
+        long n = 0;
+        while (true)
+        {
+            n++;
+            byte[] b = Encoding.ASCII.GetBytes(n.ToString());
+            try
+            {
+                using (FileStream fs = new FileStream(args[0], FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                    fs.Write(b, 0, b.Length);
+            }
+            catch (IOException) { }
+            Thread.Sleep(50);
+        }
+    }
+}
+'@
+function Read-Ticks($path){
+ for($i=0;$i -lt 20;$i++){
+  try{$fs=New-Object IO.FileStream($path,'Open','Read',[IO.FileShare]'ReadWrite,Delete');try{$t=(New-Object IO.StreamReader($fs)).ReadToEnd()}finally{$fs.Dispose()}
+   $v=0L;if([long]::TryParse($t.Trim(),[ref]$v)){return $v}}catch [System.IO.IOException]{}
+  Start-Sleep -Milliseconds 5
+ }
+ throw "counter file unreadable: $path"
+}
+Check 'suspended child stops ticking and resumes' {
+ $cf=Join-Path $fixture 'ticks-a.txt'
+ $r=New-Object AudioEngine.ProcRunner
+ try{
+  if(-not $r.Start($ticker,"`"$cf`"",$fixture,$true)){throw $r.Error}
+  Start-Sleep -Milliseconds 300
+  if($r.IsSuspended){throw 'suspended before Suspend'}
+  if(-not $r.Suspend()){throw 'Suspend returned false'}
+  if(-not $r.IsSuspended){throw 'IsSuspended false after Suspend'}
+  if(-not $r.Suspend()){throw 'second Suspend returned false'}
+  $c1=Read-Ticks $cf;Start-Sleep -Milliseconds 500;$c2=Read-Ticks $cf
+  if($c2 -gt $c1+1){throw "still ticking while suspended: $c1 -> $c2"}
+  if(-not $r.Resume()){throw 'Resume returned false'}
+  if($r.IsSuspended){throw 'IsSuspended true after Resume'}
+  Start-Sleep -Milliseconds 400;$c3=Read-Ticks $cf
+  if($c3 -lt $c2+4){throw "not ticking after Resume: $c2 -> $c3"}
+  if($r.Resume()){throw 'Resume of a running child returned true'}
+ }finally{$r.Kill();$r.WaitForExit(2000);$r.Dispose()}
+}
+Check 'a suspended child can still be killed and stays in the kill-on-close job' {
+ $cf=Join-Path $fixture 'ticks-b.txt'
+ $r=New-Object AudioEngine.ProcRunner
+ try{
+  if(-not $r.Start($ticker,"`"$cf`"",$fixture,$true)){throw $r.Error}
+  Start-Sleep -Milliseconds 200
+  if(-not $r.Suspend()){throw 'Suspend returned false'}
+  $in=$false
+  if(-not [JobProbe]::IsProcessInJob(([Diagnostics.Process]::GetProcessById($r.Id)).Handle,[AudioEngine.ChildJob]::Handle,[ref]$in)){throw 'IsProcessInJob failed'}
+  if(-not $in){throw 'suspended child is not in the job'}
+  $sw=[Diagnostics.Stopwatch]::StartNew()
+  $r.Kill();$r.WaitForExit(2000)
+  while(-not $r.HasExited -and $sw.ElapsedMilliseconds -lt 2000){Start-Sleep -Milliseconds 20}
+  if(-not $r.HasExited){throw 'suspended child did not exit within 2 s of Kill'}
+  if($r.IsSuspended){throw 'IsSuspended true after the child exited'}
+  if($r.Suspend()){throw 'Suspend of an exited child returned true'}
+ }finally{$r.Kill();$r.Dispose()}
+}
+Check 'older store finishing never moves the pointer back' {
+ $ptr=Join-Path $fixture 'shared-pointer\current-session.json'
+ $da=Join-Path $fixture 'older-a';$db=Join-Path $fixture 'newer-b'
+ $a=New-Object AudioEngine.LiveStore($da,(New-LiveInfo),$ptr)
+ $b=New-Object AudioEngine.LiveStore($db,(New-LiveInfo),$ptr)
+ try{
+  if(-not [AudioEngine.LiveStore]::PointerNames($ptr,$db)){throw 'PointerNames false for the newest store'}
+  if(-not [AudioEngine.LiveStore]::PointerNames($ptr,($db.ToUpperInvariant()+'\'))){throw 'PointerNames is case- or slash-sensitive'}
+  if([AudioEngine.LiveStore]::PointerNames($ptr,$da)){throw 'PointerNames true for the older store'}
+  $a.Finish($null,'x')
+  $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+  if($p.sessionDir -ne $db -or $p.status -ne 'recording'){throw "older Finish moved the pointer: $($p.sessionDir) $($p.status)"}
+  $b.Finish($null,$null)
+  $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+  if($p.sessionDir -ne $db -or $p.status -ne 'finished'){throw "newest Finish: $($p.sessionDir) $($p.status)"}
+ }finally{$a.Dispose();$b.Dispose()}
+}
+Check 'finish writes the pointer when it is missing' {
+ $ptr=Join-Path $fixture 'missing-pointer\current-session.json'
+ $da=Join-Path $fixture 'missing-a';$db=Join-Path $fixture 'missing-b'
+ $a=New-Object AudioEngine.LiveStore($da,(New-LiveInfo),$ptr)
+ $b=New-Object AudioEngine.LiveStore($db,(New-LiveInfo),$ptr)
+ try{
+  [IO.File]::Delete($ptr)
+  if([AudioEngine.LiveStore]::PointerNames($ptr,$da)){throw 'PointerNames true for a missing pointer'}
+  $a.Finish($null,'x')
+  $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+  if($p.sessionDir -ne $da -or $p.status -ne 'finished'){throw "pointer after Finish: $($p.sessionDir) $($p.status)"}
+ }finally{$a.Dispose();$b.Dispose()}
+}
+Check 'finish writes the pointer when it is unreadable' {
+ $ptr=Join-Path $fixture 'garbled-pointer\current-session.json'
+ $da=Join-Path $fixture 'garbled-a'
+ $a=New-Object AudioEngine.LiveStore($da,(New-LiveInfo),$ptr)
+ try{
+  [IO.File]::WriteAllText($ptr,'{"sessionDir":',$enc)
+  if([AudioEngine.LiveStore]::PointerNames($ptr,$da)){throw 'PointerNames true for a garbled pointer'}
+  $a.Finish($null,'x')
+  $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+  if($p.sessionDir -ne $da -or $p.status -ne 'finished'){throw "pointer after Finish: $($p.sessionDir) $($p.status)"}
+ }finally{$a.Dispose()}
+}
 }finally{
  try{[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}catch{}
  Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
