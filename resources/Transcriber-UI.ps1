@@ -5154,6 +5154,10 @@ $FontBtn     = New-Object System.Drawing.Font('Segoe UI Semibold', 10.5)
 $FontMono    = New-Object System.Drawing.Font('Cascadia Mono', 9.5)
 if ($FontMono.Name -ne 'Cascadia Mono') { $FontMono = New-Object System.Drawing.Font('Consolas', 9.5) }
 $FontMeter   = New-Object System.Drawing.Font('Segoe UI Semibold', 7.5)
+# Icons are Segoe MDL2 Assets glyphs: emoji draw as boxes in GDI+ and GDI. Without the font
+# ($FontIcon $null) only the text is drawn.
+$FontIcon    = New-Object System.Drawing.Font('Segoe MDL2 Assets', 10)
+if ($FontIcon.Name -ne 'Segoe MDL2 Assets') { $FontIcon = $null }
 
 # ==============================================================================
 #  DRAWING HELPERS
@@ -5284,13 +5288,50 @@ function New-CopyAudioMenu {
     return $m
 }
 
+# The glyph a button draws left of its text, as @{ Text; Font }, or $null. A StateGlyph button
+# (Record) draws a dot for 'Start Recording' and a square for every other text, in its own font;
+# otherwise the -Icon code point is drawn in Segoe MDL2 Assets when that font exists.
+function Get-AppButtonGlyph {
+    param($Button, [string]$Text = $null)
+    if ($null -eq $Button) { return $null }
+    $t = if ($PSBoundParameters.ContainsKey('Text')) { $Text } else { [string]$Button.Text }
+    if ($Button.StateGlyph) {
+        $ch = if ($t -eq 'Start Recording') { [char]0x25CF } else { [char]0x25A0 }
+        return @{ Text = [string]$ch; Font = $Button.Font }
+    }
+    if ($Button.Icon -and $null -ne $FontIcon) { return @{ Text = [string]$Button.Icon; Font = $FontIcon } }
+    return $null
+}
+
+# Width in physical pixels of what a button draws: the glyph, a 4 px gap and the text
+# (TextRenderer at the real font size). -Text measures another text the button can show.
+function Get-AppButtonContentWidth {
+    param($Button, [string]$Text = $null)
+    $t = if ($PSBoundParameters.ContainsKey('Text')) { $Text } else { [string]$Button.Text }
+    $w = [System.Windows.Forms.TextRenderer]::MeasureText($t, $Button.Font).Width
+    $glyph = Get-AppButtonGlyph $Button $t
+    if ($glyph) {
+        $w += [System.Windows.Forms.TextRenderer]::MeasureText($glyph.Text, $glyph.Font).Width
+        $w += [int][Math]::Round(4 * [Math]::Max(1.0, [double]$script:UiScale))
+    }
+    return [int]$w
+}
+
+# A button width that fits its glyph and text (or -Text) with 14 px each side, at least $Min logical.
+function Get-AppButtonFitWidth {
+    param($Button, [int]$Min, [double]$Scale, [string]$Text = $null)
+    $c = if ($PSBoundParameters.ContainsKey('Text')) { Get-AppButtonContentWidth $Button $Text } else { Get-AppButtonContentWidth $Button }
+    return [int][Math]::Max([Math]::Round($Min * $Scale), $c + [Math]::Round(28 * $Scale))
+}
+
 # Owner-drawn button with hover/press states; WinForms flat buttons cannot do
-# rounded corners or a real hover tint on their own.
+# rounded corners or a real hover tint on their own. -Icon is a Segoe MDL2 Assets
+# code point drawn left of the text (only the text when the font is missing).
 function New-AppButton {
     param(
         [string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H,
         [ValidateSet('Primary', 'Danger', 'Success', 'Ghost', 'Subtle')][string]$Kind = 'Primary',
-        $Font = $null, [int]$Radius = 8
+        $Font = $null, [int]$Radius = 8, [string]$Icon = ''
     )
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $Text
@@ -5307,6 +5348,8 @@ function New-AppButton {
     $b | Add-Member -NotePropertyName Pressed -NotePropertyValue $false -Force
     $b | Add-Member -NotePropertyName Radius -NotePropertyValue $Radius -Force
     $b | Add-Member -NotePropertyName SplitArrow -NotePropertyValue $false -Force
+    $b | Add-Member -NotePropertyName Icon -NotePropertyValue $Icon -Force
+    $b | Add-Member -NotePropertyName StateGlyph -NotePropertyValue $false -Force
     Enable-DoubleBuffer $b
     $b.Add_MouseEnter({ $this.Hover = $true; $this.Invalidate() })
     $b.Add_MouseLeave({ $this.Hover = $false; $this.Pressed = $false; $this.Invalidate() })
@@ -5345,14 +5388,28 @@ function New-AppButton {
         $sf = New-Object System.Drawing.StringFormat
         $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
         $tb = New-Object System.Drawing.SolidBrush($fore)
+        $areaW = $paintW
         if ($s.SplitArrow) {
             $zoneW = [single]((Get-SplitArrowZone $s.Width $s.Height).Width / $paintScale)   # same zone the click uses
-            $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $paintW - $zoneW, $paintH), $sf)
+            $areaW = $paintW - $zoneW
             $g.DrawString([string][char]0x25BE, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new($paintW - $zoneW, 0, $zoneW, $paintH), $sf)
             $divPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(110, $fore), 1)
             $g.DrawLine($divPen, [single]($paintW - $zoneW), [single]10, [single]($paintW - $zoneW), [single]($paintH - 10)); $divPen.Dispose()
+        }
+        $glyph = Get-AppButtonGlyph $s
+        if ($glyph) {
+            # The glyph and the text are centred together as one run.
+            $gsf = New-Object System.Drawing.StringFormat
+            $gsf.LineAlignment = 'Center'; $gsf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+            $gFont = Get-AppPaintFont $glyph.Font; $tFont = Get-AppPaintFont $s.Font
+            $gw = $g.MeasureString($glyph.Text, $gFont, [System.Drawing.PointF]::Empty, $gsf).Width
+            $tw = $g.MeasureString($s.Text, $tFont, [System.Drawing.PointF]::Empty, $gsf).Width
+            $x0 = [single][Math]::Max(0, ($areaW - ($gw + 4 + $tw)) / 2)
+            $g.DrawString($glyph.Text, $gFont, $tb, [System.Drawing.RectangleF]::new($x0, 0, $gw + 1, $paintH), $gsf)
+            $g.DrawString($s.Text, $tFont, $tb, [System.Drawing.RectangleF]::new($x0 + $gw + 4, 0, [Math]::Max(1, $areaW - $x0 - $gw - 4), $paintH), $gsf)
+            $gsf.Dispose()
         } else {
-            $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $paintW, $paintH), $sf)
+            $g.DrawString($s.Text, (Get-AppPaintFont $s.Font), $tb, [System.Drawing.RectangleF]::new(0, 0, $areaW, $paintH), $sf)
         }
         $tb.Dispose(); $sf.Dispose()
     
@@ -5621,6 +5678,48 @@ function Set-Pill {
     $Pill.Caption = $Caption; $Pill.Tone = $Tone; $Pill.Invalidate()
 }
 
+# Logical (96-DPI) width of text as a paint handler draws it: GDI+ with the pixel paint font.
+$script:measureGraphics = $null
+function Get-PaintTextWidth {
+    param([string]$Text, [System.Drawing.Font]$Font)
+    if ($null -eq $script:measureGraphics) {
+        $script:measureBitmap = New-Object System.Drawing.Bitmap(1, 1)
+        $script:measureGraphics = [System.Drawing.Graphics]::FromImage($script:measureBitmap)
+        $script:measureGraphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+    }
+    $sf = New-Object System.Drawing.StringFormat
+    $sf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+    try { return [double]$script:measureGraphics.MeasureString($Text, (Get-AppPaintFont $Font), [System.Drawing.PointF]::Empty, $sf).Width }
+    finally { $sf.Dispose() }
+}
+
+# The control bar's source summary as runs of @{ Text; Font }: the MDL2 mic (E720) and speaker
+# (E767) glyphs with 'Mic' and 'Speakers'; Compact keeps the glyphs only. Plain text when the
+# icon font is missing.
+function Get-SourceSummaryRuns {
+    param([bool]$Compact)
+    $dot = [string][char]0xB7
+    if ($null -eq $FontIcon) {
+        if ($Compact) { return ,@(@{ Text = ('Mic ' + $dot + ' Spk'); Font = $FontUI }) }
+        return ,@(@{ Text = ('Mic ' + $dot + ' Speakers'); Font = $FontUI })
+    }
+    $mic = @{ Text = [string][char]0xE720; Font = $FontIcon }
+    $spk = @{ Text = [string][char]0xE767; Font = $FontIcon }
+    $sep = @{ Text = $dot; Font = $FontUI }
+    if ($Compact) { return ,@($mic, $sep, $spk) }
+    return ,@($mic, @{ Text = 'Mic'; Font = $FontUI }, $sep, $spk, @{ Text = 'Speakers'; Font = $FontUI })
+}
+
+# Physical width of the source summary as its paint draws it (runs 3 px apart), plus a little room.
+function Get-SourceSummaryWidth {
+    param([bool]$Compact)
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $runs = Get-SourceSummaryRuns $Compact
+    $w = 0.0
+    foreach ($run in $runs) { $w += (Get-PaintTextWidth $run.Text $run.Font) + 3 }
+    return [int][Math]::Ceiling(($w + 2) * $s)
+}
+
 # ==============================================================================
 #  TOOL / MODEL DISCOVERY
 # ==============================================================================
@@ -5709,9 +5808,14 @@ $M      = 24
 $FormW  = 1060
 $FormH  = 1020
 $CardW  = $FormW - ($M * 2) - 16
-$HeadH  = 78
-$TabH   = 60
+$HeadH  = 64    # live v2 5.4: one-row header (brand, tabs, Connect AI agent, Settings)
+$TabH   = 0     # the tab strip is the right part of the header
 $TopY   = $HeadH + $TabH
+$CtrlH  = 64    # Live control bar (Record, timer, pills, sources, language)
+$ActH   = 66    # Live action bar (Copy for AI, Copy audio, Snapshot)
+$FeedTopY = 38  # the transcript's top inside $cardFeed, under the stream info caption
+$LiveMinW = 616; $LiveMinH = 360   # Live canvas minimum; the control bar may need more width
+$FileMinH = 858                    # File tab canvas minimum height (v1's)
 
 $form = New-Object System.Windows.Forms.Form
 $form.SuspendLayout()
@@ -5751,13 +5855,16 @@ $header.Add_Paint({
             $paintH = [single]($s.Height / $paintScale)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+    # The brand part fades into plain navy where the tab strip (also navy) begins.
+    $g.Clear($Theme.Navy)
+    $stripX = if ($null -ne $tabStrip -and $tabStrip.Parent -eq $s) { [single]($tabStrip.Left / $paintScale) } else { $paintW }
     $gr = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-        [System.Drawing.Rectangle]::new(0, 0, [Math]::Max(1, $paintW), $paintH),
-        (C 16 24 43), (C 30 41 66), 0.0)
-    $g.FillRectangle($gr, 0, 0, $paintW, $paintH); $gr.Dispose()
+        [System.Drawing.RectangleF]::new(0, 0, [Math]::Max(1, $stripX), [Math]::Max(1, $paintH)),
+        (C 30 41 66), $Theme.Navy, 0.0)
+    $g.FillRectangle($gr, 0, 0, $stripX, $paintH); $gr.Dispose()
 
     # mark
-    $mr = [System.Drawing.Rectangle]::new(26, 20, 38, 38)
+    $mr = [System.Drawing.Rectangle]::new(26, 13, 38, 38)
     $mp = New-RoundedPath $mr 11
     $mg = New-Object System.Drawing.Drawing2D.LinearGradientBrush($mr, (C 59 130 246), (C 37 99 235), 45.0)
     $g.FillPath($mg, $mp); $mg.Dispose(); $mp.Dispose()
@@ -5768,15 +5875,15 @@ $header.Add_Paint({
     for ($i = 0; $i -lt $bars.Count; $i++) {
         $x = 34 + ($i * 5)
         $h = $bars[$i]
-        $g.DrawLine($pen, $x, 39 - ($h / 2), $x, 39 + ($h / 2))
+        $g.DrawLine($pen, $x, 32 - ($h / 2), $x, 32 + ($h / 2))
     }
     $pen.Dispose()
 
     $tb = New-Object System.Drawing.SolidBrush($Theme.Surface)
-    $g.DrawString('AI Transcriber Studio', (Get-AppPaintFont $FontBrand), $tb, 76, 15)
+    $g.DrawString('AI Transcriber Studio', (Get-AppPaintFont $FontBrand), $tb, 76, 8)
     $tb.Dispose()
     $sb = New-Object System.Drawing.SolidBrush((C 138 152 176))
-    $g.DrawString('Live Capture and Offline Whisper Transcription', (Get-AppPaintFont $FontBrandSub), $sb, 79, 44)
+    $g.DrawString('Live Capture and Transcription', (Get-AppPaintFont $FontBrandSub), $sb, 79, 36)
     $sb.Dispose()
     $lp = New-Object System.Drawing.Pen((C 38 50 76), 1)
     $g.DrawLine($lp, 0, $paintH - 1, $paintW, $paintH - 1)
@@ -5787,27 +5894,25 @@ $header.Add_Paint({
 $form.Controls.Add($header)
 
 # --------------------------------------------------------------- tab strip --
+# The navy right part of the one-row header (Update-HeaderLayout places it and its buttons).
 $tabStrip = New-Object System.Windows.Forms.Panel
-$tabStrip.Location = [System.Drawing.Point]::new(0, $HeadH)
-$tabStrip.Size = [System.Drawing.Size]::new($FormW, $TabH)
+$tabStrip.Location = [System.Drawing.Point]::new(320, 0)
+$tabStrip.Size = [System.Drawing.Size]::new($FormW - 320, $HeadH)
 $tabStrip.Anchor = 'Top,Left,Right'
-$tabStrip.BackColor = $Theme.Page
-$form.Controls.Add($tabStrip)
+$tabStrip.BackColor = $Theme.Navy
+$header.Controls.Add($tabStrip)
 
-$btnTabLive = New-AppButton -Text 'Live Recorder' -X $M -Y 14 -W 190 -H 34 -Kind 'Primary' -Radius 9
-$btnTabFile = New-AppButton -Text 'File Transcriber' -X ($M + 198) -Y 14 -W 190 -H 34 -Kind 'Ghost' -Radius 9
+$btnTabLive = New-AppButton -Text 'Live Recorder' -X 0 -Y 15 -W 130 -H 34 -Kind 'Primary' -Radius 9
+$btnTabFile = New-AppButton -Text 'File Transcriber' -X 138 -Y 15 -W 140 -H 34 -Kind 'Ghost' -Radius 9
 $tabStrip.Controls.AddRange(@($btnTabLive, $btnTabFile))
-# Spec 5.4: Settings opens $pnlSettings (Download / Manage Models moved into its Models section).
-# Task 18 gives it the gear glyph and its place in the one-row header.
-$btnSettings = New-AppButton -Text 'Settings' -X ($FormW - $M - 120) -Y 14 -W 120 -H 34 -Kind 'Subtle' -Radius 9
-$btnSettings.Anchor = 'Top,Right'
+# Spec 5.4: Settings (gear, MDL2 E713) opens $pnlSettings (Download / Manage Models is in its Models section).
+$btnSettings = New-AppButton -Text 'Settings' -X ($FormW - 320 - $M - 112) -Y 15 -W 112 -H 34 -Kind 'Subtle' -Radius 9 -Icon ([string][char]0xE713)
 $tabStrip.Controls.Add($btnSettings)
-$btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - $M - 120 - 8 - 170) -Y 14 -W 170 -H 34 -Kind 'Subtle' -Radius 9
-$btnConnectAgent.Anchor = 'Top,Right'
+$btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - 320 - $M - 112 - 8 - 150) -Y 15 -W 150 -H 34 -Kind 'Subtle' -Radius 9
 $tabStrip.Controls.Add($btnConnectAgent)
 # Spec 5.5 chip: "Mga natapos na meeting (N)", hidden while there are none (Update-DoneList).
 # Its menu lists the finished meetings; picking one shows it in the Tapos na panel.
-$btnDoneList = New-AppButton -Text '' -X ($M + 198 + 190 + 16) -Y 14 -W 220 -H 34 -Kind 'Subtle' -Radius 9
+$btnDoneList = New-AppButton -Text '' -X 294 -Y 15 -W 200 -H 34 -Kind 'Subtle' -Radius 9
 $btnDoneList.Visible = $false
 $tabStrip.Controls.Add($btnDoneList)
 $mnuDoneList = New-Object System.Windows.Forms.ContextMenuStrip
@@ -5836,63 +5941,206 @@ $pnlFile.Anchor = 'Top,Left'
 $pnlFile.BackColor = $Theme.Page
 $pnlFile.Visible = $false
 $contentViewport.Controls.Add($pnlFile)
+$script:activeTab = 'live'   # set by Show-Tab; the viewport's scroll extent follows the shown tab
 
 # ==============================================================================
 #  TAB 1 - LIVE RECORDER
 # ==============================================================================
-# ---------------------------------------------------------------- transcript --
-$cardFeed = New-Card -X 0 -Y 0 -W $CardW -H $ContentH -Title ''
-$cardFeed.Anchor = 'Top,Left,Right,Bottom'
-$pnlLive.Controls.Add($cardFeed)
+# Live v2 5.4 "Focus": the control bar on top, the transcript card filling the rest and the
+# action bar at the bottom. Update-LiveLayout places them (called from Update-AppLayout).
+# -------------------------------------------------------------- control bar --
+$pnlControl = New-Object System.Windows.Forms.Panel
+$pnlControl.Location = [System.Drawing.Point]::new(0, 0)
+$pnlControl.Size = [System.Drawing.Size]::new($CardW, $CtrlH)
+$pnlControl.Anchor = 'Top,Left,Right'
+$pnlControl.BackColor = $Theme.Page
+$pnlLive.Controls.Add($pnlControl)
 
-$pillLive = New-StatusPill -X 20 -Y 18 -W 180 -H 28
-$cardFeed.Controls.Add($pillLive)
+# Record is red and round; it paints a dot (Start Recording) or a square (any other text)
+# before its unchanged .Text.
+$btnRecord = New-AppButton -Text 'Start Recording' -X 0 -Y 10 -W 230 -H 44 -Kind 'Danger' -Font $FontBtn -Radius 14
+$btnRecord.StateGlyph = $true
+$pnlControl.Controls.Add($btnRecord)
+
+$lblDuration = New-Object System.Windows.Forms.Label
+$lblDuration.Location = [System.Drawing.Point]::new(242, 14)
+$lblDuration.Size = [System.Drawing.Size]::new(112, 36)
+$lblDuration.TextAlign = 'MiddleLeft'
+$lblDuration.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 18)
+$lblDuration.ForeColor = $Theme.Ink
+$lblDuration.BackColor = $Theme.Page
+$lblDuration.Text = '00:00:00'
+$pnlControl.Controls.Add($lblDuration)
+
+$pillLive = New-StatusPill -X 366 -Y 18 -W 150 -H 28
+$pillLive.BackColor = $Theme.Page
+$pnlControl.Controls.Add($pillLive)
 
 # Spec 5.2 lag pill ("Live 1.8 s"), shown only while recording. $pillLive stays the state pill.
-$pillLag = New-StatusPill -X 208 -Y 18 -W 160 -H 28
+$pillLag = New-StatusPill -X 524 -Y 18 -W 120 -H 28
+$pillLag.BackColor = $Theme.Page
 $pillLag.Caption = ''
 $pillLag.Visible = $false
-$cardFeed.Controls.Add($pillLag)
+$pnlControl.Controls.Add($pillLag)
 
-$lblStreamInfo = New-Object System.Windows.Forms.Label
-$lblStreamInfo.Location = [System.Drawing.Point]::new(376, 24)
-$lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 376 - 376, 18)
-$lblStreamInfo.Anchor = 'Top,Left,Right'
-$lblStreamInfo.Font = $FontBrandSub
-$lblStreamInfo.AutoEllipsis = $true
-$lblStreamInfo.ForeColor = $Theme.InkMuted
-$lblStreamInfo.BackColor = $Theme.Surface
-$cardFeed.Controls.Add($lblStreamInfo)
+# Source summary "Mic . Speakers" with the MDL2 mic (E720) and speaker (E767) glyphs, drawn by
+# its own paint from Get-SourceSummaryRuns; Compact (glyphs only) when the bar is narrow.
+$lblSources = New-Object System.Windows.Forms.Label
+$lblSources.AutoSize = $false
+$lblSources.Text = 'Mic ' + [char]0xB7 + ' Speakers'
+$lblSources.Location = [System.Drawing.Point]::new(700, 20)
+$lblSources.Size = [System.Drawing.Size]::new(130, 24)
+$lblSources.Font = $FontUI
+$lblSources.ForeColor = $Theme.InkSoft
+$lblSources.BackColor = $Theme.Page
+$lblSources | Add-Member -NotePropertyName Compact -NotePropertyValue $false -Force
+Enable-DoubleBuffer $lblSources
+$lblSources.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $paintState = $g.Save()
+    try {
+        $paintScale = [single][Math]::Max(1.0, $script:UiScale)
+        $g.PageUnit = [Drawing.GraphicsUnit]::Pixel
+        $g.ScaleTransform($paintScale, $paintScale)
+        $paintH = [single]($s.Height / $paintScale)
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+        $g.Clear($s.BackColor)
+        $sf = New-Object System.Drawing.StringFormat
+        $sf.LineAlignment = 'Center'; $sf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        $br = New-Object System.Drawing.SolidBrush($s.ForeColor)
+        $x = [single]0
+        foreach ($run in (Get-SourceSummaryRuns $s.Compact)) {
+            $f = Get-AppPaintFont $run.Font
+            $w = $g.MeasureString($run.Text, $f, [System.Drawing.PointF]::Empty, $sf).Width
+            $g.DrawString($run.Text, $f, $br, [System.Drawing.RectangleF]::new($x, 0, $w + 1, $paintH), $sf)
+            $x += $w + 3
+        }
+        $br.Dispose(); $sf.Dispose()
+    } finally { $g.Restore($paintState) }
+})
+$pnlControl.Controls.Add($lblSources)
+
+# Two live level dots, mic then speakers (the order of $lblSources). $vuTimer feeds them the
+# values it gives $vuMic/$vuSys through Update-LevelDots; Tag holds @(sys, mic).
+$picLevels = New-Object System.Windows.Forms.PictureBox
+$picLevels.Location = [System.Drawing.Point]::new(836, 20)
+$picLevels.Size = [System.Drawing.Size]::new(28, 24)
+$picLevels.BackColor = $Theme.Page
+$picLevels.Tag = @(0.0, 0.0)
+Enable-DoubleBuffer $picLevels
+$picLevels.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $paintState = $g.Save()
+    try {
+        $paintScale = [single][Math]::Max(1.0, $script:UiScale)
+        $g.PageUnit = [Drawing.GraphicsUnit]::Pixel
+        $g.ScaleTransform($paintScale, $paintScale)
+        $paintH = [single]($s.Height / $paintScale)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear($s.BackColor)
+        $lv = @(0.0, 0.0)
+        $t = @($s.Tag)
+        if ($t.Count -ge 2) { $lv = @([double]$t[0], [double]$t[1]) }
+        $vals = @($lv[1], $lv[0])
+        $cy = $paintH / 2
+        for ($i = 0; $i -lt 2; $i++) {
+            $v = [Math]::Max(0.0, [Math]::Min(1.0, $vals[$i]))
+            $cx = 7 + ($i * 13)
+            if ($v -gt 0.01) {
+                $k = [Math]::Min(1.0, [Math]::Sqrt($v) * 1.6)
+                $halo = 4 + (3 * $k)
+                $hb = New-Object System.Drawing.SolidBrush((CA ([int](40 + (60 * $k))) 5 150 105))
+                $g.FillEllipse($hb, [single]($cx - $halo), [single]($cy - $halo), [single]($halo * 2), [single]($halo * 2)); $hb.Dispose()
+                $db = New-Object System.Drawing.SolidBrush($Theme.Success)
+            } else { $db = New-Object System.Drawing.SolidBrush((C 203 213 225)) }
+            $g.FillEllipse($db, [single]($cx - 4), [single]($cy - 4), [single]8, [single]8); $db.Dispose()
+        }
+    } finally { $g.Restore($paintState) }
+})
+$pnlControl.Controls.Add($picLevels)
+
+function Update-LevelDots {
+    param([double]$Sys, [double]$Mic)
+    if ($null -eq $picLevels -or $picLevels.IsDisposed) { return }
+    $picLevels.Tag = @($Sys, $Mic)
+    $picLevels.Invalidate()
+}
 
 # Live v2 5.3 quick language selector; Settings > Language and vocabulary holds the default
-# ($cmbDefaultLang, kept on the same code by Sync-LanguageCombos). It sits in the feed header
-# between the stream info and the timer until Task 18 moves it to the control bar.
-$cmbLang = New-AppCombo -X ($CardW - 363) -Y 19 -W 150
-$cmbLang.Anchor = 'Top,Right'
+# ($cmbDefaultLang, kept on the same code by Sync-LanguageCombos).
+$cmbLang = New-AppCombo -X 870 -Y 19 -W 104
 $script:LangCodes = @('taglish', 'tl', 'en', 'auto')   # same order as the items
 # live v2 5.3: a saved v1 code outside the four quick choices is appended as a fifth item at startup
 $script:LangExtraNames = @{es='Spanish';ja='Japanese';zh='Chinese';ko='Korean'}
 [void]$cmbLang.Items.AddRange(@('Taglish', 'Tagalog', 'English', 'Auto'))
 $cmbLang.SelectedIndex = 0
-$cardFeed.Controls.Add($cmbLang)
+$pnlControl.Controls.Add($cmbLang)
 
-$lblDuration = New-Object System.Windows.Forms.Label
-$lblDuration.Location = [System.Drawing.Point]::new($CardW - 205, 18)
-$lblDuration.Size = [System.Drawing.Size]::new(180, 28)
-$lblDuration.Anchor = 'Top,Right'
-$lblDuration.TextAlign = 'MiddleRight'
-$lblDuration.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
-$lblDuration.ForeColor = $Theme.Ink
-$lblDuration.BackColor = $Theme.Surface
-$lblDuration.Text = '00:00:00'
-$cardFeed.Controls.Add($lblDuration)
+# Small capture icons: camera (MDL2 E722) while Snapshots is on, screen (E7F4) while the screen
+# recording is on (Update-CaptureIcons follows the two Settings checkboxes).
+$lblCaptureIcons = New-Object System.Windows.Forms.Label
+$lblCaptureIcons.AutoSize = $false
+$lblCaptureIcons.Location = [System.Drawing.Point]::new(940, 20)
+$lblCaptureIcons.Size = [System.Drawing.Size]::new(48, 24)
+$lblCaptureIcons.TextAlign = 'MiddleRight'
+$lblCaptureIcons.Font = if ($null -ne $FontIcon) { $FontIcon } else { $FontBrandSub }
+$lblCaptureIcons.ForeColor = $Theme.InkSoft
+$lblCaptureIcons.BackColor = $Theme.Page
+$lblCaptureIcons.Text = ''
+$pnlControl.Controls.Add($lblCaptureIcons)
+$tipControlBar = New-Object System.Windows.Forms.ToolTip
+
+function Get-CaptureIconParts {
+    param([bool]$Snap, [bool]$Screen)
+    $parts = @()
+    if ($Snap) { $parts += $(if ($null -ne $FontIcon) { [string][char]0xE722 } else { 'Snapshots' }) }
+    if ($Screen) { $parts += $(if ($null -ne $FontIcon) { [string][char]0xE7F4 } else { 'Screen' }) }
+    return ,$parts
+}
+
+# Physical width the icons need with both on (the bar keeps it, so nothing moves when they change).
+function Get-CaptureIconsWidth {
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $text = (Get-CaptureIconParts $true $true) -join ' '
+    return [int]([System.Windows.Forms.TextRenderer]::MeasureText($text, $lblCaptureIcons.Font).Width + [Math]::Round(4 * $s))
+}
+
+function Update-CaptureIcons {
+    if ($null -eq $lblCaptureIcons) { return }
+    $snap = ($null -ne $chkSnap -and $chkSnap.Checked)
+    $screen = ($null -ne $chkScreenRec -and $chkScreenRec.Checked)
+    $lblCaptureIcons.Text = (Get-CaptureIconParts $snap $screen) -join ' '
+    $tips = @()
+    if ($snap) { $tips += 'Snapshots on' }
+    if ($screen) { $tips += 'Screen recording on' }
+    $tipControlBar.SetToolTip($lblCaptureIcons, ($tips -join ', '))
+}
+
+# ---------------------------------------------------------------- transcript --
+$cardFeed = New-Card -X 0 -Y $CtrlH -W $CardW -H ($ContentH - $CtrlH - $ActH) -Title ''
+$cardFeed.Anchor = 'Top,Left,Right,Bottom'
+$pnlLive.Controls.Add($cardFeed)
+
+# One-line muted caption at the top of the transcript card (stream info, or 'Audio kept. ...').
+$lblStreamInfo = New-Object System.Windows.Forms.Label
+$lblStreamInfo.Location = [System.Drawing.Point]::new(20, 12)
+$lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 45, 20)
+$lblStreamInfo.Anchor = 'Top,Left,Right'
+$lblStreamInfo.Font = $FontBrandSub
+$lblStreamInfo.AutoEllipsis = $true
+$lblStreamInfo.TextAlign = 'MiddleLeft'
+$lblStreamInfo.ForeColor = $Theme.InkMuted
+$lblStreamInfo.BackColor = $Theme.Surface
+$cardFeed.Controls.Add($lblStreamInfo)
 
 # A RichTextBox so the ongoing (partial) line can be drawn in gray. Read-only
 # RichTextBoxes ignore SelectedText edits, so Add-Line and the feed timer lift
 # ReadOnly for the instant they remove text.
 $txtLiveFeed = New-Object System.Windows.Forms.RichTextBox
-$txtLiveFeed.Location = [System.Drawing.Point]::new(20, 56)
-$txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - 134)
+$txtLiveFeed.Location = [System.Drawing.Point]::new(20, $FeedTopY)
+$txtLiveFeed.Size = [System.Drawing.Size]::new($CardW - 45, $ContentH - $CtrlH - $ActH - $FeedTopY - 20)
 $txtLiveFeed.Anchor = 'Top,Left,Right,Bottom'
 $txtLiveFeed.Multiline = $true
 $txtLiveFeed.ScrollBars = 'Vertical'
@@ -5908,7 +6156,7 @@ $cardFeed.Controls.Add($txtLiveFeed)
 # button and x. Offer mode (Task 14) adds the second button ($btnBannerAlt). A button with no text
 # is hidden. Update-FeedLayout places it and moves the transcript down while it shows.
 $pnlBanner = New-Object System.Windows.Forms.Panel
-$pnlBanner.Location = [System.Drawing.Point]::new(20, 56)
+$pnlBanner.Location = [System.Drawing.Point]::new(20, $FeedTopY)
 $pnlBanner.Size = [System.Drawing.Size]::new($CardW - 45, 40)
 $pnlBanner.Anchor = 'Top,Left,Right'
 $pnlBanner.BackColor = $Theme.AmberSoft
@@ -5941,7 +6189,7 @@ $script:feedBannerOn = $false
 # entry. One panel serves every entry: Show-DoneEntry fills it, Update-FeedLayout lays it out
 # under the banner (rows from Update-DoneLayout) and shrinks the transcript.
 $pnlDone = New-Object System.Windows.Forms.Panel
-$pnlDone.Location = [System.Drawing.Point]::new(20, 56)
+$pnlDone.Location = [System.Drawing.Point]::new(20, $FeedTopY)
 $pnlDone.Size = [System.Drawing.Size]::new($CardW - 45, 170)
 $pnlDone.Anchor = 'Top,Left,Right'
 $pnlDone.BackColor = $Theme.SuccessSoft
@@ -6049,7 +6297,7 @@ function Update-DoneLayout {
 function Reset-FeedGrowth {
     if ($null -eq $txtLiveFeed) { return }
     $s = [Math]::Max(1.0, [double]$script:UiScale)
-    $top = [int][Math]::Round(56 * $s)
+    $top = [int][Math]::Round($FeedTopY * $s)
     if ($txtLiveFeed.Top -ne $top) {
         $b = $txtLiveFeed.Bottom
         $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $b - $top))
@@ -6068,7 +6316,7 @@ function Update-FeedLayout {
     Reset-FeedGrowth
     $s = [Math]::Max(1.0, [double]$script:UiScale)
     $bottom = $txtLiveFeed.Bottom
-    $top = [int][Math]::Round(56 * $s)
+    $top = [int][Math]::Round($FeedTopY * $s)
     $bannerH = [int][Math]::Round(40 * $s)
     $stackGap = [int][Math]::Round(8 * $s)
     $pnlBanner.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, $bannerH)
@@ -6085,12 +6333,7 @@ function Update-FeedLayout {
         }
     }
     $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $bottom - $top))
-    if ($null -ne $contentViewport -and $null -ne $pnlLive -and $null -ne $pnlFile) {
-        $body = if ($pnlFile.Visible) { $pnlFile } else { $pnlLive }   # Show-Tab runs this again
-        $scrollH = $body.Height + [int][Math]::Round($M * $s)
-        $min = $contentViewport.AutoScrollMinSize
-        if ($min.Height -ne $scrollH) { $contentViewport.AutoScrollMinSize = [System.Drawing.Size]::new($min.Width, $scrollH) }
-    }
+    Update-ViewportExtent   # a grown Live canvas stays reachable
     $pad = [int][Math]::Round(8 * $s)
     $bh = [int][Math]::Round(28 * $s)
     $by = [int][Math]::Floor(($bannerH - $bh) / 2)
@@ -6124,37 +6367,34 @@ function Set-DonePanel {
     Update-FeedLayout
 }
 
-# Bottom row: Record stretches; the three copy buttons keep their width and hug the right edge.
-$rowW = $CardW - 45
-$gap = 8
-$wRecord = [int][Math]::Round($rowW * 0.40)   # Record is 40% of the row
-$wAudio = 150; $wSnap = 120; $wCopy = $rowW - $wRecord - $wAudio - $wSnap - ($gap * 3)
-$btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
-$btnRecord.Anchor = 'Left,Right,Bottom'
-$cardFeed.Controls.Add($btnRecord)
+# --------------------------------------------------------------- action bar --
+# Copy for AI and Copy audio (both split buttons, each at least 220 wide), then Snapshot.
+$pnlActions = New-Object System.Windows.Forms.Panel
+$pnlActions.Location = [System.Drawing.Point]::new(0, $ContentH - $ActH)
+$pnlActions.Size = [System.Drawing.Size]::new($CardW, $ActH)
+$pnlActions.Anchor = 'Left,Right,Bottom'
+$pnlActions.BackColor = $Theme.Page
+$pnlLive.Controls.Add($pnlActions)
 
 $copyMin = 5
 try { if ($script:Settings['CopyMinutes'] -is [int]) { $copyMin = [int]$script:Settings['CopyMinutes'] } } catch { }
 $copyBtnText = if ($copyMin -le 0) { 'Copy for AI (buong meeting)' } else { 'Copy for AI ({0} min)' -f $copyMin }
-$btnCopyAi = New-AppButton -Text $copyBtnText -X (20 + $rowW - $wAudio - $wSnap - $wCopy - ($gap * 2)) -Y ($ContentH - 68) -W $wCopy -H 46 -Kind 'Primary' -Radius 10
-$btnCopyAi.Anchor = 'Right,Bottom'
+$btnCopyAi = New-AppButton -Text $copyBtnText -X 0 -Y 10 -W 240 -H 46 -Kind 'Primary' -Radius 10
 $btnCopyAi.SplitArrow = $true
-$cardFeed.Controls.Add($btnCopyAi)
-
-# Enabled while a live session is recording. Plain text: the camera emoji draws as a box in GDI+ and GDI.
-$btnSnapshot = New-AppButton -Text 'Snapshot' -X (20 + $rowW - $wAudio - $wSnap - $gap) -Y ($ContentH - 68) -W $wSnap -H 46 -Kind 'Subtle' -Radius 10
-$btnSnapshot.Anchor = 'Right,Bottom'
-$btnSnapshot.Enabled = $false
-$cardFeed.Controls.Add($btnSnapshot)
+$pnlActions.Controls.Add($btnCopyAi)
 
 # Spec 5.6 A: a split button. The face stays 'Copy audio' (the menu check shows the remembered
 # choice) until Task 19 gives the face the longer Get-CopyAudioButtonText text.
-$btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
-$btnCopyAudio.Anchor = 'Right,Bottom'
+$btnCopyAudio = New-AppButton -Text 'Copy audio' -X 248 -Y 10 -W 240 -H 46 -Kind 'Subtle' -Radius 10
 $btnCopyAudio.SplitArrow = $true
-$cardFeed.Controls.Add($btnCopyAudio)
+$pnlActions.Controls.Add($btnCopyAudio)
 $mnuCopyAudio = New-CopyAudioMenu
 $btnCopyAudio.ContextMenuStrip = $mnuCopyAudio
+
+# Enabled while a live session is recording. The camera is the MDL2 glyph (E722), not an emoji.
+$btnSnapshot = New-AppButton -Text 'Snapshot' -X 496 -Y 10 -W 140 -H 46 -Kind 'Subtle' -Radius 10 -Icon ([string][char]0xE722)
+$btnSnapshot.Enabled = $false
+$pnlActions.Controls.Add($btnSnapshot)
 
 $mnuCopyAi = New-Object System.Windows.Forms.ContextMenuStrip
 foreach ($opt in @(@('Buong meeting', 0), @('Huling 5 min', 5), @('Huling 15 min', 15))) {
@@ -6163,6 +6403,144 @@ foreach ($opt in @(@('Buong meeting', 0), @('Huling 5 min', 5), @('Huling 15 min
     [void]$mnuCopyAi.Items.Add($mi)
 }
 $btnCopyAi.ContextMenuStrip = $mnuCopyAi
+
+# ------------------------------------------------------------- live layout --
+# Physical widths of the control bar items at scale $Scale. Text is measured at the real font
+# size; the minimums keep the design proportions.
+function Get-ControlBarWidths {
+    param([double]$Scale)
+    $s = $Scale
+    $w = @{}
+    $rec = 0
+    foreach ($t in @('Start Recording', 'Stop and Build Transcript', 'Finish Recording')) { $rec = [Math]::Max($rec, (Get-AppButtonContentWidth $btnRecord $t)) }
+    $w.Record = [int][Math]::Max([Math]::Round(180 * $s), $rec + [Math]::Round(24 * $s))
+    $w.Duration = [int]([System.Windows.Forms.TextRenderer]::MeasureText('00:00:00', $lblDuration.Font).Width + [Math]::Round(8 * $s))
+    $cap = 0
+    foreach ($t in @('TRANSCRIPT FAILED', 'CAPTURE STOPPED', 'LOADING MODEL', 'FINALIZING 100%', 'CANCELLED', 'RECORDING')) {
+        $cap = [Math]::Max($cap, [System.Windows.Forms.TextRenderer]::MeasureText($t, $FontLabel).Width)
+    }
+    $w.Pill = [int][Math]::Max([Math]::Round(148 * $s), $cap + [Math]::Round(36 * $s))
+    $lag = [System.Windows.Forms.TextRenderer]::MeasureText(('Live ' + [char]0xB7 + ' 99.9 s'), $FontLabel).Width
+    $w.Lag = [int][Math]::Max([Math]::Round(112 * $s), $lag + [Math]::Round(36 * $s))
+    $w.SourcesFull = Get-SourceSummaryWidth $false
+    $w.SourcesCompact = Get-SourceSummaryWidth $true
+    $w.Levels = [int][Math]::Round(28 * $s)
+    $lang = 0
+    foreach ($t in @(@($cmbLang.Items) + @($script:LangExtraNames.Values))) { $lang = [Math]::Max($lang, [System.Windows.Forms.TextRenderer]::MeasureText([string]$t, $cmbLang.Font).Width) }
+    $w.Lang = [int][Math]::Max([Math]::Round(96 * $s), $lang + [Math]::Round(30 * $s))
+    $w.Icons = Get-CaptureIconsWidth
+    $w.GapL = [int][Math]::Round(12 * $s)
+    $w.GapS = [int][Math]::Round(8 * $s)
+    $w.Pad = [int][Math]::Round(5 * $s)   # the card shadow at the right
+    return $w
+}
+
+# The narrowest control bar that holds every item (the source summary compact).
+function Get-ControlBarMinWidth {
+    $w = Get-ControlBarWidths ([Math]::Max(1.0, [double]$script:UiScale))
+    return [int]($w.Record + $w.Duration + $w.Pill + $w.Lag + $w.SourcesCompact + $w.Levels + $w.Lang + $w.Icons + (3 * $w.GapL) + (4 * $w.GapS) + $w.Pad)
+}
+
+# Left to right: Record, timer, state pill, lag pill; on the right: sources, level dots, quick
+# language, capture icons. The source summary drops its words when the full one would not fit.
+function Update-ControlBarLayout {
+    if ($null -eq $pnlControl) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $w = Get-ControlBarWidths $s
+    $h = $pnlControl.ClientSize.Height
+    $rh = [int][Math]::Round(44 * $s)
+    $btnRecord.Bounds = [System.Drawing.Rectangle]::new(0, [int][Math]::Floor(($h - $rh) / 2), $w.Record, $rh)
+    $x = $btnRecord.Right + $w.GapL
+    $dh = [int][Math]::Min($h, [Math]::Max([Math]::Round(36 * $s), $lblDuration.Font.Height + 2))
+    $lblDuration.Bounds = [System.Drawing.Rectangle]::new($x, [int][Math]::Floor(($h - $dh) / 2), $w.Duration, $dh)
+    $x = $lblDuration.Right + $w.GapL
+    $ph = [int][Math]::Round(28 * $s)
+    $py = [int][Math]::Floor(($h - $ph) / 2)
+    $pillLive.Bounds = [System.Drawing.Rectangle]::new($x, $py, $w.Pill, $ph)
+    $pillLag.Bounds = [System.Drawing.Rectangle]::new($pillLive.Right + $w.GapS, $py, $w.Lag, $ph)
+    $leftEnd = $pillLag.Right + $w.GapL
+    $ih = [int][Math]::Round(24 * $s)
+    $iy = [int][Math]::Floor(($h - $ih) / 2)
+    $right = $pnlControl.ClientSize.Width - $w.Pad
+    $lblCaptureIcons.Bounds = [System.Drawing.Rectangle]::new($right - $w.Icons, $iy, $w.Icons, $ih)
+    $right = $lblCaptureIcons.Left - $w.GapS
+    $cmbLang.Bounds = [System.Drawing.Rectangle]::new($right - $w.Lang, [int][Math]::Floor(($h - $cmbLang.Height) / 2), $w.Lang, $cmbLang.Height)
+    $right = $cmbLang.Left - $w.GapS
+    $picLevels.Bounds = [System.Drawing.Rectangle]::new($right - $w.Levels, $iy, $w.Levels, $ih)
+    $right = $picLevels.Left - $w.GapS
+    $compact = ($right - $w.SourcesFull -lt $leftEnd)
+    $sw = if ($compact) { $w.SourcesCompact } else { $w.SourcesFull }
+    $lblSources.Compact = $compact
+    $lblSources.Bounds = [System.Drawing.Rectangle]::new($right - $sw, $iy, $sw, $ih)
+    $lblSources.Invalidate()
+}
+
+# Physical widths of the action bar buttons: each split button fits its face and its arrow zone.
+function Get-ActionBarWidths {
+    param([double]$Scale)
+    $s = $Scale
+    $zone = [int][Math]::Round(28 * $s)
+    $w = @{}
+    $w.CopyAi = [int][Math]::Max([Math]::Round(220 * $s), (Get-AppButtonContentWidth $btnCopyAi) + $zone + [Math]::Round(16 * $s))
+    $w.CopyAudio = [int][Math]::Max([Math]::Round(220 * $s), (Get-AppButtonContentWidth $btnCopyAudio) + $zone + [Math]::Round(16 * $s))
+    $w.Snapshot = [int][Math]::Max([Math]::Round(130 * $s), (Get-AppButtonContentWidth $btnSnapshot) + [Math]::Round(32 * $s))
+    $w.Gap = [int][Math]::Round(8 * $s)
+    $w.Pad = [int][Math]::Round(5 * $s)
+    return $w
+}
+
+function Update-ActionBarLayout {
+    if ($null -eq $pnlActions) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $w = Get-ActionBarWidths $s
+    $bh = [int][Math]::Round(46 * $s)
+    $by = [int][Math]::Round(10 * $s)
+    $btnCopyAi.Bounds = [System.Drawing.Rectangle]::new(0, $by, $w.CopyAi, $bh)
+    $btnCopyAudio.Bounds = [System.Drawing.Rectangle]::new($btnCopyAi.Right + $w.Gap, $by, $w.CopyAudio, $bh)
+    $btnSnapshot.Bounds = [System.Drawing.Rectangle]::new($btnCopyAudio.Right + $w.Gap, $by, $w.Snapshot, $bh)
+}
+
+# The Live canvas is at least 616 x 360 logical, and wide enough for the control bar and the
+# action bar (the cards keep v1's 16 px right gap); below that the viewport scrolls.
+function Get-LiveMinWidth {
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $a = Get-ActionBarWidths $s
+    $actions = $a.CopyAi + $a.CopyAudio + $a.Snapshot + (2 * $a.Gap) + $a.Pad
+    $need = [Math]::Max((Get-ControlBarMinWidth), $actions) + [Math]::Round(16 * $s)
+    return [int][Math]::Max([Math]::Round($LiveMinW * $s), $need)
+}
+
+# Places the control bar, the transcript card (filling the rest) and the action bar in the Live
+# canvas, then their contents; the transcript gets its plain place (Update-FeedLayout moves it
+# under a banner or the Tapos na panel).
+function Update-LiveLayout {
+    if ($null -eq $pnlControl -or $null -eq $pnlActions -or $null -eq $cardFeed) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $cw = [Math]::Max(1, $pnlLive.ClientSize.Width - [int][Math]::Round(16 * $s))
+    $ch = $pnlLive.ClientSize.Height
+    $ctrl = [int][Math]::Round($CtrlH * $s)
+    $act = [int][Math]::Round($ActH * $s)
+    $pnlControl.Bounds = [System.Drawing.Rectangle]::new(0, 0, $cw, $ctrl)
+    $pnlActions.Bounds = [System.Drawing.Rectangle]::new(0, [Math]::Max($ctrl, $ch - $act), $cw, $act)
+    $cardFeed.Bounds = [System.Drawing.Rectangle]::new(0, $ctrl, $cw, [Math]::Max(1, $pnlActions.Top - $ctrl))
+    $pad = [int][Math]::Round(20 * $s)
+    $inner = [Math]::Max(1, $cardFeed.ClientSize.Width - [int][Math]::Round(45 * $s))
+    $lblStreamInfo.Bounds = [System.Drawing.Rectangle]::new($pad, [int][Math]::Round(12 * $s), $inner, [int][Math]::Round(20 * $s))
+    $top = [int][Math]::Round($FeedTopY * $s)
+    $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($pad, $top, $inner, [Math]::Max(1, $cardFeed.ClientSize.Height - $top - $pad))
+    Update-ControlBarLayout
+    Update-ActionBarLayout
+}
+
+# The viewport scrolls over the shown tab's canvas plus the side and lower margins.
+function Update-ViewportExtent {
+    if ($null -eq $contentViewport -or $null -eq $pnlLive -or $null -eq $pnlFile) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $margin = [int][Math]::Round($M * $s)
+    $body = if ($script:activeTab -eq 'file') { $pnlFile } else { $pnlLive }
+    $want = [System.Drawing.Size]::new($body.Width + 2 * $margin, $body.Height + $margin)
+    if ($contentViewport.AutoScrollMinSize -ne $want) { $contentViewport.AutoScrollMinSize = $want }
+}
 
 # ==============================================================================
 #  TAB 2 - FILE TRANSCRIBER
@@ -6388,6 +6766,10 @@ $cmbSnapTarget.SelectedIndex = 0
 $secCapture.Controls.Add($cmbSnapTarget)
 $chkScreenRec = New-AppCheck -Text 'I-record din ang screen (.mp4)' -X 20 -Y 120 -Checked ($script:Settings['RecordScreen'] -eq $true)
 $secCapture.Controls.Add($chkScreenRec)
+# The control bar's capture icons follow these two checkboxes.
+$chkSnap.Add_CheckedChanged({ Update-CaptureIcons })
+$chkScreenRec.Add_CheckedChanged({ Update-CaptureIcons })
+Update-CaptureIcons
 
 # ----------------------------------------------------------------- Saving --
 $secSaving = New-SettingsSection -Title 'Saving' -H 122
@@ -6467,6 +6849,50 @@ function Hide-SettingsPanel {
     $pnlSettings.Visible = $false
 }
 
+# One-row header (live v2 5.4): the brand on the left, and $tabStrip, the navy right part, with
+# the tabs, the finished-meetings chip, Connect AI agent and Settings. When the buttons need the
+# room the title gives way to the logo alone; past that the strip scrolls and the header grows by
+# its scroll bar.
+function Update-HeaderLayout {
+    param([double]$Scale)
+    $s = $Scale
+    $clientW = $form.ClientSize.Width
+    $headHeight = [int][Math]::Round($HeadH * $s)
+    $margin = [int][Math]::Round($M * $s)
+    $gap = [int][Math]::Round(8 * $s)
+    $bh = [int][Math]::Round(34 * $s)
+    $by = [int][Math]::Floor(($headHeight - $bh) / 2)
+    $tabStrip.AutoScroll = $true
+    $tabStrip.AutoScrollPosition = [Drawing.Point]::Empty
+    foreach ($b in @($btnTabLive, $btnTabFile, $btnDoneList, $btnConnectAgent, $btnSettings)) { $b.Anchor = 'Top,Left' }
+    $btnTabLive.Bounds = [Drawing.Rectangle]::new(0, $by, (Get-AppButtonFitWidth $btnTabLive 120 $s), $bh)
+    $btnTabFile.Bounds = [Drawing.Rectangle]::new($btnTabLive.Right + $gap, $by, (Get-AppButtonFitWidth $btnTabFile 128 $s), $bh)
+    # The chip sits after the File tab while it shows; sized for a two-digit count so it does not
+    # need a relayout as the count grows.
+    $chipW = Get-AppButtonFitWidth $btnDoneList 120 $s ($btnDoneList.Text -replace '\d+', '99')
+    $btnDoneList.Bounds = [Drawing.Rectangle]::new($btnTabFile.Right + 2 * $gap, $by, $chipW, $bh)
+    $btnDoneList.Visible = [bool]$script:doneListOn
+    $leftEdge = if ($script:doneListOn) { $btnDoneList.Right } else { $btnTabFile.Right }
+    $wAgent = Get-AppButtonFitWidth $btnConnectAgent 150 $s
+    $wSettings = Get-AppButtonFitWidth $btnSettings 104 $s
+    $need = $leftEdge + 3 * $gap + $wAgent + $gap + $wSettings + $margin
+    $title = [Math]::Max([Windows.Forms.TextRenderer]::MeasureText('AI Transcriber Studio', $FontBrand).Width, [Math]::Round(200 * $s))
+    $brandFull = [int]([Math]::Round(76 * $s) + $title + [Math]::Round(24 * $s))
+    $brandW = if ($brandFull + $need -le $clientW) { $brandFull } else { [int][Math]::Round(76 * $s) }
+    $stripW = [Math]::Max(1, $clientW - $brandW)
+    $minX = $leftEdge + 3 * $gap + $wAgent + $gap
+    $padR = if ($minX + $wSettings + $margin -le $stripW) { $margin } else { $gap }   # a tight strip gives up its right margin before it scrolls
+    $settingsX = [int][Math]::Max($minX, $stripW - $padR - $wSettings)
+    $btnSettings.Bounds = [Drawing.Rectangle]::new($settingsX, $by, $wSettings, $bh)
+    $btnConnectAgent.Bounds = [Drawing.Rectangle]::new($settingsX - $gap - $wAgent, $by, $wAgent, $bh)
+    $content = $btnSettings.Right + $padR
+    $bar = if ($content -gt $stripW) { [Windows.Forms.SystemInformation]::HorizontalScrollBarHeight } else { 0 }
+    $header.Bounds = [Drawing.Rectangle]::new(0, 0, $clientW, $headHeight + $bar)
+    $tabStrip.Bounds = [Drawing.Rectangle]::new($brandW, 0, $stripW, $headHeight + $bar)
+    $tabStrip.AutoScrollMinSize = [Drawing.Size]::new($content, 0)
+    $header.Invalidate()
+}
+
 function Update-AppLayout {
     param([Drawing.Rectangle]$WorkingArea = [Windows.Forms.Screen]::FromControl($form).WorkingArea, [switch]$ConstrainWindow)
     if ($script:layoutUpdating -or $form.IsDisposed) { return }
@@ -6482,40 +6908,27 @@ function Update-AppLayout {
             $form.Bounds = [Drawing.Rectangle]::new($x,$y,$w,$h)
         }
         $margin = [int][Math]::Round($M*$scale)
-        $headHeight = [int][Math]::Round($HeadH*$scale)
-        $header.Bounds = [Drawing.Rectangle]::new(0,0,$form.ClientSize.Width,$headHeight)
-        $tabStrip.AutoScroll = $true
-        $btnSettings.Anchor = 'Top,Left'
-        $btnConnectAgent.Anchor = 'Top,Left'
-        $tabStrip.AutoScrollPosition = [Drawing.Point]::Empty
-        $btnTabLive.Bounds = [Drawing.Rectangle]::new($margin,[int](14*$scale),[int](190*$scale),[int](34*$scale))
-        $btnTabFile.Bounds = [Drawing.Rectangle]::new([int](($M+198)*$scale),[int](14*$scale),[int](190*$scale),[int](34*$scale))
-        # The finished-meetings chip sits after the File tab while it shows; the agent and Settings
-        # buttons move right of it, and the strip scrolls when they no longer fit.
-        $chipW = [int]([Windows.Forms.TextRenderer]::MeasureText('Mga natapos na meeting (99)',$btnDoneList.Font).Width+28*$scale)
-        $btnDoneList.Bounds = [Drawing.Rectangle]::new([int]($btnTabFile.Right+16*$scale),[int](14*$scale),$chipW,[int](34*$scale))
-        $btnDoneList.Visible = [bool]$script:doneListOn
-        $leftEdge = if ($script:doneListOn) { $btnDoneList.Right } else { $btnTabFile.Right }
-        $settingsX = [int][Math]::Max($leftEdge+(16+170+8)*$scale,$form.ClientSize.Width-$margin-120*$scale)
-        $btnSettings.Bounds = [Drawing.Rectangle]::new($settingsX,[int](14*$scale),[int](120*$scale),[int](34*$scale))
-        $btnConnectAgent.Bounds = [Drawing.Rectangle]::new([int]($settingsX-(170+8)*$scale),[int](14*$scale),[int](170*$scale),[int](34*$scale))
-        $tabWidth = $btnSettings.Right+$margin
-        $tabHeight = [int]($TabH*$scale)
-        if ($tabWidth -gt $form.ClientSize.Width) { $tabHeight += [Windows.Forms.SystemInformation]::HorizontalScrollBarHeight }
-        $tabStrip.Bounds = [Drawing.Rectangle]::new(0,$headHeight,$form.ClientSize.Width,$tabHeight)
-        $tabStrip.AutoScrollMinSize = [Drawing.Size]::new($tabWidth,0)
-        $top = $headHeight+$tabHeight
+        Update-HeaderLayout -Scale $scale
+        $top = $header.Bottom
         $contentViewport.Bounds = [Drawing.Rectangle]::new(0,$top,$form.ClientSize.Width,[Math]::Max(1,$form.ClientSize.Height-$top))
         $scroll = $contentViewport.AutoScrollPosition
         Reset-FeedGrowth   # Update-FeedLayout below grows the canvas again for a showing panel
+        # Each tab keeps its own minimum canvas: Live 616 x 360 (or the control bar's width),
+        # File v1's 1012 x 858. Below it the viewport scrolls over the shown tab.
+        $liveMinW = Get-LiveMinWidth
+        $liveMinH = [int][Math]::Round($LiveMinH*$scale)
+        $fileMinW = [int][Math]::Round(($FormW-2*$M)*$scale)
+        $fileMinH = [int][Math]::Round($FileMinH*$scale)
         for($pass=0;$pass -lt 2;$pass++) {
-            $width=[int][Math]::Max(($FormW-2*$M)*$scale,$contentViewport.ClientSize.Width-2*$margin)
-            $height=[int][Math]::Max($ContentH*$scale,$contentViewport.ClientSize.Height-$margin)
-            foreach($body in @($pnlLive,$pnlFile)) { $body.Bounds=[Drawing.Rectangle]::new($margin+$scroll.X,$scroll.Y,$width,$height) }
-            $contentViewport.AutoScrollMinSize=[Drawing.Size]::new($width+2*$margin,$height+$margin)
+            $availW = $contentViewport.ClientSize.Width-2*$margin
+            $availH = $contentViewport.ClientSize.Height-$margin
+            $pnlLive.Bounds=[Drawing.Rectangle]::new($margin+$scroll.X,$scroll.Y,[Math]::Max($liveMinW,$availW),[Math]::Max($liveMinH,$availH))
+            $pnlFile.Bounds=[Drawing.Rectangle]::new($margin+$scroll.X,$scroll.Y,[Math]::Max($fileMinW,$availW),[Math]::Max($fileMinH,$availH))
+            Update-ViewportExtent
             $contentViewport.PerformLayout()
         }
         $contentViewport.AutoScrollPosition=[Drawing.Point]::new([Math]::Abs($scroll.X),[Math]::Abs($scroll.Y))
+        Update-LiveLayout
         Update-FeedLayout
         Update-SettingsLayout
         $form.Invalidate($true)
@@ -9381,12 +9794,13 @@ function Set-LiveThreadsSetting {
 # ==============================================================================
 function Show-Tab([string]$Which) {
     $live = ($Which -eq 'live')
+    $script:activeTab = if ($live) { 'live' } else { 'file' }
     $pnlLive.Visible = $live
     $pnlFile.Visible = -not $live
     $btnTabLive.Kind = if ($live) { 'Primary' } else { 'Ghost' }
     $btnTabFile.Kind = if ($live) { 'Ghost' } else { 'Primary' }
     $btnTabLive.Invalidate(); $btnTabFile.Invalidate()
-    try { Update-FeedLayout } catch { }   # the scroll extent follows the shown tab (a grown Live canvas)
+    try { Update-ViewportExtent; Update-FeedLayout } catch { }   # the scroll extent follows the shown tab
     Sync-MicMonitor
 }
 $btnTabLive.Add_Click({ Show-Tab 'live' })
@@ -9461,15 +9875,19 @@ $vuTimer.Add_Tick({
 
         if (-not ($pnlSettings.Visible -or $pnlLive.Visible)) { return }   # the meters live in Settings
 
+        # The control bar's level dots get the same values as the two meters (a peak is taken once).
+        $sysLevel = 0.0; $micLevel = 0.0
         if ($chkSys.Checked -and $null -ne $cmbOutputDev.SelectedItem) {
-            $v = if ($recording) { [AudioEngine.CoreAudio]::TakeSysPeak() }
-                 else { [AudioEngine.CoreAudio]::GetRenderPeak($cmbOutputDev.SelectedItem.Id) }
-            Set-VuLevel -Meter $vuSys -Value $v
+            $sysLevel = if ($recording) { [double][AudioEngine.CoreAudio]::TakeSysPeak() }
+                        else { [double][AudioEngine.CoreAudio]::GetRenderPeak($cmbOutputDev.SelectedItem.Id) }
+            Set-VuLevel -Meter $vuSys -Value $sysLevel
         } else { Set-VuLevel -Meter $vuSys -Value 0 -Muted $true }
 
         if ($chkMic.Checked -and $null -ne $cmbInputDev.SelectedItem) {
-            Set-VuLevel -Meter $vuMic -Value ([AudioEngine.CoreAudio]::TakeMicPeak())
+            $micLevel = [double][AudioEngine.CoreAudio]::TakeMicPeak()
+            Set-VuLevel -Meter $vuMic -Value $micLevel
         } else { Set-VuLevel -Meter $vuMic -Value 0 -Muted $true }
+        Update-LevelDots -Sys $sysLevel -Mic $micLevel
     } catch { }
 })
 
@@ -11659,3 +12077,4 @@ $form.Add_Resize({ Update-AppLayout })
 $form.Dispose()
 foreach ($paintFont in $script:PaintFontCache.Values) { $paintFont.Dispose() }
 $script:PaintFontCache.Clear()
+if ($null -ne $script:measureGraphics) { $script:measureGraphics.Dispose(); $script:measureBitmap.Dispose() }

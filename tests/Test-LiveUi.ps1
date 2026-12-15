@@ -99,7 +99,8 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Invoke-CopyAudio','Invoke-CopyAudioMenuItem','Initialize-SplitButton','Invoke-CopyForAiButton','Wait-CopyAudio','Complete-CopyAudio',
  'ConvertFrom-RangeTime','Get-RangeTimeText','Get-RangeDurationText','Get-RangeLineIndex','Get-RangeTextSample','New-AudioRangeDialog','Update-RangeDialog','Sync-RangeFromHandles','Sync-RangeFromText',
  'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog',
- 'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting')
+ 'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
+ 'Update-LevelDots')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -128,6 +129,7 @@ $btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy audio';$m
 $cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Automatic','4','5','6','7','8','9','10','11','12'))
 $lblEngineLocked=New-Object Windows.Forms.Label;$lblEngineLocked.Visible=$false
 $cmbDefaultLang=New-Object Windows.Forms.ComboBox
+$picLevels=New-Object Windows.Forms.PictureBox   # Task 18 control bar level dots
 function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
 function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle'){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone}}
 $liveEngineTimer=$null
@@ -3243,6 +3245,22 @@ Check 'meters and the mic monitor run while Settings or Live shows' {
  $fn=$functions|Where-Object Name -eq 'Sync-MicMonitor'|Select-Object -First 1
  Require ($fn.Extent.Text.Contains('($pnlSettings.Visible -or $pnlLive.Visible)')) 'Sync-MicMonitor is not gated on Settings or Live'
  Require ($source -match '\$pnlSettings\.Add_VisibleChanged\(\{[^}]*Sync-MicMonitor') 'showing Settings does not start the mic monitor'
+}
+Check 'level dots follow the meters' {
+ $picLevels.Tag=$null
+ Update-LevelDots -Sys 0.5 -Mic 0
+ $t=@($picLevels.Tag)
+ Require ($t.Count -eq 2 -and $t[0] -eq 0.5 -and $t[1] -eq 0) "Tag [$($t -join ',')]"
+ Update-LevelDots -Sys 0 -Mic 0.25
+ $t=@($picLevels.Tag)
+ Require ($t[0] -eq 0 -and $t[1] -eq 0.25) "Tag after the second tick [$($t -join ',')]"
+ # The meter timer gives the dots the very values it gives the two meters (the peaks are taken once).
+ $a=$source.IndexOf('$vuTimer.Add_Tick(');$b=$source.IndexOf('#  LIVE CHUNK TRANSCRIPTION')
+ Require ($a -gt 0 -and $b -gt $a) 'meter timer not found'
+ $tick=$source.Substring($a,$b-$a)
+ Require ($tick -match 'Set-VuLevel -Meter \$vuSys -Value \$sysLevel\b') 'the system meter does not take $sysLevel'
+ Require ($tick -match 'Set-VuLevel -Meter \$vuMic -Value \$micLevel\b') 'the mic meter does not take $micLevel'
+ Require ($tick -match 'Update-LevelDots -Sys \$sysLevel -Mic \$micLevel') 'the meter timer does not feed the level dots'
 }
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
