@@ -91,7 +91,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'New-DoneSession','New-DoneEntry','Get-DoneDefaultName','Get-DoneDefaultFolder','Get-DoneTranscriptPath','Get-DoneFileList','Get-DoneMoveItems',
  'Get-DoneStateText','Get-DoneProgressText','Get-DoneTitleText','Save-DoneEntryFields','Update-DonePanel','Show-DoneEntry','Hide-DonePanel','Set-DonePanel',
  'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
- 'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop')
+ 'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Test-DoneJournalKept','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -2185,6 +2185,49 @@ Check 'save errors leave everything in place and show a plain message' {
  Request-DoneSave $e
  Step-DoneUntil $e
  Require ($e.State -eq 'saved' -and [IO.File]::Exists((Join-Path $folder 'Team.wav'))) "retry [$($e.State)] [$($e.Message)]"
+}
+
+Check 'a failed move that kept its journal cannot be retried and keeps the journal' {
+ # Rename mode writes the journal once, then after each item: CrashAfterStep=3 stops after two
+ # items moved, journal kept - the split set only the next start may finish or roll back.
+ Reset-Done
+ $f=New-DoneFixture 'kept'
+ $job=New-StubJob 'done';$job.Store=$f.Store;$job.FinalTranscript=$f.Txt
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ $journal=Join-Path $folder 'Team.move.json'
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ [AudioEngine.SessionMove]::ForceCrossVolume=$false;[AudioEngine.SessionMove]::CrashAfterStep=3
+ try{
+  Request-DoneSave $e
+  Step-DoneUntil $e
+ }finally{[AudioEngine.SessionMove]::CrashAfterStep=-1}
+ Require ($e.State -eq 'error') "state [$($e.State)] [$($e.Message)]"
+ Require ([IO.File]::Exists($journal)) 'the mover did not keep its journal'
+ Require ($e.Journal -eq $journal) "entry journal [$($e.Journal)]"
+ Require ([IO.File]::Exists((Join-Path $folder 'Team.wav')) -and -not [IO.File]::Exists($f.Master)) 'the WAV did not move before the crash (the set is not split)'
+ Require (-not $e.Message.Contains('Walang nailipat')) "message claims nothing moved [$($e.Message)]"
+ Require ($e.Message.StartsWith('Hindi natapos ang paglipat: ') -and $e.Message.Contains('susunod na pagbukas ng app') -and $e.Message.Contains($folder)) "message [$($e.Message)]"
+ Require ($lblDoneProgress.Text -ceq $e.Message) "panel [$($lblDoneProgress.Text)]"
+ Require (-not $btnDoneSave.Enabled -and -not $btnDoneBrowse.Enabled -and $txtDoneName.ReadOnly) 'I-save dito or the fields are usable while the journal is kept'
+ $x=@((Read-Pending).entries)
+ Require ($x.Count -eq 1 -and $x[0].journal -eq $journal -and $x[0].name -ceq 'Team' -and $x[0].folder -eq $folder) "pending-save.json lost the journal: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
+ # A retry (a click that got through, or a typed new name) changes nothing.
+ $txtDoneName.Text='Other'
+ Request-DoneSave $e
+ for($i=0;$i -lt 3;$i++){Step-DoneSaves}
+ Require ($e.State -eq 'error' -and $e.Journal -eq $journal -and $e.Name -ceq 'Team' -and $e.Folder -eq $folder) "retry changed the entry [$($e.State)] [$($e.Journal)] [$($e.Name)]"
+ Require ($null -eq $script:doneMoving) 'a second move started'
+ Require (@(Get-ChildItem -LiteralPath $folder -Filter '*(2)*').Count -eq 0 -and @(Get-ChildItem -LiteralPath $folder -Filter 'Other*').Count -eq 0) 'a retry moved files under a new name'
+ $x=@((Read-Pending).entries)
+ Require ($x.Count -eq 1 -and $x[0].journal -eq $journal) 'pending-save.json lost the journal after the retry'
+ Require ($script:Settings.LastSaveFolder -eq '') 'LastSaveFolder set by a failed save'
+ Require (Test-DoneJournalKept $e) 'Test-DoneJournalKept is false'
+ # Once the next start has recovered (journal gone), the entry may be saved again.
+ $err='x';Require ([AudioEngine.SessionMove]::Recover($journal,[ref]$err)) "Recover: $err"
+ Require (-not (Test-DoneJournalKept $e)) 'still kept after recovery'
+ Update-DonePanel
+ Require ($btnDoneSave.Enabled -and -not $txtDoneName.ReadOnly) 'Save stays off after the journal is gone'
 }
 
 Check 'Bagong recording never starts capture' {

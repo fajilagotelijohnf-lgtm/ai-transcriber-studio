@@ -9336,10 +9336,20 @@ function Get-DoneProgressText {
     return ([string][char]0x2713 + ' Final transcript handa na')
 }
 
+# A failed move whose journal is still on disk: the set may be split between the folders, and
+# only the next start (Task 14 recovery) may finish or roll it back. Until then the entry keeps
+# its journal, name and folder, and cannot be saved again (a retry would orphan the journal).
+function Test-DoneJournalKept {
+    param($Entry)
+    if ($null -eq $Entry -or [string]$Entry.State -ne 'error' -or -not $Entry.Journal) { return $false }
+    try { return [IO.File]::Exists([string]$Entry.Journal) } catch { return $true }
+}
+
 # Copies the typed name and folder into the entry the panel shows, while they are still editable.
 function Save-DoneEntryFields {
     $e = $script:doneShown
     if ($null -eq $e -or @('idle', 'error') -notcontains [string]$e.State) { return }
+    if (Test-DoneJournalKept $e) { return }
     $e.Name = [string]$txtDoneName.Text
     $e.Folder = [string]$txtDoneFolder.Text
 }
@@ -9353,7 +9363,7 @@ function Update-DonePanel {
     $lblDoneCost.Visible = ([double]$e.Session.CloudSeconds -gt 0)
     $prefix = if ($e.State -eq 'saved') { 'Nailipat: ' } else { 'Ililipat: ' }
     $lblDoneFiles.Text = $prefix + ((Get-DoneFileList $e) -join (' ' + [char]0xB7 + ' '))
-    $locked = @('waiting', 'moving', 'saved') -contains [string]$e.State
+    $locked = (@('waiting', 'moving', 'saved') -contains [string]$e.State) -or (Test-DoneJournalKept $e)
     $txtDoneName.ReadOnly = $locked
     $btnDoneBrowse.Enabled = -not $locked
     $btnDoneSave.Enabled = -not $locked
@@ -9438,6 +9448,7 @@ function Get-DoneErrorText {
         'inuse'    { return ('Ginagamit pa ng ibang app ang ' + $file + '. Isara ito at subukan ulit.' + $tail) }
         'toolong'  { return ('Masyadong mahaba ang pangalan o folder path.' + $tail) }
         'leftover' { return ('Nailipat na, pero naiwan ang lumang kopya ng ' + $file + '.') }
+        'kept'     { return ('Hindi natapos ang paglipat: ' + $Message + ' Tatapusin o ibabalik ito sa susunod na pagbukas ng app; huwag munang galawin ang mga file sa ' + $Folder + '.') }
     }
     return ('Hindi nailipat: ' + $Message + $tail)
 }
@@ -9488,6 +9499,7 @@ function Request-DoneSave {
     if ($null -eq $Entry) { return }
     Save-DoneEntryFields
     if (@('idle', 'error') -notcontains [string]$Entry.State) { return }
+    if (Test-DoneJournalKept $Entry) { return }   # the next start finishes that move first
     $Entry.Name = [AudioEngine.SessionNames]::Sanitize([string]$Entry.Name)
     if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder }
     if ($script:doneShown -eq $Entry) { $txtDoneName.Text = $Entry.Name; $txtDoneFolder.Text = $Entry.Folder }
@@ -9564,8 +9576,12 @@ function Complete-DoneMove {
         Export-AppSettings
     } else {
         Set-DoneError $Entry ([string]$m.ErrorKind) ([string]$m.ErrorPath) ([string]$m.ErrorMessage)
-        # Nothing moved unless the mover kept its journal for the next start.
-        if (-not ($Entry.Journal -and [IO.File]::Exists($Entry.Journal))) { $Entry.Journal = '' }
+        # Nothing moved unless the mover kept its journal for the next start. A kept journal
+        # means the set may be split: say so (not "Walang nailipat"), keep the journal in
+        # pending-save.json, and keep I-save dito off (Test-DoneJournalKept).
+        if ($Entry.Journal -and [IO.File]::Exists($Entry.Journal)) {
+            $Entry.Message = Get-DoneErrorText 'kept' ([string]$m.ErrorPath) ([string]$Entry.Folder) ([string]$m.ErrorMessage)
+        } else { $Entry.Journal = '' }
     }
     Write-PendingSaves
 }
