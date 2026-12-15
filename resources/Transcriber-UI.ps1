@@ -6118,6 +6118,58 @@ function Update-CaptureIcons {
     $tipControlBar.SetToolTip($lblCaptureIcons, ($tips -join ', '))
 }
 
+# --------------------------------------------------------------- banner area --
+# Spec 5.4 banner area under the control bar: two independent rows, both hidden until needed.
+# Update-FeedLayout stacks the visible rows and moves the transcript card down by their height.
+# Row 1, the spec 5.2 warning. Lag mode: text, one optional action button and x. Offer mode
+# (Task 14) adds the second button ($btnBannerAlt). A button with no text is hidden.
+$BannerW = $CardW
+$pnlBanner = New-Object System.Windows.Forms.Panel
+$pnlBanner.Location = [System.Drawing.Point]::new(0, $CtrlH)
+$pnlBanner.Size = [System.Drawing.Size]::new($BannerW, 40)
+$pnlBanner.Anchor = 'Top,Left,Right'
+$pnlBanner.BackColor = $Theme.AmberSoft
+$pnlBanner.Visible = $false
+$pnlLive.Controls.Add($pnlBanner)
+$lblBanner = New-Object System.Windows.Forms.Label
+$lblBanner.Location = [System.Drawing.Point]::new(12, 0)
+$lblBanner.Size = [System.Drawing.Size]::new($BannerW - 340, 40)
+$lblBanner.Anchor = 'Top,Left,Right'
+$lblBanner.TextAlign = 'MiddleLeft'
+$lblBanner.AutoEllipsis = $true
+$lblBanner.Font = $FontUI
+$lblBanner.ForeColor = C 146 64 14
+$lblBanner.BackColor = $Theme.AmberSoft
+$pnlBanner.Controls.Add($lblBanner)
+$btnBannerAlt = New-AppButton -Text '' -X ($BannerW - 320) -Y 6 -W 80 -H 28 -Kind 'Subtle'
+$btnBannerAlt.Anchor = 'Top,Right'
+$btnBannerAlt.Visible = $false
+$pnlBanner.Controls.Add($btnBannerAlt)
+$btnBannerAction = New-AppButton -Text '' -X ($BannerW - 232) -Y 6 -W 184 -H 28 -Kind 'Subtle'
+$btnBannerAction.Anchor = 'Top,Right'
+$btnBannerAction.Visible = $false
+$pnlBanner.Controls.Add($btnBannerAction)
+$btnBannerClose = New-AppButton -Text ([string][char]0xD7) -X ($BannerW - 40) -Y 6 -W 28 -H 28 -Kind 'Ghost'
+$btnBannerClose.Anchor = 'Top,Right'
+$pnlBanner.Controls.Add($btnBannerClose)
+$script:feedBannerOn = $false
+
+# Row 2, the note row: one line for short notes (copies, snapshots, screen recording), written only
+# by Show-Toast and hidden by Hide-Toast after 2.5 s. A note never touches the warning row above it.
+$lblToast = New-Object System.Windows.Forms.Label
+$lblToast.Location = [System.Drawing.Point]::new(0, $CtrlH)
+$lblToast.Size = [System.Drawing.Size]::new($BannerW, 32)
+$lblToast.Anchor = 'Top,Left,Right'
+$lblToast.AutoSize = $false
+$lblToast.AutoEllipsis = $true
+$lblToast.TextAlign = 'MiddleLeft'
+$lblToast.Font = $FontUI
+$lblToast.ForeColor = $Theme.Ink
+$lblToast.BackColor = $Theme.Surface
+$lblToast.Visible = $false
+$pnlLive.Controls.Add($lblToast)
+$script:toastOn = $false
+
 # ---------------------------------------------------------------- transcript --
 $cardFeed = New-Card -X 0 -Y $CtrlH -W $CardW -H ($ContentH - $CtrlH - $ActH) -Title ''
 $cardFeed.Anchor = 'Top,Left,Right,Bottom'
@@ -6152,42 +6204,9 @@ $txtLiveFeed.Font = $FontMono
 $txtLiveFeed.BorderStyle = 'FixedSingle'
 $cardFeed.Controls.Add($txtLiveFeed)
 
-# Spec 5.2 banner above the transcript, hidden until needed. Lag mode: text, one optional action
-# button and x. Offer mode (Task 14) adds the second button ($btnBannerAlt). A button with no text
-# is hidden. Update-FeedLayout places it and moves the transcript down while it shows.
-$pnlBanner = New-Object System.Windows.Forms.Panel
-$pnlBanner.Location = [System.Drawing.Point]::new(20, $FeedTopY)
-$pnlBanner.Size = [System.Drawing.Size]::new($CardW - 45, 40)
-$pnlBanner.Anchor = 'Top,Left,Right'
-$pnlBanner.BackColor = $Theme.AmberSoft
-$pnlBanner.Visible = $false
-$cardFeed.Controls.Add($pnlBanner)
-$lblBanner = New-Object System.Windows.Forms.Label
-$lblBanner.Location = [System.Drawing.Point]::new(12, 0)
-$lblBanner.Size = [System.Drawing.Size]::new($CardW - 45 - 340, 40)
-$lblBanner.Anchor = 'Top,Left,Right'
-$lblBanner.TextAlign = 'MiddleLeft'
-$lblBanner.AutoEllipsis = $true
-$lblBanner.Font = $FontUI
-$lblBanner.ForeColor = C 146 64 14
-$lblBanner.BackColor = $Theme.AmberSoft
-$pnlBanner.Controls.Add($lblBanner)
-$btnBannerAlt = New-AppButton -Text '' -X ($CardW - 45 - 320) -Y 6 -W 80 -H 28 -Kind 'Subtle'
-$btnBannerAlt.Anchor = 'Top,Right'
-$btnBannerAlt.Visible = $false
-$pnlBanner.Controls.Add($btnBannerAlt)
-$btnBannerAction = New-AppButton -Text '' -X ($CardW - 45 - 232) -Y 6 -W 184 -H 28 -Kind 'Subtle'
-$btnBannerAction.Anchor = 'Top,Right'
-$btnBannerAction.Visible = $false
-$pnlBanner.Controls.Add($btnBannerAction)
-$btnBannerClose = New-AppButton -Text ([string][char]0xD7) -X ($CardW - 45 - 40) -Y 6 -W 28 -H 28 -Kind 'Ghost'
-$btnBannerClose.Anchor = 'Top,Right'
-$pnlBanner.Controls.Add($btnBannerClose)
-$script:feedBannerOn = $false
-
 # Spec 5.5 "Tapos na" panel above the transcript, hidden until a Stop (or the chip) shows an
 # entry. One panel serves every entry: Show-DoneEntry fills it, Update-FeedLayout lays it out
-# under the banner (rows from Update-DoneLayout) and shrinks the transcript.
+# under the stream info (rows from Update-DoneLayout) and shrinks the transcript.
 $pnlDone = New-Object System.Windows.Forms.Panel
 $pnlDone.Location = [System.Drawing.Point]::new(20, $FeedTopY)
 $pnlDone.Size = [System.Drawing.Size]::new($CardW - 45, 170)
@@ -6292,8 +6311,9 @@ function Update-DoneLayout {
     return [int]$y
 }
 
-# Undoes what Update-FeedLayout did for the panel: the transcript's top goes back to its plain
-# place (bottom kept, so the anchors never clamp it), then the canvas loses the extra height.
+# Undoes what Update-FeedLayout did: the transcript's top goes back to its plain place, then the
+# card's top goes back under the control bar (bottoms kept, so the anchors never clamp them), then
+# the canvas loses the extra height.
 function Reset-FeedGrowth {
     if ($null -eq $txtLiveFeed) { return }
     $s = [Math]::Max(1.0, [double]$script:UiScale)
@@ -6302,36 +6322,55 @@ function Reset-FeedGrowth {
         $b = $txtLiveFeed.Bottom
         $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $b - $top))
     }
+    if ($null -ne $cardFeed -and $null -ne $pnlControl -and $cardFeed.Top -ne $pnlControl.Bottom) {
+        $b = $cardFeed.Bottom
+        $cardFeed.Bounds = [System.Drawing.Rectangle]::new($cardFeed.Left, $pnlControl.Bottom, $cardFeed.Width, [Math]::Max(1, $b - $pnlControl.Bottom))
+    }
     $grow = [int]$script:feedGrowH
     $script:feedGrowH = 0
     if ($grow -gt 0 -and $null -ne $pnlLive) { $pnlLive.Height = [Math]::Max(1, $pnlLive.Height - $grow) }
 }
 
-# Places the banner, the Tapos na panel and the transcript (called from Update-AppLayout and
-# whenever the banner or the panel shows or hides). They stack top to bottom; the transcript keeps
-# its bottom edge and its top moves below them. Under the panel the transcript keeps at least
-# 120 px: the Live canvas grows (the anchors move the bottom row down) and the viewport scrolls.
+# Places the banner area, the Tapos na panel and the transcript (called from Update-AppLayout and
+# whenever a banner row or the panel shows or hides). In the Live canvas the warning row and the
+# note row stack under the control bar and the transcript card moves down by their height; in the
+# card the panel stacks above the transcript, which keeps its bottom edge. The transcript keeps at
+# least 160 px (120 px under the panel): the Live canvas grows (the anchors move the bottom row
+# down) and the viewport scrolls.
 function Update-FeedLayout {
-    if ($null -eq $pnlBanner -or $null -eq $txtLiveFeed) { return }
+    if ($null -eq $pnlBanner -or $null -eq $txtLiveFeed -or $null -eq $cardFeed -or $null -eq $pnlControl) { return }
     Reset-FeedGrowth
     $s = [Math]::Max(1.0, [double]$script:UiScale)
-    $bottom = $txtLiveFeed.Bottom
-    $top = [int][Math]::Round($FeedTopY * $s)
-    $bannerH = [int][Math]::Round(40 * $s)
     $stackGap = [int][Math]::Round(8 * $s)
-    $pnlBanner.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, $bannerH)
-    if ($script:feedBannerOn) { $top += $bannerH + $stackGap }
+    $bannerH = [int][Math]::Round(40 * $s)
+    $toastH = [Math]::Max([int][Math]::Round(32 * $s), $lblToast.Font.Height + [int][Math]::Round(8 * $s))
+    $y = $pnlControl.Bottom
+    $pnlBanner.Bounds = [System.Drawing.Rectangle]::new($cardFeed.Left, $y, $cardFeed.Width, $bannerH)
+    if ($script:feedBannerOn) { $y += $bannerH + $stackGap }
+    $lblToast.Bounds = [System.Drawing.Rectangle]::new($cardFeed.Left, $y, $cardFeed.Width, $toastH)
+    $lblToast.Padding = [System.Windows.Forms.Padding]::new([int][Math]::Round(12 * $s), 0, [int][Math]::Round(12 * $s), 0)
+    if ($script:toastOn) { $y += $toastH + $stackGap }
+    $areaH = $y - $pnlControl.Bottom
+    $top = [int][Math]::Round($FeedTopY * $s)
+    $minH = [int][Math]::Round(160 * $s)
     if ($null -ne $pnlDone -and $script:donePanelOn) {
         $doneH = Update-DoneLayout -Width $txtLiveFeed.Width -Scale $s
         $pnlDone.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, $doneH)
         $top += $doneH + $stackGap
-        $need = $top + [int][Math]::Round(120 * $s) - $bottom
-        if ($need -gt 0 -and $null -ne $pnlLive) {
-            $pnlLive.Height += $need
-            $script:feedGrowH = $need
-            $bottom = $txtLiveFeed.Bottom   # the anchors moved it down with the canvas
-        }
+        $minH = [int][Math]::Round(120 * $s)
     }
+    # The card loses $areaH at its top and the transcript's bottom follows it up; grow the canvas
+    # first (the card and the transcript get taller), so no shrink ever clamps them.
+    $need = $areaH + $top + $minH - $txtLiveFeed.Bottom
+    if ($need -gt 0 -and $null -ne $pnlLive) {
+        $pnlLive.Height += $need
+        $script:feedGrowH = $need
+    }
+    if ($areaH -gt 0) {
+        $b = $cardFeed.Bottom
+        $cardFeed.Bounds = [System.Drawing.Rectangle]::new($cardFeed.Left, $y, $cardFeed.Width, [Math]::Max(1, $b - $y))
+    }
+    $bottom = $txtLiveFeed.Bottom   # the anchors moved it with the canvas and the card
     $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $bottom - $top))
     Update-ViewportExtent   # a grown Live canvas stays reachable
     $pad = [int][Math]::Round(8 * $s)
@@ -6383,8 +6422,8 @@ $btnCopyAi = New-AppButton -Text $copyBtnText -X 0 -Y 10 -W 240 -H 46 -Kind 'Pri
 $btnCopyAi.SplitArrow = $true
 $pnlActions.Controls.Add($btnCopyAi)
 
-# Spec 5.6 A: a split button. The face stays 'Copy audio' (the menu check shows the remembered
-# choice) until Task 19 gives the face the longer Get-CopyAudioButtonText text.
+# Spec 5.6 A: a split button. Its face shows the remembered choice ('Copy audio (5 min)'); that
+# text comes from Get-CopyAudioButtonText after STATE, so the shell starts with 'Copy audio'.
 $btnCopyAudio = New-AppButton -Text 'Copy audio' -X 248 -Y 10 -W 240 -H 46 -Kind 'Subtle' -Radius 10
 $btnCopyAudio.SplitArrow = $true
 $pnlActions.Controls.Add($btnCopyAudio)
@@ -6482,7 +6521,10 @@ function Get-ActionBarWidths {
     $zone = [int][Math]::Round(28 * $s)
     $w = @{}
     $w.CopyAi = [int][Math]::Max([Math]::Round(220 * $s), (Get-AppButtonContentWidth $btnCopyAi) + $zone + [Math]::Round(16 * $s))
-    $w.CopyAudio = [int][Math]::Max([Math]::Round(220 * $s), (Get-AppButtonContentWidth $btnCopyAudio) + $zone + [Math]::Round(16 * $s))
+    # Sized for the longest face, so a quick-menu pick never needs a relayout.
+    $face = 0
+    foreach ($t in @([string]$btnCopyAudio.Text, 'Copy audio (whole meeting)', 'Copy audio (30 min)')) { $face = [Math]::Max($face, (Get-AppButtonContentWidth $btnCopyAudio $t)) }
+    $w.CopyAudio = [int][Math]::Max([Math]::Round(220 * $s), $face + $zone + [Math]::Round(16 * $s))
     $w.Snapshot = [int][Math]::Max([Math]::Round(130 * $s), (Get-AppButtonContentWidth $btnSnapshot) + [Math]::Round(32 * $s))
     $w.Gap = [int][Math]::Round(8 * $s)
     $w.Pad = [int][Math]::Round(5 * $s)
@@ -7869,36 +7911,35 @@ function Get-CopyButtonText {
     return 'Copy for AI (' + $r + ')'   # the arrow is drawn by the button itself
 }
 
-# Borderless label over the feed card for 2.5 s.
+# Spec 5.4: a short note on the banner area's note row for 2.5 s (a new note restarts the time).
+# It writes only $lblToast, so it never covers the transcript or wipes the delay warning above it.
 function Show-Toast {
     param([string]$Text)
-    if ([string]::IsNullOrEmpty($Text) -or $null -eq $cardFeed) { return }
-    if ($null -eq $script:toastLabel) {
-        $l = New-Object System.Windows.Forms.Label
-        $l.AutoSize = $false
-        $l.TextAlign = 'MiddleCenter'
-        $l.BackColor = $Theme.Navy
-        $l.ForeColor = [System.Drawing.Color]::White
-        $l.Font = $FontUISemi
-        $l.Visible = $false
-        $cardFeed.Controls.Add($l)
-        $script:toastLabel = $l
+    if ([string]::IsNullOrEmpty($Text) -or $null -eq $lblToast) { return }
+    if ($null -eq $script:toastTimer) {
         $t = New-Object System.Windows.Forms.Timer
         $t.Interval = 2500
-        $t.Add_Tick({ $script:toastTimer.Stop(); $script:toastLabel.Visible = $false })
+        $t.Add_Tick({ Hide-Toast })
         $script:toastTimer = $t
     }
-    $l = $script:toastLabel
-    $l.Text = $Text
-    $size = [System.Windows.Forms.TextRenderer]::MeasureText($Text, $l.Font)
-    $w = [Math]::Min([int]($cardFeed.ClientSize.Width - 40), [int]($size.Width + 40))
-    $h = [int]($size.Height + 16)
-    $l.Size = [System.Drawing.Size]::new($w, $h)
-    $y = if ($null -ne $txtLiveFeed) { [int]($txtLiveFeed.Bottom - $h - 10) } else { 10 }
-    $l.Location = [System.Drawing.Point]::new([int](($cardFeed.ClientSize.Width - $w) / 2), $y)
-    $l.Visible = $true
-    $l.BringToFront()
+    $lblToast.Text = $Text
+    $lblToast.Visible = $true
+    if (-not $script:toastOn) {
+        $script:toastOn = $true
+        Update-FeedLayout
+    }
     $script:toastTimer.Stop(); $script:toastTimer.Start()
+}
+
+# The note timer's tick: hides only the note row.
+function Hide-Toast {
+    if ($null -ne $script:toastTimer) { $script:toastTimer.Stop() }
+    if ($null -eq $lblToast) { return }
+    $lblToast.Visible = $false
+    if ($script:toastOn) {
+        $script:toastOn = $false
+        Update-FeedLayout
+    }
 }
 
 function Test-ClipboardBusy {
@@ -7962,10 +8003,11 @@ function Get-CopyAudioMinutes {
     return 5
 }
 
-# The face text for the remembered choice. Task 19 puts it on $btnCopyAudio (after STATE).
+# The face text for the remembered choice (spec 5.6 A); set on $btnCopyAudio after STATE and by
+# Set-CopyAudioMinutes.
 function Get-CopyAudioButtonText {
     param([int]$Minutes)
-    if ($Minutes -le 0) { return 'Copy audio (buong meeting)' }
+    if ($Minutes -le 0) { return 'Copy audio (whole meeting)' }
     return 'Copy audio ({0} min)' -f $Minutes
 }
 
@@ -8071,13 +8113,14 @@ function Copy-LiveAudio {
     return Wait-CopyAudio
 }
 
-# Saves the quick choice at once and moves the menu check mark to it. CopyMinutes (Copy for AI)
-# is its own setting and stays as it is.
+# Saves the quick choice at once and moves the menu check mark and the button face to it.
+# CopyMinutes (Copy for AI) is its own setting and stays as it is.
 function Set-CopyAudioMinutes {
     param([int]$Minutes)
     if (@(0, 1, 5, 10, 30) -notcontains $Minutes) { $Minutes = 5 }
     $script:Settings.CopyAudioMinutes = $Minutes
     if ($null -ne $mnuCopyAudio) { foreach ($mi in $mnuCopyAudio.Items) { $mi.Checked = ([int]$mi.Tag -eq $Minutes) } }
+    if ($null -ne $btnCopyAudio) { $btnCopyAudio.Text = Get-CopyAudioButtonText $Minutes; $btnCopyAudio.Invalidate() }
     Export-AppSettings
 }
 
@@ -10054,6 +10097,7 @@ foreach ($mi in $mnuCopyAi.Items) {
 }
 Initialize-SplitButton -Button $btnCopyAudio -OnClick 'Invoke-CopyAudio'
 Initialize-CopyAudioMenu $mnuCopyAudio
+$btnCopyAudio.Text = Get-CopyAudioButtonText (Get-CopyAudioMinutes)   # spec 5.6 A: the face shows the remembered choice
 # Spec 5.6: the clip is written on a worker thread; this UI timer polls it and sets the clipboard.
 $script:copyAudioJob = $null
 $copyAudioTimer = New-Object System.Windows.Forms.Timer

@@ -30,6 +30,11 @@ $showTab = $sourceAst.FindAll({ param($n) $n -is [Management.Automation.Language
 if ($null -eq $showTab) { throw 'Cannot find Show-Tab' }
 . ([scriptblock]::Create($showTab.Extent.Text))
 function Sync-MicMonitor { }   # no audio devices here
+# Show-Toast and Hide-Toast live after STATE too; the banner area checks call them.
+foreach ($fnName in @('Show-Toast','Hide-Toast')) {
+    $fnAst = $sourceAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
+    if ($null -ne $fnAst) { . ([scriptblock]::Create($fnAst.Extent.Text)) }
+}
 
 $probe = New-Object Windows.Forms.Form
 $graphics = $probe.CreateGraphics()
@@ -198,7 +203,8 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 Check-Layout ($sizeLabel + ' transcript fills the rest') {
                     Require-Layout ($pnlLive.Parent -eq $contentViewport) 'Live canvas must be in the scroll viewport'
                     foreach ($c in @($pnlControl,$cardFeed,$pnlActions)) { Require-Layout ($c.Parent -eq $pnlLive) 'Live canvas part is not in the canvas' }
-                    Require-Layout (-not $script:donePanelOn -and -not $script:feedBannerOn) 'Panel or banner unexpectedly shown'
+                    Require-Layout (-not $script:donePanelOn -and -not $script:feedBannerOn -and -not $script:toastOn) 'Panel, banner or note unexpectedly shown'
+                    Require-Layout ($cardFeed.Top -eq $pnlControl.Bottom) ('Transcript card does not start under the control bar: ' + $cardFeed.Bounds + ' vs ' + $pnlControl.Bounds)
                     Require-Layout ($cardFeed.Top -ge $pnlControl.Bottom) ('Transcript card overlaps the control bar: ' + $cardFeed.Bounds + ' vs ' + $pnlControl.Bounds)
                     Require-Layout ($cardFeed.Bottom -le $pnlActions.Top) ('Transcript card overlaps the action bar: ' + $cardFeed.Bounds + ' vs ' + $pnlActions.Bounds)
                     Require-Layout ($pnlActions.Bottom -le $pnlLive.ClientSize.Height) ('Action bar extends outside the canvas: ' + $pnlActions.Bounds)
@@ -229,18 +235,35 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($lbl, $btnCopyAi.Font).Width
                         Require-Layout ($tw -le $zone.Left - [Math]::Floor(8 * $scale)) ('Label overlaps the arrow zone: ' + $lbl)
                     }
-                    # Task 15: Copy audio is a split button too; its face stays 'Copy audio' until Task 19.
+                    # Task 15: Copy audio is a split button too (its face is checked in 'Copy audio face fits').
                     Require-Layout ($btnCopyAudio.SplitArrow -and $btnCopyAudio.ContextMenuStrip -eq $mnuCopyAudio) 'Copy audio is not a split button with its quick menu'
                     $zoneA = Get-SplitArrowZone $btnCopyAudio.Width $btnCopyAudio.Height
                     $glyphA = Get-SplitArrowGlyphBounds $btnCopyAudio.Width $btnCopyAudio.Height $btnCopyAudio.Font
                     Require-Layout ($zoneA.Contains($glyphA)) 'Copy audio arrow glyph is outside its hit zone'
-                    $tw = [Windows.Forms.TextRenderer]::MeasureText($btnCopyAudio.Text, $btnCopyAudio.Font).Width
-                    Require-Layout ($btnCopyAudio.Text -eq 'Copy audio' -and $tw -le $zoneA.Left - [Math]::Floor(8 * $scale)) ('Copy audio label overlaps its arrow zone: ' + $tw + ' in ' + $zoneA.Left)
-                    $tw = [Windows.Forms.TextRenderer]::MeasureText('Copy audio (30 min)', $btnCopyAudio.Font).Width
-                    Require-Layout ($tw -le $zoneA.Left - [Math]::Floor(8 * $scale)) ('A remembered Copy audio face would overlap its arrow zone: ' + $tw + ' in ' + $zoneA.Left)
                     Require-Layout ($btnSnapshot.Icon -eq [string][char]0xE722) 'Snapshot has no camera icon'
                     $tw = Get-AppButtonContentWidth $btnSnapshot
                     Require-Layout ($tw -le $btnSnapshot.Width - [Math]::Floor(16 * $scale)) ('Snapshot label does not fit: ' + $tw + ' in ' + $btnSnapshot.Width)
+                }
+                Check-Layout ($sizeLabel + ' Copy audio face fits') {
+                    # Task 19: the face follows the remembered choice. The button is sized for the longest
+                    # face, so a menu pick needs no relayout; a relayout with that face keeps it fitting.
+                    $oldFace = $btnCopyAudio.Text
+                    $faces = @('Copy audio (whole meeting)','Copy audio (30 min)','Copy audio (10 min)','Copy audio (5 min)','Copy audio (1 min)')
+                    $assertFace = {
+                        $zoneA = Get-SplitArrowZone $btnCopyAudio.Width $btnCopyAudio.Height
+                        foreach ($face in $faces) {
+                            $tw = Get-AppButtonContentWidth $btnCopyAudio $face
+                            Require-Layout ($tw -le $zoneA.Left - [Math]::Floor(8 * $scale)) ('Copy audio face overlaps its arrow zone: ' + $face + ' ' + $tw + ' in ' + $zoneA.Left)
+                        }
+                        Require-Layout ($btnCopyAudio.Right -le $btnSnapshot.Left -and $btnSnapshot.Right -le $pnlActions.ClientSize.Width) ('Action bar does not fit the Copy audio face: ' + $btnCopyAudio.Bounds + ' / ' + $btnSnapshot.Bounds + ' in ' + $pnlActions.ClientSize)
+                    }
+                    try {
+                        $btnCopyAudio.Text = 'Copy audio (whole meeting)'
+                        & $assertFace
+                        Update-AppLayout -WorkingArea $area
+                        Require-Layout ($btnCopyAudio.Text -eq 'Copy audio (whole meeting)') 'The relayout changed the face'
+                        & $assertFace
+                    } finally { $btnCopyAudio.Text = $oldFace; Update-AppLayout -WorkingArea $area }
                 }
                 Check-Layout ($sizeLabel + ' settings panel fits and every section is reachable') {
                     $sections = @($secAudio,$secEngine,$secFinal,$secLang,$secCapture,$secSaving,$secModels)
@@ -272,8 +295,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($cmbSnapTarget.Width -ge [Math]::Floor(240 * $scale)) ('Snapshot target too narrow: ' + $cmbSnapTarget.Width)
                     } finally { $pnlSettings.Visible = $false }
                 }
-                Check-Layout ($sizeLabel + ' stream info and banner fit the feed card') {
-                    $gap = [Math]::Floor(8 * $scale)
+                Check-Layout ($sizeLabel + ' stream info fits the feed card') {
                     # Task 18: the pills moved to the control bar ('control bar fits without overlap');
                     # the stream info is a one-line caption at the top of the transcript card.
                     Require-Layout ($lblStreamInfo.Parent -eq $cardFeed) 'Stream info is not in the feed card'
@@ -281,16 +303,35 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($lblStreamInfo.Bottom -le $txtLiveFeed.Top -and -not $lblStreamInfo.Bounds.IntersectsWith($txtLiveFeed.Bounds)) ('Stream info overlaps the transcript: ' + $lblStreamInfo.Bounds + ' vs ' + $txtLiveFeed.Bounds)
                     Require-Layout ($lblStreamInfo.Width -ge [Math]::Floor(240 * $scale)) ('Stream info too narrow: ' + $lblStreamInfo.Width)
                     Require-Layout ($lblStreamInfo.Height -ge $lblStreamInfo.Font.Height) ('Stream info is not one full line: ' + $lblStreamInfo.Height)
-                    $oldTop = $txtLiveFeed.Top; $oldBottom = $txtLiveFeed.Bottom
-                    $btnBannerAction.Text = 'Lumipat sa Small ngayon'; $btnBannerAlt.Text = 'Hindi'
-                    Set-FeedBanner $true
+                }
+                Check-Layout ($sizeLabel + ' banner area sits between the control bar and the transcript') {
+                    # Task 19 (replaces the banner part of Task 7's check): the warning row and the note
+                    # row sit in the Live canvas under the control bar; the transcript card moves down by
+                    # their height and the transcript keeps its 160 px (the canvas grows and scrolls).
+                    $gap = [Math]::Floor(8 * $scale)
+                    $oldCard = $cardFeed.Bounds; $oldFeed = $txtLiveFeed.Bounds; $oldCanvas = $pnlLive.Height; $oldActions = $pnlActions.Bounds
+                    $assertArea = {
+                        param([object[]]$Rows)
+                        $stack = @($pnlControl) + $Rows + @($cardFeed, $pnlActions)
+                        foreach ($c in $stack) {
+                            Require-Layout ($c.Parent -eq $pnlLive) ('Banner area part is not in the Live canvas: ' + $c.Name + ' ' + $c.Bounds)
+                            Require-Layout ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $pnlLive.ClientSize.Width -and $c.Bottom -le $pnlLive.ClientSize.Height) ('Banner area part is outside the Live canvas: ' + $c.Bounds + ' in ' + $pnlLive.ClientSize)
+                        }
+                        for ($i = 1; $i -lt $stack.Count; $i++) {
+                            Require-Layout ($stack[$i - 1].Bottom -le $stack[$i].Top) ('Banner area rows are out of order or overlap: ' + $stack[$i - 1].Bounds + ' / ' + $stack[$i].Bounds)
+                        }
+                        for ($i = 0; $i -lt $stack.Count; $i++) { for ($j = $i + 1; $j -lt $stack.Count; $j++) {
+                            Require-Layout (-not $stack[$i].Bounds.IntersectsWith($stack[$j].Bounds)) ('Banner area parts overlap: ' + $stack[$i].Bounds + ' / ' + $stack[$j].Bounds)
+                        } }
+                        Require-Layout ($txtLiveFeed.Parent -eq $cardFeed -and $txtLiveFeed.Bottom -le $cardFeed.ClientSize.Height) ('Transcript is clipped by its card: ' + $txtLiveFeed.Bounds + ' in ' + $cardFeed.ClientSize)
+                        Require-Layout ($txtLiveFeed.Height -ge [Math]::Floor(160 * $scale)) ('Transcript collapsed under the banner area: ' + $txtLiveFeed.Bounds)
+                        Require-Layout ($contentViewport.AutoScrollMinSize.Height -ge $pnlLive.Height + [Math]::Floor(20 * $scale)) 'The Live canvas is not reachable with a lower margin under the banner area'
+                    }
+                    $btnBannerAction.Text = 'Switch to Small now'; $btnBannerAlt.Text = 'No'
                     try {
-                        Require-Layout ($pnlBanner.Parent -eq $cardFeed) 'Banner is not in the feed card'
-                        Require-Layout ($pnlBanner.Left -ge 0 -and $pnlBanner.Right -le $cardFeed.ClientSize.Width -and $pnlBanner.Bottom -le $cardFeed.ClientSize.Height) ('Banner is outside the feed card: ' + $pnlBanner.Bounds)
-                        Require-Layout ($pnlBanner.Top -ge $lblStreamInfo.Bottom) 'Banner overlaps the stream info'
-                        Require-Layout ($pnlBanner.Bottom -le $txtLiveFeed.Top) ('Banner overlaps the transcript: ' + $pnlBanner.Bounds + ' vs ' + $txtLiveFeed.Bounds)
-                        Require-Layout ($txtLiveFeed.Top -ge $oldTop + $pnlBanner.Height) 'Transcript did not move down by the banner height'
-                        Require-Layout ($txtLiveFeed.Bottom -eq $oldBottom) 'Transcript bottom moved with the banner'
+                        Set-FeedBanner $true
+                        Show-Toast ('Writing the audio' + [char]0x2026 + ' 40%')
+                        & $assertArea -Rows @($pnlBanner, $lblToast)
                         $inner = @($lblBanner,$btnBannerAlt,$btnBannerAction,$btnBannerClose)
                         foreach ($c in $inner) {
                             Require-Layout ($c.Parent -eq $pnlBanner) 'Banner control is not in the banner'
@@ -304,8 +345,24 @@ foreach ($targetDpi in @(96,120,144,192)) {
                             Require-Layout ($tw -le $b.Width - $gap) ('Banner button label does not fit: ' + $b.Text + ' ' + $tw + ' in ' + $b.Width)
                         }
                         Require-Layout ($lblBanner.Width -ge [Math]::Floor(240 * $scale)) ('Banner text area too narrow: ' + $lblBanner.Width)
-                    } finally { Set-FeedBanner $false }
-                    Require-Layout ($txtLiveFeed.Top -eq $oldTop -and $txtLiveFeed.Bottom -eq $oldBottom) ('Transcript did not move back: ' + $txtLiveFeed.Bounds)
+                        $lineH = [Math]::Max([Math]::Round(32 * $scale), $lblToast.Font.Height + [Math]::Round(8 * $scale))
+                        Require-Layout ($lblToast.AutoEllipsis -and $lblToast.Height -ge $lblToast.Font.Height -and $lblToast.Height -le $lineH) ('Note row is not one line: ' + $lblToast.Bounds)
+                        Require-Layout ($lblToast.Width -ge [Math]::Floor(240 * $scale)) ('Note row too narrow: ' + $lblToast.Width)
+                        Set-FeedBanner $false
+                        & $assertArea -Rows @($lblToast)
+                    } finally { Hide-Toast; Set-FeedBanner $false }
+                    Require-Layout ($cardFeed.Top -eq $pnlControl.Bottom -and $cardFeed.Bounds -eq $oldCard) ('Transcript card did not move back: ' + $cardFeed.Bounds + ' vs ' + $oldCard)
+                    Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed) ('Transcript did not move back: ' + $txtLiveFeed.Bounds + ' vs ' + $oldFeed)
+                    Require-Layout ($pnlLive.Height -eq $oldCanvas -and $pnlActions.Bounds -eq $oldActions) ('Canvas did not shrink back: ' + $pnlLive.Height + ' vs ' + $oldCanvas)
+                }
+                Check-Layout ($sizeLabel + ' toast never covers the transcript') {
+                    try {
+                        Show-Toast 'x'
+                        Require-Layout ($lblToast.Parent -eq $pnlLive) 'Note row is not in the Live canvas'
+                        $feed = [Drawing.Rectangle]::new($cardFeed.Left + $txtLiveFeed.Left, $cardFeed.Top + $txtLiveFeed.Top, $txtLiveFeed.Width, $txtLiveFeed.Height)
+                        Require-Layout (-not $lblToast.Bounds.IntersectsWith($feed)) ('Note covers the transcript: ' + $lblToast.Bounds + ' vs ' + $feed)
+                        Require-Layout (-not $lblToast.Bounds.IntersectsWith($cardFeed.Bounds)) ('Note covers the transcript card: ' + $lblToast.Bounds + ' vs ' + $cardFeed.Bounds)
+                    } finally { Hide-Toast }
                 }
                 Check-Layout ($sizeLabel + ' Tapos na panel fits') {
                     $gap = [Math]::Floor(8 * $scale)
@@ -351,13 +408,15 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Set-DonePanel $true
                     try {
                         & $assertPanel
-                        # With the lag banner too: banner, panel and transcript stack top to bottom.
-                        $btnBannerAction.Text = 'Lumipat sa Small ngayon'; $btnBannerAlt.Text = ''
+                        # With the lag banner too (Task 19): the banner sits in the Live canvas between the
+                        # control bar and the transcript card; inside the card the panel sits above the transcript.
+                        $btnBannerAction.Text = 'Switch to Small now'; $btnBannerAlt.Text = ''
                         Set-FeedBanner $true
                         try {
                             & $assertPanel
-                            Require-Layout ($pnlBanner.Top -ge $lblStreamInfo.Bottom) 'Banner overlaps the stream info under the panel'
-                            Require-Layout ($pnlBanner.Bottom + $gap -le $pnlDone.Top) ('Banner overlaps the panel: ' + $pnlBanner.Bounds + ' vs ' + $pnlDone.Bounds)
+                            Require-Layout ($pnlBanner.Parent -eq $pnlLive) 'Banner is not in the Live canvas under the panel'
+                            Require-Layout ($pnlControl.Bottom -le $pnlBanner.Top -and $pnlBanner.Bottom -le $cardFeed.Top) ('Banner is not between the control bar and the transcript card: ' + $pnlBanner.Bounds + ' vs ' + $pnlControl.Bounds + ' / ' + $cardFeed.Bounds)
+                            Require-Layout ($lblStreamInfo.Bottom -le $pnlDone.Top -and $pnlDone.Bottom + $gap -le $txtLiveFeed.Top) ('Panel does not stack between the stream info and the transcript: ' + $pnlDone.Bounds + ' vs ' + $txtLiveFeed.Bounds)
                         } finally { Set-FeedBanner $false }
                         & $assertPanel
                     } finally { Set-DonePanel $false }

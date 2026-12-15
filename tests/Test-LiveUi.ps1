@@ -81,7 +81,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Hide-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
  'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
  'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
@@ -125,6 +125,7 @@ $lblBanner=New-Object Windows.Forms.Label;$pnlBanner.Controls.Add($lblBanner)
 $btnBannerAction=New-Object Windows.Forms.Button;$btnBannerAlt=New-Object Windows.Forms.Button;$btnBannerClose=New-Object Windows.Forms.Button
 foreach($b in @($btnBannerAction,$btnBannerAlt,$btnBannerClose)){$pnlBanner.Controls.Add($b)}
 $btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy audio';$mnuCopyAudio=New-Object Windows.Forms.ContextMenuStrip   # Task 15 split button
+$lblToast=New-Object Windows.Forms.Label;$lblToast.Visible=$false   # Task 19 note row of the banner area
 # Task 17 Settings panel stand-ins. Parentless, so Enabled and Visible read back what was set.
 $cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Automatic','4','5','6','7','8','9','10','11','12'))
 $lblEngineLocked=New-Object Windows.Forms.Label;$lblEngineLocked.Visible=$false
@@ -1535,17 +1536,36 @@ Check 'quick menu offers 1/5/10/30/whole/range and remembers the choice' {
   $ten.PerformClick()
   Require ($script:Settings.CopyAudioMinutes -eq 10) "CopyAudioMinutes [$($script:Settings.CopyAudioMinutes)]"
   Require ((@($mnuCopyAudio.Items|Where-Object{$_.Checked}|ForEach-Object{[int]$_.Tag}) -join ',') -eq '10') 'only the Tag-10 item is checked'
-  Require ($btnCopyAudio.Text -eq 'Copy audio') "face [$($btnCopyAudio.Text)]"
+  Require ($btnCopyAudio.Text -eq 'Copy audio (10 min)') "face [$($btnCopyAudio.Text)]"
   Require ($script:Settings.CopyMinutes -eq 15) 'Copy for AI range changed'
   Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).CopyAudioMinutes -eq 10) 'CopyAudioMinutes not exported'
   @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq -1})[0].PerformClick()
   Require ($script:Settings.CopyAudioMinutes -eq 10) 'Pumili ng oras changed the remembered choice'
+  Require ($btnCopyAudio.Text -eq 'Copy audio (10 min)') "the range item changed the face [$($btnCopyAudio.Text)]"
   Require ((Get-CopyAudioButtonText 10) -eq 'Copy audio (10 min)') "text10 [$(Get-CopyAudioButtonText 10)]"
-  Require ((Get-CopyAudioButtonText 0) -eq 'Copy audio (buong meeting)') "text0 [$(Get-CopyAudioButtonText 0)]"
+  Require ((Get-CopyAudioButtonText 0) -eq 'Copy audio (whole meeting)') "text0 [$(Get-CopyAudioButtonText 0)]"
   foreach($v in @(@(0,0),@(1,1),@(5,5),@(10,10),@(30,30),@(15,5),@(2,5),@(200,5))){$script:Settings.CopyAudioMinutes=$v[0];Require ((Get-CopyAudioMinutes) -eq $v[1]) "CopyAudioMinutes $($v[0]) reads as $(Get-CopyAudioMinutes)"}
   $script:Settings.Remove('CopyAudioMinutes');Require ((Get-CopyAudioMinutes) -eq 5) 'a missing CopyAudioMinutes is not 5'
   Require ($source -match '(?m)^\s+CopyAudioMinutes = 5\b') 'CopyAudioMinutes default missing'
- }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings}
+ }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$btnCopyAudio.Text='Copy audio'}
+}
+Check 'Copy audio face remembers the choice' {
+ $savedSettings=$script:Settings;$savedMenu=$script:mnuCopyAudio
+ $script:Settings=@{CopyMinutes=15;CopyAudioMinutes=5}
+ $script:liveSessionDir=''   # the copy a pick starts answers at once
+ try{
+  $script:mnuCopyAudio=New-CopyAudioMenu
+  Initialize-CopyAudioMenu $mnuCopyAudio
+  @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq 10})[0].PerformClick()
+  Require ($btnCopyAudio.Text -eq 'Copy audio (10 min)') "face after the 10 item [$($btnCopyAudio.Text)]"
+  @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq 0})[0].PerformClick()
+  Require ($btnCopyAudio.Text -eq 'Copy audio (whole meeting)') "face after the whole-meeting item [$($btnCopyAudio.Text)]"
+  Require ($script:Settings.CopyAudioMinutes -eq 0) "CopyAudioMinutes [$($script:Settings.CopyAudioMinutes)]"
+  # At startup (after STATE) the face shows the remembered choice too.
+  $st=$source.IndexOf('#  STATE')
+  $m=[regex]::Match($source,'(?m)^\$btnCopyAudio\.Text = Get-CopyAudioButtonText \(Get-CopyAudioMinutes\)')
+  Require ($st -gt 0 -and $m.Success -and $m.Index -gt $st) 'the startup face is not set from the remembered choice after STATE'
+ }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$btnCopyAudio.Text='Copy audio'}
 }
 Check 'copy audio while recording reads ring and WAV during capture' {
  $dir=Join-Path $fixture 'copy-rec';[void][IO.Directory]::CreateDirectory($dir)
@@ -2106,6 +2126,30 @@ Check 'banner shows after 20 s and logs a note' {
   Require (@($csv|Where-Object{$_.EndsWith(',warning hidden')}).Count -eq 1) ('hidden notes: '+($csv -join ' | '))
   Require (@($csv|Where-Object{$_.EndsWith(',warning dismissed')}).Count -eq 1) ('dismissed notes: '+($csv -join ' | '))
  }finally{$srv.Dispose();Reset-Banner}
+}
+Check 'a note never hides the delay warning' {
+ try{
+  Reset-Banner
+  for($ms=0;$ms -le 20000;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require ($pnlBanner.Visible -and $script:bannerMode -eq 'lag') "the warning did not show: mode [$($script:bannerMode)]"
+  $warn=$lblBanner.Text
+  Require ($warn) 'the warning has no text'
+  $note='Writing the audio'+[char]0x2026+' 40%'
+  Show-Toast $note
+  Require ($lblToast.Text -ceq $note -and $lblToast.Visible) "note [$($lblToast.Text)] visible [$($lblToast.Visible)]"
+  Require ($lblBanner.Text -ceq $warn -and $pnlBanner.Visible) "the note changed the warning [$($lblBanner.Text)]"
+  Require ($script:toastTimer.Interval -eq 2500 -and $script:toastTimer.Enabled) 'the 2.5 s timer is not running'
+  Hide-Toast   # the 2.5 s tick
+  Require (-not $lblToast.Visible) 'the note did not hide'
+  Require ($pnlBanner.Visible -and $lblBanner.Text -ceq $warn) "hiding the note touched the warning [$($lblBanner.Text)] visible [$($pnlBanner.Visible)]"
+  Require (-not $script:toastTimer.Enabled) 'the timer still runs after the note hid'
+  # The timer's tick is Hide-Toast, and neither function touches the warning row.
+  Require ($source -match '\.Add_Tick\(\{\s*Hide-Toast\s*\}\)') 'the toast timer does not tick Hide-Toast'
+  foreach($n in @('Show-Toast','Hide-Toast')){
+   $fn=$functions|Where-Object Name -eq $n|Select-Object -First 1
+   Require ($fn -and $fn.Body.Extent.Text -notmatch 'Banner') "$n touches the banner"
+  }
+ }finally{Hide-Toast;Reset-Banner}
 }
 Check 'lag pill shows only while recording and the feed drives the warning' {
  $srv=New-Object FakeWhisperServer
