@@ -7,6 +7,7 @@
   "model": "small",
   "engine": "whisper-server",
   "delaySeconds": 1.8,
+  "lagSeconds": 0.9,
   "partial": "so ang tanong ko lang is kung",
   "latestSnapshot": "C:\\Users\\demo\\Documents\\Recording_2026-12-11_14-21-00_live\\snapshots\\snap-1440.jpg",
   "masterWav": "C:\\Users\\demo\\Documents\\Recording_2026-12-11_14-21-00_live\\master.wav",

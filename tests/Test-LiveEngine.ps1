@@ -389,7 +389,7 @@ Check 'status json is atomic and parseable' {
   if($j.partial -ne $weird.Replace("`n",' ')){throw "partial $($j.partial)"}
   if([double]$j.delaySeconds -ne 20.0 -or $j.recording -ne $true -or $j.finished -ne $false){throw 'fields'}
   $keys=([IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json).PSObject.Properties.Name -join ','
-  if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
+  if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,lagSeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
  }finally{$s.Dispose();[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}
 }
 Check 'pointer file tracks session' {
@@ -413,6 +413,18 @@ Check 'store marks the session stopped once status says not recording' {
   $s.UpdateStatus(0,'',$false);if(-not $s.Info.Stopped){throw 'not stopped after recording=false'}
   $s.UpdateStatus(0,'',$true);if($s.Info.Stopped){throw 'still stopped after recording=true'}
  }finally{$s.Dispose()}
+}
+Check 'status lagSeconds follows UpdateStatus' {
+ $r=New-Store 'lagstatus';$s=$r[0];$sp=Join-Path $r[1] 'status.json'
+ [AudioEngine.LiveStore]::MinStatusIntervalMs=0
+ try{
+  $s.UpdateStatus(3.0,1.84,'',$true)
+  $t=[IO.File]::ReadAllText($sp,$enc)
+  if(-not $t.Contains('"lagSeconds": 1.8') -or -not $t.Contains('"delaySeconds": 3.0')){throw $t}
+  $s.UpdateStatus(2.0,'',$true)
+  $t=[IO.File]::ReadAllText($sp,$enc)
+  if(-not $t.Contains('"lagSeconds": 0.0') -or -not $t.Contains('"delaySeconds": 2.0')){throw "3-argument overload: $t"}
+ }finally{$s.Dispose();[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}
 }
 Check 'status json updated keeps advancing during the final pass (heartbeat, no UI calls)' {
  # Ruling 32: after Stop the UI thread can be busy for a long time (final pass, transcript
@@ -439,7 +451,7 @@ Check 'status json updated keeps advancing during the final pass (heartbeat, no 
 Check 'fixture status.json matches store schema' {
  $j=[IO.File]::ReadAllText((Join-Path $liveFx 'status.json'),$enc)|ConvertFrom-Json
  $keys=$j.PSObject.Properties.Name -join ','
- if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
+ if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,lagSeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
  foreach($f in 'transcript.md','status.json','expected-last5.md','expected-all.md','expected-stopped-last5.md'){$b=[IO.File]::ReadAllBytes((Join-Path $liveFx $f));if($b[0] -eq 0xEF){throw "BOM in $f"};if($b -contains 13){throw "CR in $f"}}
 }
 Check 'window with lines but none inside says walang bagong nasabi' {
@@ -747,6 +759,35 @@ Check 'slow backend never drops commits' {
   $t=(Texts $x) -join '|';if($t -ne ((1..8|%{"line $_"}) -join '|')){throw "lines $t"}
   $partials=$x.Backend.CallCount-8;if($partials -ge 2){throw "$partials partial calls"}
   if(-not $x.Live.Stop(10000)){throw 'Stop false'}
+ }finally{Close-Live $x}
+}
+Check 'lag rule vectors' {
+ $v=[AudioEngine.LiveLag]::Seconds(160000,0,-1);if($v -ne 0){throw "nothing pending: $v"}
+ $v=[AudioEngine.LiveLag]::Seconds(160000,0,144000);if($v -ne 1.0){throw "pending from 144000: $v"}
+ $v=[AudioEngine.LiveLag]::Seconds(160000,152000,144000);if($v -ne 0.5){throw "text to 152000: $v"}
+ $v=[AudioEngine.LiveLag]::Seconds(100,500,0);if($v -ne 0){throw "text past now: $v"}
+}
+Check 'lag is zero in silence after speech' {
+ $x=New-Live 'lt-lag-silence' (New-Speech 1 2.0 20.0) 4
+ try{
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 1} 20000 'the commit'
+  Wait-For {$x.Audio.Available -gt 12*16000} 20000 '12 s of audio'
+  $lag=$x.Live.LagSeconds;if($lag -ne 0){throw "lag $lag in silence (delay $($x.Live.DelaySeconds))"}
+ }finally{Close-Live $x}
+}
+Check 'lag stays under 5 s through 30 s of continuous speech with a healthy backend' {
+ $x=New-Live 'lt-lag-long' ([SegAudio]::Tone(30,0.3)) 2 -partialMs 1000
+ try{
+  $x.Backend.DelayMs=200;$x.Live.Start()
+  $max=0.0;$n=0;$sw=[Diagnostics.Stopwatch]::StartNew()
+  while(-not $x.Audio.Ended){
+   if($sw.ElapsedMilliseconds -gt 30000){throw 'audio never ended'}
+   $l=$x.Live.LagSeconds;if($l -gt $max){$max=$l};$n++
+   Start-Sleep -Milliseconds 100
+  }
+  if($max -ge 5.0){throw "max lag $max s over $n samples"}
+  if($max -le 0){throw "lag never above 0 over $n samples"}
  }finally{Close-Live $x}
 }
 Check 'auto locks after three agreeing commits' {

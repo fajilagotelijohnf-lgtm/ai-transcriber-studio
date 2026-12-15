@@ -1816,6 +1816,20 @@ namespace AudioEngine
         public bool Stopped;   // capture has stopped (status.json recording:false); the final pass may still run
     }
 
+    // Lag (spec 5.2), on the audio clock: how far the newest text trails the audio. 0 when no speech is
+    // pending (pendingFrom < 0), so silence never raises it. Otherwise now - max(end of the newest audio that
+    // produced text, start of the oldest pending speech); bounding by the pending start keeps a silent gap
+    // before new speech out of the lag.
+    public static class LiveLag
+    {
+        public static double Seconds(long available, long lastTextEnd, long pendingFrom)
+        {
+            if (pendingFrom < 0) return 0.0;
+            long d = available - Math.Max(lastTextEnd, pendingFrom);
+            return d > 0 ? d / 16000.0 : 0.0;
+        }
+    }
+
     public static class LiveFormat
     {
         static readonly CultureInfo En = new CultureInfo("en-US");
@@ -1922,7 +1936,7 @@ namespace AudioEngine
         readonly string _dir, _transcriptPath, _statusPath, _pointerPath;
         StreamWriter _writer;
         string _partial = "";
-        double _delay; string _snapshot = ""; bool _recording = true;
+        double _delay, _lag; string _snapshot = ""; bool _recording = true;
         int _version;
         readonly Stopwatch _clock = Stopwatch.StartNew();
         long _lastStatusMs;
@@ -1995,13 +2009,18 @@ namespace AudioEngine
 
         public void UpdateStatus(double delaySec, string latestSnapshot, bool recording)
         {
+            UpdateStatus(delaySec, 0.0, latestSnapshot, recording);
+        }
+
+        public void UpdateStatus(double delaySec, double lagSec, string latestSnapshot, bool recording)
+        {
             bool force;
             lock (_lock)
             {
                 string snap = latestSnapshot ?? "";
-                bool changed = _delay != delaySec || _snapshot != snap || _recording != recording;
+                bool changed = _delay != delaySec || _lag != lagSec || _snapshot != snap || _recording != recording;
                 force = _recording != recording || _snapshot != snap;
-                _delay = delaySec; _snapshot = snap; _recording = recording;
+                _delay = delaySec; _lag = lagSec; _snapshot = snap; _recording = recording;
                 _info.Stopped = !recording;
                 if (changed) _version++;
                 if (!recording && !_info.Finished && !_disposed && _heartbeat == null && HeartbeatMs > 0)
@@ -2083,6 +2102,7 @@ namespace AudioEngine
                 sb.Append("  \"model\": ").Append(LiveFormat.Json(_info.Model)).Append(",\n");
                 sb.Append("  \"engine\": ").Append(LiveFormat.Json(_info.Engine)).Append(",\n");
                 sb.Append("  \"delaySeconds\": ").Append(_delay.ToString("0.0", CultureInfo.InvariantCulture)).Append(",\n");
+                sb.Append("  \"lagSeconds\": ").Append(_lag.ToString("0.0", CultureInfo.InvariantCulture)).Append(",\n");
                 sb.Append("  \"partial\": ").Append(LiveFormat.Json(_partial)).Append(",\n");
                 sb.Append("  \"latestSnapshot\": ").Append(LiveFormat.Json(_snapshot)).Append(",\n");
                 sb.Append("  \"masterWav\": ").Append(LiveFormat.Json(_info.MasterWav)).Append(",\n");
@@ -2214,6 +2234,8 @@ namespace AudioEngine
 
         // published to other threads
         long _oldest = -1;            // Interlocked; oldest uncovered absolute sample, -1 = nothing pending
+        long _lastTextEnd;            // Interlocked; end sample of the newest audio that produced text (partial or commit)
+        long _pendingFrom = -1;       // Interlocked; start of the oldest pending speech (queue or open utterance), -1 = none
         int _failures;                // Interlocked
         int _partialsSkippedTotal;    // Interlocked; since Start
         volatile string _lastError;
@@ -2266,6 +2288,19 @@ namespace AudioEngine
                 try { avail = _audio.Available; } catch (Exception) { return 0.0; }
                 double d = (avail - oldest) / (double)Rate;
                 return d > 0 ? d : 0.0;
+            }
+        }
+
+        // Spec 5.2 lag (LiveLag.Seconds); unlike DelaySeconds it stays low through a long healthy utterance.
+        public double LagSeconds
+        {
+            get
+            {
+                long pending = Interlocked.Read(ref _pendingFrom);
+                if (pending < 0) return 0.0;
+                long avail;
+                try { avail = _audio.Available; } catch (Exception) { return 0.0; }
+                return LiveLag.Seconds(avail, Interlocked.Read(ref _lastTextEnd), pending);
             }
         }
 
@@ -2512,6 +2547,7 @@ namespace AudioEngine
                 string text = Filter(r.Text, Rms(pcm, got));
                 if (text != null)
                 {
+                    Interlocked.Exchange(ref _lastTextEnd, from + got);
                     lock (_commitLock) { if (!_abandoned) _store.SetPartial(text); }
                     Timing t;
                     if (_timing.TryGetValue(from, out t) && t.FirstTextMs < 0) t.FirstTextMs = _clock.ElapsedMilliseconds;
@@ -2579,6 +2615,7 @@ namespace AudioEngine
                         if (line != null)
                         {
                             _store.Commit(line); stored = true;
+                            Interlocked.Exchange(ref _lastTextEnd, p.To);   // failed lines too: the audio has its line
                             try { storedAvail = _audio.Available; } catch (Exception) { storedAvail = -1; }
                         }
                         else _store.SetPartial("");
@@ -2652,15 +2689,19 @@ namespace AudioEngine
         void PublishOldest(bool busy)
         {
             long oldest = long.MaxValue;
+            long pending = long.MaxValue;   // lag: start of the oldest pending speech
             lock (_commitLock)
             {
                 foreach (Pending p in _queue)
                 {
+                    if (p.From < pending) pending = p.From;
                     long a = Uncovered(p.From, p.To);
                     if (a >= 0 && a < oldest) oldest = a;
                 }
             }
             long open = _seg.OpenFrom;
+            if (open >= 0 && open < pending) pending = open;
+            Interlocked.Exchange(ref _pendingFrom, pending == long.MaxValue ? -1 : pending);
             if (open >= 0 && _cursor > open)
             {
                 long a = Uncovered(open, _cursor);
@@ -4937,6 +4978,16 @@ function Get-LiveDelaySeconds {
     return 0.0
 }
 
+# Spec 5.2 lag (not v1 delay): the same three states as Get-LiveDelaySeconds.
+function Get-LiveLagSeconds {
+    $t = $script:liveTranscriber
+    if ($null -ne $t) { try { return [double]$t.LagSeconds } catch { return 0.0 } }
+    if ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading') {
+        return [AudioEngine.CoreAudio]::RecordedSamples / 16000.0
+    }
+    return 0.0
+}
+
 function Get-LiveDelayColor {
     param([double]$Seconds)
     if ($Seconds -gt 15) { return $Theme.Danger }
@@ -6226,11 +6277,12 @@ function Update-LiveFeed {
         } catch { }
     }
     $delay = Get-LiveDelaySeconds
+    $lag = Get-LiveLagSeconds
     Update-ScreenSlowHint $delay
     if ($Force -or $null -eq $script:feedStatusClock -or $script:feedStatusClock.ElapsedMilliseconds -ge 1000) {
         $script:feedStatusClock = [Diagnostics.Stopwatch]::StartNew()
         $recording = [bool]($script:recordingSessionActive -and [AudioEngine.CoreAudio]::IsRecording)
-        try { $store.UpdateStatus([Math]::Round($delay, 1), [string]$script:liveLatestSnapshot, $recording) } catch { }
+        try { $store.UpdateStatus([Math]::Round($delay, 1), [Math]::Round($lag, 1), [string]$script:liveLatestSnapshot, $recording) } catch { }
     }
     $version = $store.Version
     if (-not $Force -and $version -eq $script:feedVersion) { return }

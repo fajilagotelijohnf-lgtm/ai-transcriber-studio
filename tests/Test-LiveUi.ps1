@@ -78,7 +78,7 @@ public sealed class FakeWhisperServer : IDisposable
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'App parse errors'}
-$names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveEndNote',
+$names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
  'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
@@ -402,6 +402,21 @@ Check 'delay colours follow the thresholds' {
  Require ((Get-LiveDelayColor 5.5).ToArgb() -eq $Theme.Amber.ToArgb()) '5.5 s'
  Require ((Get-LiveDelayColor 15).ToArgb() -eq $Theme.Amber.ToArgb()) '15 s'
  Require ((Get-LiveDelayColor 15.5).ToArgb() -eq $Theme.Danger.ToArgb()) '15.5 s'
+}
+
+Check 'Get-LiveLagSeconds mirrors the engine states' {
+ $flags=[Reflection.BindingFlags]'Static,NonPublic';$ca=[AudioEngine.CoreAudio]
+ try{
+  $script:liveEngine='server';$script:liveEngineState='ready';$script:liveTranscriber=[pscustomobject]@{LagSeconds=2.5;DelaySeconds=9.0}
+  $v=Get-LiveLagSeconds;Require ($v -eq 2.5) "transcriber lag $v"
+  $script:liveTranscriber=$null;$script:liveEngineState='loading'
+  $ca.GetField('_totalSamples',$flags).SetValue($null,[long]32000)
+  $v=Get-LiveLagSeconds;Require ($v -eq 2.0) "loading lag $v"
+  $script:liveEngineState='stopped'
+  $v=Get-LiveLagSeconds;Require ($v -eq 0) "stopped lag $v"
+  $script:liveEngine='';$script:liveEngineState=''
+  $v=Get-LiveLagSeconds;Require ($v -eq 0) "no engine lag $v"
+ }finally{$ca.GetField('_totalSamples',$flags).SetValue($null,[long]0)}
 }
 
 Check 'undrained note names the last live line' {
