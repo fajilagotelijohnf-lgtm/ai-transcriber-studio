@@ -7176,6 +7176,10 @@ function Add-Line {
 $script:feedPartialStart = -1   # where the ongoing line (with its leading line break) starts, -1 = none
 $script:feedLineMap = New-Object 'System.Collections.Generic.List[int]'
 $script:feedEditing = $false
+# True once the user placed the caret (a click or a key in the feed, Invoke-FeedCaretPick): only
+# then does a zero-length selection pick the line under it. Edits and trims move the caret on
+# their own; a trim that takes the caret's line clears it, and so does a new feed.
+$script:feedCaretPick = $false
 
 # True when the last character is in view (or there is no text).
 function Test-FeedAtBottom {
@@ -7188,7 +7192,7 @@ function Test-FeedAtBottom {
 function Enter-FeedEdit {
     param($Box)
     if ($null -eq $script:feedLineMap) { $script:feedLineMap = New-Object 'System.Collections.Generic.List[int]' }
-    if ($Box.TextLength -eq 0) { $script:feedLineMap.Clear(); $script:feedPartialStart = -1 }   # cleared without Reset-LiveFeed
+    if ($Box.TextLength -eq 0) { $script:feedLineMap.Clear(); $script:feedPartialStart = -1; $script:feedCaretPick = $false }   # cleared without Reset-LiveFeed
     $h = $Box.Handle
     $st = @{
         Start = $Box.SelectionStart; Length = $Box.SelectionLength
@@ -7208,6 +7212,7 @@ function Exit-FeedEdit {
     $h = $Box.Handle
     try {
         $removed = [int]$State.Removed
+        if ([int]$State.Start -lt $removed) { $script:feedCaretPick = $false }   # the trim took the picked line
         $start = [int]$State.Start - $removed; $len = [int]$State.Length
         if ($start -lt 0) { $len = [Math]::Max(0, $len + $start); $start = 0 }
         $n = $Box.TextLength
@@ -7237,7 +7242,7 @@ function Exit-FeedEdit {
             $btnNewLines.BringToFront()
         }
     }
-    if (($null -ne $pnlSelBar -and $pnlSelBar.Visible) -or [int]$State.Removed -gt 0) { Update-FeedSelection }
+    if ($null -ne $pnlSelBar -and $pnlSelBar.Visible) { Update-FeedSelection }
 }
 
 $script:feedItalicFont = $null; $script:feedItalicBase = $null
@@ -8373,12 +8378,14 @@ function Get-FeedLineAt {
 }
 
 # The LiveLine indices the feed selection covers, in order; info lines and the ongoing line are
-# skipped. With no selection (a click), the line under the caret.
+# skipped. With no selection, the line under the caret, but only when the user placed it (a click
+# or a key, $script:feedCaretPick); a caret that edits or a trim moved selects nothing.
 function Get-FeedSelectionLines {
     $box = $txtLiveFeed; $map = $script:feedLineMap
     if ($null -eq $box -or $box.IsDisposed -or $null -eq $map -or $map.Count -eq 0) { return [int[]]@() }
-    $t = $box.Text
     $s = $box.SelectionStart; $n = $box.SelectionLength
+    if ($n -le 0 -and -not [bool]$script:feedCaretPick) { return [int[]]@() }
+    $t = $box.Text
     $e = if ($n -gt 0) { $s + $n - 1 } else { $s }
     $a = Get-FeedLineAt $t $s; $b = Get-FeedLineAt $t $e
     $out = New-Object 'System.Collections.Generic.List[int]'
@@ -8436,6 +8443,13 @@ function Update-FeedSelection {
         if (-not $pnlSelBar.Visible) { $pnlSelBar.Visible = $true }
         $pnlSelBar.BringToFront()
     } catch { try { $pnlSelBar.Visible = $false } catch { } }
+}
+
+# A click or a key in the transcript (MouseUp/KeyUp): from now on a zero-length selection picks the
+# line under the caret, and the bar follows it.
+function Invoke-FeedCaretPick {
+    $script:feedCaretPick = $true
+    Update-FeedSelection
 }
 
 # The right-click menu's items follow the selection when it opens.
@@ -9695,6 +9709,7 @@ function Reset-LiveFeed {
     if ($null -eq $script:feedLineMap) { $script:feedLineMap = New-Object 'System.Collections.Generic.List[int]' } else { $script:feedLineMap.Clear() }
     if ($null -ne $btnNewLines) { $btnNewLines.Visible = $false }
     if ($null -ne $pnlSelBar) { $pnlSelBar.Visible = $false }
+    $script:feedCaretPick = $false
 }
 
 # $feedTimer tick: renders new committed lines (muted timestamp, ink text) and the ongoing line
@@ -10470,9 +10485,12 @@ $txtLiveFeed.Add_VScroll({
     if ($btnNewLines.Visible -and (Test-FeedAtBottom $txtLiveFeed)) { $btnNewLines.Visible = $false }
     if ($pnlSelBar.Visible) { Update-FeedSelection }
 })
+$txtLiveFeed.Add_MouseUp({ Invoke-FeedCaretPick })
+$txtLiveFeed.Add_KeyUp({ Invoke-FeedCaretPick })
 $txtLiveFeed.Add_MouseDown({
     param($s, $e)
     if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+    $script:feedCaretPick = $true
     $i = $s.GetCharIndexFromPosition($e.Location)
     if ($i -lt $s.SelectionStart -or $i -ge $s.SelectionStart + [Math]::Max(1, $s.SelectionLength)) { $s.Select($i, 0) }
 })

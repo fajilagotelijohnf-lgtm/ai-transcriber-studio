@@ -105,7 +105,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
  'Update-LevelDots',
  'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
- 'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText')
+ 'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText','Invoke-FeedCaretPick')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -3440,8 +3440,11 @@ Check 'line selection maps to LiveLines and ignores info lines' {
  Update-FeedMenu
  Require ($mnuFeedAudio.Text -ceq 'Copy audio of selection (2 lines)' -and $mnuFeedAudio.Enabled) "menu audio [$($mnuFeedAudio.Text)]"
  Require ($mnuFeedText.Text -ceq 'Copy text' -and $mnuFeedText.Enabled) "menu text [$($mnuFeedText.Text)]"
- # A click (no selection) on a transcript line selects that line; info lines alone select nothing.
+ # A caret the user did not place (an edit or a trim moved it) selects nothing.
  $txtLiveFeed.Select(($txtLiveFeed.Text.IndexOf('line 3')+1),0);Update-FeedSelection
+ Require (@(Get-FeedSelectionLines).Count -eq 0 -and -not $pnlSelBar.Visible) 'a caret moved by code counts as a line pick'
+ # A click (no selection) on a transcript line selects that line; info lines alone select nothing.
+ Invoke-FeedCaretPick   # what the shell's MouseUp/KeyUp handlers run
  Require ((@(Get-FeedSelectionLines) -join ',') -eq '2' -and $btnSelAudio.Text -ceq 'Copy audio of selection (1 line)') "click [$(@(Get-FeedSelectionLines) -join ',')] [$($btnSelAudio.Text)]"
  $txtLiveFeed.Select(2,5);Update-FeedSelection
  Require (@(Get-FeedSelectionLines).Count -eq 0 -and -not $pnlSelBar.Visible) 'an info-line selection shows the bar'
@@ -3476,6 +3479,12 @@ Check 'feed trim keeps the line map aligned' {
  $lines=$txtLiveFeed.Lines;$map=$script:feedLineMap
  Require ($map.Count -eq $lines.Count) "map $($map.Count) vs lines $($lines.Count)"
  Require ($map[$map.Count-1] -eq 239) "last entry $($map[$map.Count-1])"
+ # The caret was never placed by the user (it sat on 'Session started'): a trim that leaves it on a
+ # transcript line does not make that line a pick, so the selection bar stays hidden.
+ Require ($txtLiveFeed.SelectionStart -eq 0 -and $txtLiveFeed.SelectionLength -eq 0) "caret $($txtLiveFeed.SelectionStart),$($txtLiveFeed.SelectionLength)"
+ Require (-not $pnlSelBar.Visible -and @(Get-FeedSelectionLines).Count -eq 0) "the selection bar showed after a trim [$($btnSelAudio.Text)]"
+ Update-FeedSelection   # a resize or scroll refresh
+ Require (-not $pnlSelBar.Visible) 'the selection bar showed on a refresh after a trim'
  for($i=0;$i -lt $lines.Count;$i++){
   $m=[regex]::Match($lines[$i],'^\[\d\d:\d\d:\d\d\]  line (\d+) x+$')
   Require ($m.Success) "line $i is not a whole line [$($lines[$i].Substring(0,[Math]::Min(30,$lines[$i].Length)))]"
@@ -3493,6 +3502,15 @@ Check 'feed trim keeps the line map aligned' {
  Require ($now -ceq $topLine) "the view moved after a trim: top [$($now.Substring(0,24))]"
  Require ($script:feedLineMap.Count -eq $txtLiveFeed.Lines.Count -and $script:feedLineMap[$script:feedLineMap.Count-1] -eq 299) 'map after the second trim'
  Require ($btnNewLines.Visible) 'New lines does not show after lines arrived above a scrolled-up view'
+ Require (-not $pnlSelBar.Visible) 'the selection bar showed after the second trim'
+ # A line the user clicked, then trimmed away: the caret lands on another line, which is not a pick.
+ $first=$script:feedLineMap[0]
+ $txtLiveFeed.Select(5,0);Invoke-FeedCaretPick
+ Require ($pnlSelBar.Visible -and (@(Get-FeedSelectionLines) -join ',') -eq "$first") "a click on the first line [$(@(Get-FeedSelectionLines) -join ',')]"
+ for($k=300;$k -lt 360;$k++){Add-FeedTestLine $s $k ("line $($k+1) $pad")}
+ Update-LiveFeed -Force
+ Require ($script:feedLineMap[0] -gt $first) "the clicked line was not trimmed (first entry $($script:feedLineMap[0]))"
+ Require (-not $pnlSelBar.Visible -and @(Get-FeedSelectionLines).Count -eq 0) "the bar moved to another line after the clicked one was trimmed [$($btnSelAudio.Text)]"
 }
 Check 'selection Copy audio copies the selected lines range' {
  Use-ClipboardGuard {
@@ -3518,6 +3536,9 @@ Check 'transcript floats and menu are wired in the shell' {
  Require ($source -match '\$btnSelAudio\.Add_Click\(\{\s*Invoke-FeedCopyAudio' -and $source -match '\$mnuFeedAudio\.Add_Click\(\{\s*Invoke-FeedCopyAudio') 'Copy audio of selection is not wired'
  Require ($source -match '\$btnSelText\.Add_Click\(\{\s*Invoke-FeedCopyText' -and $source -match '\$mnuFeedText\.Add_Click\(\{\s*Invoke-FeedCopyText') 'Copy text is not wired'
  Require ($source -match '\$mnuFeed\.Add_Opening\(\{\s*Update-FeedMenu') 'the menu is not refreshed when it opens'
+ Require ($source -match '\$txtLiveFeed\.Add_MouseUp\(\{\s*Invoke-FeedCaretPick' -and $source -match '\$txtLiveFeed\.Add_KeyUp\(\{\s*Invoke-FeedCaretPick') 'a click or key in the transcript does not count as a line pick'
+ $md=[regex]::Match($source,'\$txtLiveFeed\.Add_MouseDown\(\{[\s\S]*?\n\}\)').Value
+ Require ($md.Contains('$script:feedCaretPick = $true')) 'a right-click does not pick the clicked line'
  $fn=$functions|Where-Object Name -eq 'Invoke-DoneNew'|Select-Object -First 1
  Require ($fn.Extent.Text.Contains('Reset-LiveFeed')) 'clearing the feed does not reset the line map'
 }

@@ -1,7 +1,7 @@
 {
   "Version": "1.3.0",
   "DefaultModelId": "small",
-  "ScriptSha256": "8D674B9DAFCFF74D7F1AFB7E3985642C2DA19B985443BA35389791EFEA9B5426",
+  "ScriptSha256": "C28F375655C9D517E53282F4E5E8CD5AE6592C9EA97B654DCFC39F9AD660A6E2",
   "Whisper": {
     "Id": "whisper-b5454",
     "Url": "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip",
