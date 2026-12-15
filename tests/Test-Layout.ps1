@@ -135,6 +135,15 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($lbl, $btnCopyAi.Font).Width
                         Require-Layout ($tw -le $zone.Left - [Math]::Floor(8 * $scale)) ('Label overlaps the arrow zone: ' + $lbl)
                     }
+                    # Task 15: Copy audio is a split button too; its face stays 'Copy audio' until Task 19.
+                    Require-Layout ($btnCopyAudio.SplitArrow -and $btnCopyAudio.ContextMenuStrip -eq $mnuCopyAudio) 'Copy audio is not a split button with its quick menu'
+                    $zoneA = Get-SplitArrowZone $btnCopyAudio.Width $btnCopyAudio.Height
+                    $glyphA = Get-SplitArrowGlyphBounds $btnCopyAudio.Width $btnCopyAudio.Height $btnCopyAudio.Font
+                    Require-Layout ($zoneA.Contains($glyphA)) 'Copy audio arrow glyph is outside its hit zone'
+                    $tw = [Windows.Forms.TextRenderer]::MeasureText($btnCopyAudio.Text, $btnCopyAudio.Font).Width
+                    Require-Layout ($btnCopyAudio.Text -eq 'Copy audio' -and $tw -le $zoneA.Left - [Math]::Floor(8 * $scale)) ('Copy audio label overlaps its arrow zone: ' + $tw + ' in ' + $zoneA.Left)
+                    $tw = [Windows.Forms.TextRenderer]::MeasureText($btnSnapshot.Text, $btnSnapshot.Font).Width
+                    Require-Layout ($tw -le $btnSnapshot.Width - [Math]::Floor(16 * $scale)) ('Snapshot label does not fit: ' + $tw + ' in ' + $btnSnapshot.Width)
                 }
                 Check-Layout ($sizeLabel + ' snapshot row fits the Audio Sources card and the cards stack without overlap') {
                     foreach ($c in @($chkSnap,$cmbSnapTarget,$chkScreenRec)) {

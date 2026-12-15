@@ -84,6 +84,43 @@ Check 'snapshot range is a valid WAV while recording' {
  $w=Get-Field '_wav';if(-not $w -or -not $w.CanWrite){throw 'wav not writable'}
  Write-Ramp 1
 }
+function Wait-Clip($job){
+ $w=[Diagnostics.Stopwatch]::StartNew()
+ while(-not $job.Done -and $w.ElapsedMilliseconds -lt 30000){Start-Sleep -Milliseconds 10}
+ if(-not $job.Done){throw 'the clip job never finished'}
+}
+Check 'range writer streams on a worker and names collide safely' {
+ [void](Open-Wav 'rw.wav');Write-Ramp 130
+ $dir=Join-Path $fixture 'rw-clips';[void][IO.Directory]::CreateDirectory($dir)
+ $j=[AudioEngine.CoreAudio]::BeginWriteRange(16000,16000*130,$dir,'audio_t');Wait-Clip $j
+ if(-not $j.Ok){throw "not ok: $($j.Error)"}
+ if($j.Path -ne (Join-Path $dir 'audio_t.wav')){throw "path $($j.Path)"}
+ if($j.Total -ne 16000*129 -or $j.Written -ne 16000*129){throw "written $($j.Written) of $($j.Total)"}
+ $b=[IO.File]::ReadAllBytes($j.Path)
+ if($b.Length -ne 44+2*(16000*129)){throw "length $($b.Length)"}
+ if([Text.Encoding]::ASCII.GetString($b,0,4) -ne 'RIFF' -or [BitConverter]::ToInt32($b,40) -ne 2*16000*129){throw 'header'}
+ if([BitConverter]::ToInt16($b,44) -ne 16000){throw 'first sample'}
+ # Byte-identical to SnapshotRange over the same range (the streaming check the worker replaces).
+ $p=Join-Path $fixture 'rw-snapshot.wav'
+ if(-not [AudioEngine.CoreAudio]::SnapshotRange(16000,16000*130,$p)){throw 'SnapshotRange failed'}
+ if([Convert]::ToBase64String([IO.File]::ReadAllBytes($p)) -cne [Convert]::ToBase64String($b)){throw 'bytes differ from SnapshotRange'}
+ $j2=[AudioEngine.CoreAudio]::BeginWriteRange(16000,16000*130,$dir,'audio_t');Wait-Clip $j2
+ if(-not $j2.Ok -or $j2.Path -ne (Join-Path $dir 'audio_t_2.wav')){throw "second clip: [$($j2.Path)] $($j2.Error)"}
+ if([IO.File]::ReadAllBytes($j.Path).Length -ne $b.Length){throw 'the first clip changed'}
+}
+Check 'range writer deletes only its own file on failure' {
+ [void](Open-Wav 'rw-fail.wav');Write-Ramp 130
+ Close-Wav;Set-Field '_wavPath' (Join-Path $fixture 'no-such-master.wav')   # sample 0 is older than the ring and the WAV is gone
+ $dir=Join-Path $fixture 'rw-fail';[void][IO.Directory]::CreateDirectory($dir)
+ $other=Join-Path $dir 'audio_u.wav';[IO.File]::WriteAllBytes($other,[byte[]](1,2,3))
+ $j=[AudioEngine.CoreAudio]::BeginWriteRange(0,16000*130,$dir,'audio_u');Wait-Clip $j
+ if($j.Ok){throw 'Ok without the audio'}
+ if(-not $j.Error){throw 'no error text'}
+ if($j.Path -ne (Join-Path $dir 'audio_u_2.wav')){throw "own path [$($j.Path)]"}
+ if([IO.File]::Exists($j.Path)){throw 'its own file was left behind'}
+ if((([IO.File]::ReadAllBytes($other)) -join ',') -ne '1,2,3'){throw 'the existing audio_u.wav was touched'}
+ if(@(Get-ChildItem -LiteralPath $dir).Count -ne 1){throw 'extra files in the folder'}
+}
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;

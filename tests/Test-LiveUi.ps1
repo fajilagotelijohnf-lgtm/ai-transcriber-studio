@@ -81,7 +81,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
  'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
  'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
@@ -94,7 +94,9 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
  'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Test-DoneJournalKept','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop',
  'Complete-FinalPassStore','Read-SharedText','Read-SessionStatus','Test-PlaceholderDir','Get-SessionDisplayName','Get-SessionWavDuration','Get-DeclinedFinals','Add-DeclinedFinal','Get-RecoveryOfferText','Move-RecoverySessionDir',
- 'Find-UnfinishedSessions','Get-RecoveredJobArgs','Get-RecoveryMap','Invoke-StartupRecovery','Show-NextRecoveryOffer','Invoke-RecoveryOfferAnswer','Clear-RecoveryOffers')
+ 'Find-UnfinishedSessions','Get-RecoveredJobArgs','Get-RecoveryMap','Invoke-StartupRecovery','Show-NextRecoveryOffer','Invoke-RecoveryOfferAnswer','Clear-RecoveryOffers',
+ 'Start-CopyAudio','Step-CopyAudio','Get-CopyAudioMinutes','Get-CopyAudioButtonText','Set-CopyAudioMinutes','New-CopyAudioMenu','Initialize-CopyAudioMenu',
+ 'Invoke-CopyAudio','Invoke-CopyAudioMenuItem','Initialize-SplitButton','Invoke-CopyForAiButton','Wait-CopyAudio','Complete-CopyAudio')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -118,6 +120,7 @@ $pnlBanner=New-Object Windows.Forms.Panel;$pnlBanner.Visible=$false
 $lblBanner=New-Object Windows.Forms.Label;$pnlBanner.Controls.Add($lblBanner)
 $btnBannerAction=New-Object Windows.Forms.Button;$btnBannerAlt=New-Object Windows.Forms.Button;$btnBannerClose=New-Object Windows.Forms.Button
 foreach($b in @($btnBannerAction,$btnBannerAlt,$btnBannerClose)){$pnlBanner.Controls.Add($b)}
+$btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy audio';$mnuCopyAudio=New-Object Windows.Forms.ContextMenuStrip   # Task 15 split button
 function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
 function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle'){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone}}
 $liveEngineTimer=$null
@@ -160,6 +163,7 @@ function Reset-Engine{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
  $script:liveStore=$null;$script:liveEngine='';$script:liveEngineState='';$script:liveTranscriber=$null;$script:liveServer=$null
  $script:startCalls.Clear();$script:runners.Clear();$script:childProcs.Clear();$script:runnerAlive=$true
+ $script:copyAudioJob=$null
  $script:LiveServerLoadTimeoutMs=15000
  Set-Item function:Get-FreeLoopbackPort $script:realFreePort
  $pillLive.Caption='';$lblStreamInfo.Text=''
@@ -1199,6 +1203,12 @@ public static class ClipHolder
         t.IsBackground = true; t.Start(); opened.WaitOne(3000); return ok;
     }
 }
+public static class RampTool
+{
+    public static short[] Make(long start, int count, int mod) { short[] b = new short[count]; for (int i = 0; i < count; i++) b[i] = (short)((start + i) % mod); return b; }
+    // The first sample after the 44-byte header that is not (index % mod), or -1.
+    public static long FirstMismatch(byte[] wav, int mod) { long n = (wav.Length - 44) / 2; for (long i = 0; i < n; i++) if (BitConverter.ToInt16(wav, (int)(44 + 2 * i)) != (short)(i % mod)) return i; return -1; }
+}
 '@
 $script:copyFx=Join-Path $root 'tests\fixtures\live-session'
 $script:utf8=New-Object Text.UTF8Encoding($false)
@@ -1228,9 +1238,9 @@ function Open-CoreWav([string]$path){
  $fs=New-Object IO.FileStream($path,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,65536);$fs.Write((New-Object byte[] 44),0,44)
  Set-CoreField '_wav' $fs;Set-CoreField '_wavPath' $path;Set-CoreField '_dataBytes' ([long]0)
 }
-function Write-CoreRamp([int]$seconds){
+function Write-CoreRamp([int]$seconds,[long]$start=0){
  $write=$ctype.GetMethod('WriteSamples',$cflags);$n=16000*$seconds;$done=0
- while($done -lt $n){$c=[Math]::Min(16000,$n-$done);$b=New-Object 'int16[]' $c;for($i=0;$i -lt $c;$i++){$b[$i]=[int16](($done+$i)%30000)};[void]$write.Invoke($null,[object[]]@(,[int16[]]$b)+@([int]$c));$done+=$c}
+ while($done -lt $n){$c=[Math]::Min(16000,$n-$done);$b=[RampTool]::Make($start+$done,$c,30000);[void]$write.Invoke($null,[object[]]@(,[int16[]]$b)+@([int]$c));$done+=$c}
 }
 function Close-CoreWav{$w=Get-CoreField '_wav';if($w){try{$w.Dispose()}catch{}};Set-CoreField '_wav' $null;Set-CoreField '_wavPath' '';Set-CoreField '_totalSamples' ([long]0)}
 
@@ -1289,7 +1299,7 @@ Check 'Copy audio writes a valid wav and file drop' {
   $s=New-CopyStore 'copy-audio'
   try{
    Open-CoreWav (Join-Path $fixture 'copy-master.wav');Write-CoreRamp 3
-   $msg=Copy-LiveAudio -Minutes 0
+   $msg=Copy-LiveAudio -Minutes 0 -Wait
    $list=[Windows.Forms.Clipboard]::GetFileDropList()
    Require ($list.Count -eq 1) "drop list $($list.Count)"
    $f=$list[0];Require ([IO.File]::Exists($f)) 'file missing'
@@ -1300,26 +1310,9 @@ Check 'Copy audio writes a valid wav and file drop' {
    Require ([Text.Encoding]::ASCII.GetString($b,0,4) -eq 'RIFF') 'no RIFF'
    Require ($b.Length -eq 44+3*32000) "length $($b.Length)"
    Require ([BitConverter]::ToInt16($b,44+2*16000) -eq 16000) 'sample data'
-   $msg=Copy-LiveAudio -Minutes 5
+   $msg=Copy-LiveAudio -Minutes 5 -Wait
    $f5=[Windows.Forms.Clipboard]::GetFileDropList()[0]
    Require ([IO.Path]::GetFileName($f5) -match '^audio_last5min_\d{6}\.wav$') "name5 $f5"
-  }finally{Close-CoreWav;$s.Dispose()}
- }
-}
-Check 'Copy audio streams long ranges byte-identically' {
- Use-ClipboardGuard {
-  $s=New-CopyStore 'copy-stream'
-  try{
-   Open-CoreWav (Join-Path $fixture 'copy-stream.wav');Write-CoreRamp 3
-   $script:CopyAudioSnapshotMaxSamples=16000   # force the streaming path
-   $null=Copy-LiveAudio -Minutes 0;$a=[Windows.Forms.Clipboard]::GetFileDropList()[0]
-   $script:CopyAudioSnapshotMaxSamples=16000*60*20
-   Start-Sleep -Milliseconds 1100
-   $null=Copy-LiveAudio -Minutes 0;$b=[Windows.Forms.Clipboard]::GetFileDropList()[0]
-   Require ($a -ne $b) 'same file name'
-   $ba=[IO.File]::ReadAllBytes($a);$bb=[IO.File]::ReadAllBytes($b)
-   Require ($ba.Length -eq $bb.Length) "len $($ba.Length) vs $($bb.Length)"
-   for($i=0;$i -lt $ba.Length;$i++){if($ba[$i] -ne $bb[$i]){throw "byte $i differs"}}
   }finally{Close-CoreWav;$s.Dispose()}
  }
 }
@@ -1364,11 +1357,8 @@ Check 'failed or busy audio copies leave no orphan wav' {
   $s=New-CopyStore 'copy-orphan'
   try{
    Open-CoreWav (Join-Path $fixture 'copy-orphan.wav');Write-CoreRamp 2
-   $p=Join-Path $fixture 'trunc.wav'
-   Require (-not (Write-WavStream -From 0 -To 64000 -Path $p)) 'stream beyond the recording should fail'
-   Require (-not [IO.File]::Exists($p)) 'truncated wav left behind'
    Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
-   $msg=Copy-LiveAudio -Minutes 0
+   $msg=Copy-LiveAudio -Minutes 0 -Wait
    Require ($msg -eq 'Clipboard busy, subukan ulit') "msg [$msg]"
    Require (@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count -eq 0) 'wav left after busy clipboard'
    Start-Sleep -Milliseconds 2200
@@ -1486,22 +1476,139 @@ Check 'Copy audio never overwrites or deletes another clip with the same name' {
    Open-CoreWav (Join-Path $fixture 'copy-collide.wav');Write-CoreRamp 2
    function script:Get-Date{param([string]$Format)'143005'}
    $taken=Join-Path $script:liveSessionDir 'audio_last5min_143005.wav';[IO.File]::WriteAllBytes($taken,[byte[]](1,2,3))
-   $msg=Copy-LiveAudio -Minutes 5
+   $msg=Copy-LiveAudio -Minutes 5 -Wait
    $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
    Require ([IO.Path]::GetFileName($f) -eq 'audio_last5min_143005_2.wav') "name [$f] msg [$msg]"
    Require ($msg -eq 'Nakopya ang audio (audio_last5min_143005_2.wav)') "msg [$msg]"
    Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'the existing clip was overwritten'
    Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
-   $msg=Copy-LiveAudio -Minutes 5
+   $msg=Copy-LiveAudio -Minutes 5 -Wait
    Require ($msg -eq 'Clipboard busy, subukan ulit') "busy msg [$msg]"
    Require ([IO.File]::Exists($taken) -and [IO.File]::Exists($f)) 'a busy copy deleted another clip'
    Require (-not [IO.File]::Exists((Join-Path $script:liveSessionDir 'audio_last5min_143005_3.wav'))) 'a busy copy left its own wav'
    Start-Sleep -Milliseconds 2200
-   $script:CopyAudioSnapshotMaxSamples=16000   # the streaming path picks a free name too
-   $msg=Copy-LiveAudio -Minutes 5
-   Require ($msg -eq 'Nakopya ang audio (audio_last5min_143005_3.wav)') "stream msg [$msg]"
-   Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'streaming copy overwrote the existing clip'
-  }finally{$script:CopyAudioSnapshotMaxSamples=16000*60*20;Remove-Item function:script:Get-Date -ErrorAction SilentlyContinue;Close-CoreWav;$s.Dispose()}
+   $msg=Copy-LiveAudio -Minutes 5 -Wait   # the name the busy copy freed is taken again
+   Require ($msg -eq 'Nakopya ang audio (audio_last5min_143005_3.wav)') "third msg [$msg]"
+   Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'a later copy overwrote the existing clip'
+  }finally{Remove-Item function:script:Get-Date -ErrorAction SilentlyContinue;Close-CoreWav;$s.Dispose()}
+ }
+}
+# ---- Copy audio on a worker thread, quick menu (Task 15) ----
+Check 'copy audio worker keeps the UI timer ticking' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-ticks'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-ticks.wav');Write-CoreRamp 1200   # 20 min
+   $script:uiTicks=0
+   $t=New-Object Windows.Forms.Timer;$t.Interval=15;$t.Add_Tick({$script:uiTicks++})
+   $w=[Diagnostics.Stopwatch]::StartNew();$t.Start()
+   try{$msg=Copy-LiveAudio -Minutes 0 -Wait}finally{$t.Stop();$t.Dispose()}
+   $ms=$w.ElapsedMilliseconds
+   Require ($msg -like 'Nakopya ang audio (audio_full_*.wav)') "msg [$msg]"
+   Require ($script:uiTicks -ge [int]($ms/50)) "UI timer ticked $($script:uiTicks) times in $ms ms"
+   $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   Require ((New-Object IO.FileInfo($f)).Length -eq 44+1200*32000) 'clip length'
+  }finally{Close-CoreWav;$s.Dispose()}
+ }
+}
+Check 'quick menu offers 1/5/10/30/whole/range and remembers the choice' {
+ $savedSettings=$script:Settings;$savedMenu=$script:mnuCopyAudio
+ $script:Settings=@{CopyMinutes=15;CopyAudioMinutes=5}
+ $script:liveSessionDir=''   # the copy a pick starts answers at once
+ try{
+  $script:mnuCopyAudio=New-CopyAudioMenu
+  Require ((@($mnuCopyAudio.Items|ForEach-Object{[int]$_.Tag}) -join ',') -eq '1,5,10,30,0,-1') ('tags '+(@($mnuCopyAudio.Items|ForEach-Object{$_.Tag}) -join ','))
+  $want=@('Huling 1 min','Huling 5 min','Huling 10 min','Huling 30 min','Buong meeting',('Pumili ng oras'+[char]0x2026))
+  Require ((@($mnuCopyAudio.Items|ForEach-Object{$_.Text}) -join '|') -ceq ($want -join '|')) ('texts '+(@($mnuCopyAudio.Items|ForEach-Object{$_.Text}) -join '|'))
+  Initialize-CopyAudioMenu $mnuCopyAudio
+  Require ((@($mnuCopyAudio.Items|Where-Object{$_.Checked}|ForEach-Object{[int]$_.Tag}) -join ',') -eq '5') 'the saved choice is not checked'
+  $ten=@($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq 10})[0]
+  $ten.PerformClick()
+  Require ($script:Settings.CopyAudioMinutes -eq 10) "CopyAudioMinutes [$($script:Settings.CopyAudioMinutes)]"
+  Require ((@($mnuCopyAudio.Items|Where-Object{$_.Checked}|ForEach-Object{[int]$_.Tag}) -join ',') -eq '10') 'only the Tag-10 item is checked'
+  Require ($btnCopyAudio.Text -eq 'Copy audio') "face [$($btnCopyAudio.Text)]"
+  Require ($script:Settings.CopyMinutes -eq 15) 'Copy for AI range changed'
+  Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).CopyAudioMinutes -eq 10) 'CopyAudioMinutes not exported'
+  @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq -1})[0].PerformClick()
+  Require ($script:Settings.CopyAudioMinutes -eq 10) 'Pumili ng oras changed the remembered choice'
+  Require ((Get-CopyAudioButtonText 10) -eq 'Copy audio (10 min)') "text10 [$(Get-CopyAudioButtonText 10)]"
+  Require ((Get-CopyAudioButtonText 0) -eq 'Copy audio (buong meeting)') "text0 [$(Get-CopyAudioButtonText 0)]"
+  foreach($v in @(@(0,0),@(1,1),@(5,5),@(10,10),@(30,30),@(15,5),@(2,5),@(200,5))){$script:Settings.CopyAudioMinutes=$v[0];Require ((Get-CopyAudioMinutes) -eq $v[1]) "CopyAudioMinutes $($v[0]) reads as $(Get-CopyAudioMinutes)"}
+  $script:Settings.Remove('CopyAudioMinutes');Require ((Get-CopyAudioMinutes) -eq 5) 'a missing CopyAudioMinutes is not 5'
+  Require ($source -match '(?m)^\s+CopyAudioMinutes = 5\b') 'CopyAudioMinutes default missing'
+ }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings}
+}
+Check 'copy audio while recording reads ring and WAV during capture' {
+ $dir=Join-Path $fixture 'copy-rec';[void][IO.Directory]::CreateDirectory($dir)
+ Open-CoreWav (Join-Path $fixture 'copy-rec.wav');Write-CoreRamp 130
+ Set-CoreField '_recRunning' $true
+ try{
+  $j=[AudioEngine.CoreAudio]::BeginWriteRange(0,16000*130,$dir,'audio_rec')
+  Write-CoreRamp 10 (16000*130)   # capture goes on while the clip is written
+  $w=[Diagnostics.Stopwatch]::StartNew();while(-not $j.Done -and $w.ElapsedMilliseconds -lt 30000){Start-Sleep -Milliseconds 10}
+  Require ($j.Done -and $j.Ok) "job [$($j.Done)] [$($j.Error)]"
+  $b=[IO.File]::ReadAllBytes($j.Path)
+  Require ($b.Length -eq 44+130*32000) "length $($b.Length)"
+  $bad=[RampTool]::FirstMismatch($b,30000);Require ($bad -lt 0) "sample $bad is not the ramp"
+  Require ((Get-CoreField '_dataBytes') -eq 140*32000) "core _dataBytes $(Get-CoreField '_dataBytes')"
+ }finally{Set-CoreField '_recRunning' $false;Close-CoreWav}
+}
+Check 'clipboard busy is retried three times then reported' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-retry'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-retry.wav');Write-CoreRamp 3
+   Require ([ClipHolder]::HoldFor(150)) 'could not hold the clipboard'
+   $msg=Copy-LiveAudio -Minutes 0 -Wait
+   Require ($msg -like 'Nakopya ang audio (audio_full_*.wav)') "short hold [$msg]"
+   $f=[Windows.Forms.Clipboard]::GetFileDropList()[0];Require ([IO.File]::Exists($f)) 'clip missing'
+   $before=@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count
+   Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
+   $msg=Copy-LiveAudio -Minutes 0 -Wait
+   Require ($msg -eq 'Clipboard busy, subukan ulit') "long hold [$msg]"
+   Require ($script:copyAudioLast.Tries -eq 3) "tries $($script:copyAudioLast.Tries)"
+   Require (@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count -eq $before) 'orphan wav after a busy clipboard'
+   Start-Sleep -Milliseconds 2200
+  }finally{Close-CoreWav;$s.Dispose()}
+ }
+}
+Check 'whole-meeting copy works after the session was moved' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-moved\Recording_mv_live'
+  $live=$script:liveSessionDir;$master=Join-Path $fixture 'copy-moved\Recording_mv.wav'
+  try{
+   Open-CoreWav $master;Write-CoreRamp 130
+   [void]$ctype.GetMethod('FinalizeRecordingFile',$cflags).Invoke($null,@())
+   $s.Dispose()
+   $newWav=Join-Path $fixture 'copy-moved\Team.wav';$newLive=Join-Path $fixture 'copy-moved\Team - Live'
+   [IO.File]::Move($master,$newWav);[IO.Directory]::Move($live,$newLive)
+   [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav)
+   $script:liveSessionDir=$newLive
+   $msg=Copy-LiveAudio -Minutes 0 -Wait
+   $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+   Require ($msg -eq ('Nakopya ang audio ('+[IO.Path]::GetFileName($f)+')')) "msg [$msg]"
+   Require ([IO.Path]::GetDirectoryName($f) -eq $newLive) "folder [$f]"
+   $b=[IO.File]::ReadAllBytes($f)
+   Require ($b.Length -eq 44+130*32000) "length $($b.Length)"
+   Require ([BitConverter]::ToInt16($b,44) -eq 0 -and [BitConverter]::ToInt16($b,44+2*5) -eq 5) 'first samples'
+  }finally{Close-CoreWav;$script:liveSessionDir=''}
+ }
+}
+Check 'Start-CopyAudio names range and line clips by wall clock' {
+ Use-ClipboardGuard {
+  $s=New-CopyStore 'copy-range'
+  try{
+   Open-CoreWav (Join-Path $fixture 'copy-range.wav');Write-CoreRamp 3
+   function script:Get-Date{param([string]$Format)'143005'}
+   foreach($k in @('range','lines')){
+    Require (-not (Start-CopyAudio -From 16000 -To 48000 -Kind $k)) 'start refused'
+    $msg=Wait-CopyAudio
+    $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
+    $want=if($k -eq 'range'){'audio_142101-142103_143005.wav'}else{'audio_142101-142103_143005_2.wav'}
+    Require ([IO.Path]::GetFileName($f) -eq $want) "$k name [$f] [$msg]"
+    $b=[IO.File]::ReadAllBytes($f);Require ($b.Length -eq 44+2*32000 -and [BitConverter]::ToInt16($b,44) -eq 16000) "$k samples"
+   }
+  }finally{Remove-Item function:script:Get-Date -ErrorAction SilentlyContinue;Close-CoreWav;$s.Dispose()}
  }
 }
 Check 'hotkey presses during a busy period copy at once and are never queued' {

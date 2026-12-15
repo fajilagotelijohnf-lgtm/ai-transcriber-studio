@@ -769,6 +769,18 @@ namespace AudioEngine
         }
     }
 
+    // Spec 5.6: one Copy audio clip written by CoreAudio.BeginWriteRange on a worker thread.
+    // The UI polls Done from a WinForms timer; the other fields are final once Done is true.
+    public sealed class ClipJob
+    {
+        public volatile bool Done;
+        public bool Ok;
+        public string Path;
+        public string Error;
+        public long Written;
+        public long Total;
+    }
+
     public static class CoreAudio
     {
         static readonly Guid CLSID_MMDeviceEnumerator = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
@@ -1371,6 +1383,93 @@ namespace AudioEngine
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
             return true;
+        }
+
+        // Spec 5.6: writes [from, to), clamped to [0, RecordedSamples], into a new
+        // <dir>\<baseName>.wav (or _2 ... _1000) on a worker thread, in 10 s chunks through
+        // ReadSamples, so it works while recording and after Stop. CreateNew: MCP get_audio_clip
+        // writes the same names, and a file another writer owns is never replaced or deleted.
+        // On failure it deletes only the file it created. A new recording ends the job, because
+        // the samples would then belong to another session.
+        public static ClipJob BeginWriteRange(long from, long to, string dir, string baseName)
+        {
+            ClipJob job = new ClipJob();
+            long total = RecordedSamples;
+            if (from < 0) from = 0;
+            if (from > total) from = total;
+            if (to > total) to = total;
+            job.Total = Math.Max(0L, to - from);
+            string error = null;
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(baseName)) error = "No folder or name for the clip.";
+            else if (job.Total <= 0) error = "The range holds no recorded audio.";
+            else if (job.Total * 2 > int.MaxValue - 36) error = "The range is too long for one WAV file.";
+            if (error != null) { job.Error = error; job.Done = true; return job; }
+            long start = from;
+            long generation = Interlocked.Read(ref _recStartTicks);
+            Thread t = new Thread(delegate() { WriteRangeWorker(job, start, dir, baseName, generation); });
+            t.IsBackground = true;
+            t.Name = "ClipWriter";
+            t.Start();
+            return job;
+        }
+
+        static void WriteRangeWorker(ClipJob job, long from, string dir, string baseName, long generation)
+        {
+            FileStream fs = null;
+            string path = null;
+            bool complete = false;
+            try
+            {
+                for (int n = 1; fs == null; n++)
+                {
+                    if (n > 1000) throw new IOException("No free file name for " + baseName + ".wav.");
+                    string p = System.IO.Path.Combine(dir, n == 1 ? baseName + ".wav" : baseName + "_" + n.ToString(CultureInfo.InvariantCulture) + ".wav");
+                    if (File.Exists(p)) continue;
+                    try { fs = new FileStream(p, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16); path = p; }
+                    catch (IOException e)
+                    {
+                        // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS: another writer took this name just now.
+                        int code = e.HResult & 0xFFFF;
+                        if (code != 80 && code != 183 && !File.Exists(p)) throw;
+                    }
+                }
+                job.Path = path;
+                using (fs)
+                {
+                    BinaryWriter bw = new BinaryWriter(fs);
+                    WriteWavHeader(bw, (int)(job.Total * 2), SampleRate, 1, 16);
+                    bw.Flush();
+                    short[] buf = new short[SampleRate * 10];
+                    byte[] bytes = new byte[buf.Length * 2];
+                    long done = 0;
+                    while (done < job.Total)
+                    {
+                        if (Interlocked.Read(ref _recStartTicks) != generation) throw new InvalidOperationException("A new recording started.");
+                        int want = (int)Math.Min((long)buf.Length, job.Total - done);
+                        int got = ReadSamples(from + done, buf, want);
+                        if (got <= 0) throw new IOException("The recorded audio could not be read at sample " + (from + done).ToString(CultureInfo.InvariantCulture) + ".");
+                        Buffer.BlockCopy(buf, 0, bytes, 0, got * 2);
+                        fs.Write(bytes, 0, got * 2);
+                        done += got;
+                        Interlocked.Exchange(ref job.Written, done);
+                    }
+                    fs.Seek(0, SeekOrigin.Begin);
+                    WriteWavHeader(bw, (int)(done * 2), SampleRate, 1, 16);   // patched to what was written
+                    bw.Flush();
+                }
+                complete = true;
+                job.Ok = true;
+            }
+            catch (Exception ex) { job.Error = ex.Message; }
+            finally
+            {
+                if (!complete && path != null)
+                {
+                    try { fs.Dispose(); } catch (Exception) { }
+                    try { File.Delete(path); } catch (Exception) { }   // only our own file, never a truncated wav
+                }
+                job.Done = true;
+            }
         }
 
         static void WriteWavHeader(BinaryWriter bw, int dataBytes, int sampleRate, short channels, short bits)
@@ -4926,6 +5025,7 @@ $script:Settings = @{
     SaveFolder = [Environment]::GetFolderPath('Desktop'); Vocabulary = ''
     FileVocabulary = ''; SystemGain = 100; MicGain = 100
     CopyMinutes = 5   # Copy for AI range: 0 = whole meeting
+    CopyAudioMinutes = 5     # live v2 5.6: Copy audio quick choice: 0 = whole meeting, 1, 5, 10 or 30
     UseSnapshots = $true; SnapshotTarget = 'monitor:0'   # monitor:<n> or window:<exe>|<title>
     RecordScreen = $false   # spec 5.8: optional low-fps screen recording, off by default
     LiveThreads = 0          # live v2 5.1.4: 0 = auto (min(LiveThreadsAutoCap, Threads)); 4-12 = fixed
@@ -5120,6 +5220,19 @@ function Get-SplitArrowGlyphBounds {
     $size = [System.Windows.Forms.TextRenderer]::MeasureText([string][char]0x25BE, $Font)
     $gw = [Math]::Min($size.Width, $zone.Width)
     return [System.Drawing.Rectangle]::new($zone.Left + [int](($zone.Width - $gw) / 2), [int](($Height - $size.Height) / 2), $gw, $size.Height)
+}
+
+# Spec 5.6 A: the Copy audio quick menu. Tag = minutes (0 = whole meeting); -1 opens the range
+# dialog (Task 16). The remembered choice shows as the item's check mark.
+function New-CopyAudioMenu {
+    $m = New-Object System.Windows.Forms.ContextMenuStrip
+    $opts = @(@('Huling 1 min', 1), @('Huling 5 min', 5), @('Huling 10 min', 10), @('Huling 30 min', 30), @('Buong meeting', 0), @(('Pumili ng oras' + [char]0x2026), -1))
+    foreach ($opt in $opts) {
+        $mi = New-Object System.Windows.Forms.ToolStripMenuItem($opt[0])
+        $mi.Tag = [int]$opt[1]
+        [void]$m.Items.Add($mi)
+    }
+    return $m
 }
 
 # Owner-drawn button with hover/press states; WinForms flat buttons cannot do
@@ -6056,7 +6169,7 @@ function Set-DonePanel {
 $rowW = $CardW - 45
 $gap = 8
 $wRecord = [int][Math]::Round($rowW * 0.40)   # Record is 40% of the row
-$wAudio = 120; $wSnap = 150; $wCopy = $rowW - $wRecord - $wAudio - $wSnap - ($gap * 3)
+$wAudio = 150; $wSnap = 120; $wCopy = $rowW - $wRecord - $wAudio - $wSnap - ($gap * 3)
 $btnRecord = New-AppButton -Text 'Start Recording' -X 20 -Y ($ContentH - 560 - 68) -W $wRecord -H 46 -Kind 'Danger' -Font $FontBtn -Radius 10
 $btnRecord.Anchor = 'Left,Right,Bottom'
 $cardFeed.Controls.Add($btnRecord)
@@ -6075,9 +6188,14 @@ $btnSnapshot.Anchor = 'Right,Bottom'
 $btnSnapshot.Enabled = $false
 $cardFeed.Controls.Add($btnSnapshot)
 
+# Spec 5.6 A: a split button. The face stays 'Copy audio' (the menu check shows the remembered
+# choice) until Task 19 gives the face the longer Get-CopyAudioButtonText text.
 $btnCopyAudio = New-AppButton -Text 'Copy audio' -X (20 + $rowW - $wAudio) -Y ($ContentH - 560 - 68) -W $wAudio -H 46 -Kind 'Subtle' -Radius 10
 $btnCopyAudio.Anchor = 'Right,Bottom'
+$btnCopyAudio.SplitArrow = $true
 $cardFeed.Controls.Add($btnCopyAudio)
+$mnuCopyAudio = New-CopyAudioMenu
+$btnCopyAudio.ContextMenuStrip = $mnuCopyAudio
 
 $mnuCopyAi = New-Object System.Windows.Forms.ContextMenuStrip
 foreach ($opt in @(@('Buong meeting', 0), @('Huling 5 min', 5), @('Huling 15 min', 15))) {
@@ -7149,8 +7267,6 @@ function Add-LiveChunkLine {
 }
 
 # ---- Copy for AI / Copy audio / toast ---------------------------------------
-$script:CopyAudioSnapshotMaxSamples = 16000 * 60 * 20   # longer ranges stream to disk instead of buffering
-
 function Get-CopyRangeLabel {
     param([int]$Minutes)
     if ($Minutes -le 0) { return 'buong meeting' }
@@ -7248,78 +7364,153 @@ function Copy-ForAi {
     } finally { if ($null -ne $bitmap) { $bitmap.Dispose() } }
 }
 
-# Streams [From, To) of the recording into a 16 kHz mono WAV without holding it all in memory.
-function Write-WavStream {
-    param([long]$From, [long]$To, [string]$Path)
-    $len = $To - $From
-    if ($len -le 0 -or $len -gt 1000000000) { return $false }
-    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read, 65536)   # never replaces a clip
-    $complete = $false
-    try {
-        $bw = New-Object IO.BinaryWriter($fs)
-        $dataBytes = [int]($len * 2)
-        $bw.Write([byte[]][char[]]'RIFF'); $bw.Write([int](36 + $dataBytes)); $bw.Write([byte[]][char[]]'WAVE')
-        $bw.Write([byte[]][char[]]'fmt '); $bw.Write([int]16); $bw.Write([int16]1); $bw.Write([int16]1)
-        $bw.Write([int]16000); $bw.Write([int]32000); $bw.Write([int16]2); $bw.Write([int16]16)
-        $bw.Write([byte[]][char[]]'data'); $bw.Write($dataBytes)
-        $buf = New-Object 'int16[]' 160000
-        $bytes = New-Object 'byte[]' 320000
-        $done = [long]0
-        while ($done -lt $len) {
-            $want = [int][Math]::Min(160000, $len - $done)
-            $n = [AudioEngine.CoreAudio]::ReadSamples($From + $done, $buf, $want)
-            if ($n -le 0) { return $false }
-            [Buffer]::BlockCopy($buf, 0, $bytes, 0, $n * 2)
-            $fs.Write($bytes, 0, $n * 2)
-            $done += $n
+# Spec 5.6: the remembered Copy audio quick choice (0 = whole meeting); anything else reads as 5.
+function Get-CopyAudioMinutes {
+    $m = $null
+    try { $m = $script:Settings['CopyAudioMinutes'] } catch { }
+    if ($m -is [int] -and @(0, 1, 5, 10, 30) -contains $m) { return [int]$m }
+    return 5
+}
+
+# The face text for the remembered choice. Task 19 puts it on $btnCopyAudio (after STATE).
+function Get-CopyAudioButtonText {
+    param([int]$Minutes)
+    if ($Minutes -le 0) { return 'Copy audio (buong meeting)' }
+    return 'Copy audio ({0} min)' -f $Minutes
+}
+
+# Spec 5.6 mechanics: writes [From, To) of the current session into its folder on a C# worker
+# thread (CoreAudio.BeginWriteRange); $copyAudioTimer then puts the file on the clipboard.
+# Names: audio_full_<now>, audio_last<N>min_<now>, and audio_<from>-<to>_<now> for a range or
+# selected lines, where from/to are wall clock (StartLocal + sample * 625 ticks).
+# Returns a toast text when it cannot start, '' once the job runs.
+function Start-CopyAudio {
+    param([long]$From, [long]$To, [ValidateSet('full', 'last', 'range', 'lines')][string]$Kind = 'full', [int]$Minutes = 0)
+    $dir = [string]$script:liveSessionDir
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { return 'Wala pang live recording' }
+    $total = [long][AudioEngine.CoreAudio]::RecordedSamples
+    if ($total -le 0) { return 'Wala pang audio' }
+    if ($null -ne $script:copyAudioJob) { return ('Sinusulat ang audio' + [char]0x2026) }   # one clip at a time
+    $from = [Math]::Max([long]0, [Math]::Min([long]$From, $total))
+    $to = [Math]::Max($from, [Math]::Min([long]$To, $total))
+    $stamp = Get-Date -Format 'HHmmss'
+    if ($Kind -eq 'full') { $base = 'audio_full_' + $stamp }
+    elseif ($Kind -eq 'last') { $base = 'audio_last' + $Minutes + 'min_' + $stamp }
+    else {
+        $startLocal = if ($null -ne $script:liveStore) { [DateTime]$script:liveStore.Info.StartLocal } else { [AudioEngine.CoreAudio]::RecordingStartUtc.ToLocalTime() }
+        $base = 'audio_' + $startLocal.AddTicks($from * 625).ToString('HHmmss') + '-' + $startLocal.AddTicks($to * 625).ToString('HHmmss') + '_' + $stamp
+    }
+    $job = [AudioEngine.CoreAudio]::BeginWriteRange($from, $to, $dir, $base)
+    $script:copyAudioJob = @{ Job = $job; Kind = $Kind; Tries = 0; Message = '' }
+    if ($null -ne $copyAudioTimer) { $copyAudioTimer.Start() }
+    return ''
+}
+
+function Complete-CopyAudio {
+    param([string]$Message)
+    $st = $script:copyAudioJob
+    if ($null -ne $st) { $st.Message = $Message }
+    $script:copyAudioLast = $st
+    $script:copyAudioJob = $null
+    if ($null -ne $copyAudioTimer) { $copyAudioTimer.Stop() }
+    Show-Toast $Message
+}
+
+# $copyAudioTimer tick (100 ms). While the worker writes a range over 60 s it shows the progress;
+# once it is done it puts the file on the clipboard. A busy clipboard is tried on 3 consecutive
+# ticks (~300 ms) without blocking the UI; if it stays busy, the clip (our own file) is deleted.
+function Step-CopyAudio {
+    $st = $script:copyAudioJob
+    if ($null -eq $st) { if ($null -ne $copyAudioTimer) { $copyAudioTimer.Stop() }; return }
+    $job = $st.Job
+    if (-not $job.Done) {
+        if ($job.Total -gt 16000 * 60) {
+            $pct = [int][Math]::Floor(100.0 * $job.Written / [Math]::Max([long]1, $job.Total))
+            Show-Toast (('Sinusulat ang audio' + [char]0x2026 + ' {0}%') -f $pct)
         }
-        $bw.Flush()
-        $complete = $true
-        return $true
-    } finally {
-        $fs.Dispose()
-        if (-not $complete) { try { [IO.File]::Delete($Path) } catch { } }   # never leave a truncated wav behind
+        return
+    }
+    if (-not $job.Ok) {
+        Write-AppLog ('Copy audio failed: ' + [string]$job.Error)
+        Complete-CopyAudio 'Hindi makopya ang audio'
+        return
+    }
+    $st.Tries++
+    try {
+        $list = New-Object System.Collections.Specialized.StringCollection
+        [void]$list.Add($job.Path)
+        $data = New-Object System.Windows.Forms.DataObject
+        $data.SetFileDropList($list)
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 1, 0)
+        Complete-CopyAudio ('Nakopya ang audio (' + [IO.Path]::GetFileName($job.Path) + ')')
+    } catch {
+        $err = $_
+        $busy = Test-ClipboardBusy $err
+        if ($busy -and $st.Tries -lt 3) { return }   # try again on the next tick
+        try { [IO.File]::Delete($job.Path) } catch { }   # no orphan wav (only our own file)
+        if ($busy) { Complete-CopyAudio 'Clipboard busy, subukan ulit' }
+        else { Complete-CopyAudio ('Hindi makopya ang audio: ' + $err.Exception.Message) }
     }
 }
 
-# Writes the last N minutes (0 = whole recording) into the session folder and
-# puts the file on the clipboard as a file drop. Returns the toast text.
+# Copy-LiveAudio -Wait (tests only): pumps the message loop and steps the job every 100 ms, as
+# $copyAudioTimer does, until it is finished. Returns the final toast text.
+function Wait-CopyAudio {
+    if ($null -ne $copyAudioTimer) { $copyAudioTimer.Stop() }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $next = 100
+    while ($null -ne $script:copyAudioJob -and $sw.ElapsedMilliseconds -lt 600000) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 10
+        if ($sw.ElapsedMilliseconds -ge $next) { Step-CopyAudio; $next = $sw.ElapsedMilliseconds + 100 }
+    }
+    if ($null -ne $script:copyAudioJob) { if ($null -ne $copyAudioTimer) { $copyAudioTimer.Start() }; return ('Sinusulat ang audio' + [char]0x2026) }
+    return [string]$script:copyAudioLast.Message
+}
+
+# Copies the last N minutes (0 = whole recording) of the current session: while recording, and
+# after Stop until the next Record. Returns the toast text when it cannot start, else '' (the
+# timer shows the result), or with -Wait the final text.
 function Copy-LiveAudio {
-    param([int]$Minutes = 0)
-    $dir = [string]$script:liveSessionDir
-    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { return 'Wala pang live recording' }
-    $total = [AudioEngine.CoreAudio]::RecordedSamples
-    if ($total -le 0) { return 'Wala pang audio' }
+    param([int]$Minutes = 0, [switch]$Wait)
+    $total = [long][AudioEngine.CoreAudio]::RecordedSamples
     $from = if ($Minutes -le 0) { [long]0 } else { [Math]::Max([long]0, $total - [long]$Minutes * 60 * 16000) }
-    $stamp = Get-Date -Format 'HHmmss'
-    $base = if ($Minutes -le 0) { "audio_full_$stamp" } else { "audio_last${Minutes}min_$stamp" }
-    # MCP get_audio_clip uses the same names in this folder: take a free one (_2, _3, ...)
-    # and create it new, so another writer's clip is never replaced or deleted.
-    $name = $base + '.wav'
-    for ($n = 2; [IO.File]::Exists((Join-Path $dir $name)); $n++) { $name = $base + '_' + $n + '.wav' }
-    $path = Join-Path $dir $name
-    $prevCursor = [System.Windows.Forms.Cursor]::Current
-    $keep = $false
-    $written = $false
-    try {
-        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
-        $ok = if (($total - $from) -le $script:CopyAudioSnapshotMaxSamples) { [AudioEngine.CoreAudio]::SnapshotRange($from, $total, $path) }
-              else { Write-WavStream -From $from -To $total -Path $path }
-        if (-not $ok) { return 'Hindi makopya ang audio' }
-        $written = $true
-        $list = New-Object System.Collections.Specialized.StringCollection
-        [void]$list.Add($path)
-        $data = New-Object System.Windows.Forms.DataObject
-        $data.SetFileDropList($list)
-        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
-        $keep = $true
-        return 'Nakopya ang audio (' + $name + ')'
-    } catch {
-        if (Test-ClipboardBusy $_) { return 'Clipboard busy, subukan ulit' }
-        return 'Hindi makopya ang audio: ' + $_.Exception.Message
-    } finally {
-        [System.Windows.Forms.Cursor]::Current = $prevCursor
-        if ($written -and -not $keep) { try { [IO.File]::Delete($path) } catch { } }   # busy clipboard: no orphan wav (only our own file)
+    $kind = if ($Minutes -le 0) { 'full' } else { 'last' }
+    $msg = Start-CopyAudio -From $from -To $total -Kind $kind -Minutes $Minutes
+    if ($msg -or -not $Wait) { return $msg }
+    return Wait-CopyAudio
+}
+
+# Saves the quick choice at once and moves the menu check mark to it. CopyMinutes (Copy for AI)
+# is its own setting and stays as it is.
+function Set-CopyAudioMinutes {
+    param([int]$Minutes)
+    if (@(0, 1, 5, 10, 30) -notcontains $Minutes) { $Minutes = 5 }
+    $script:Settings.CopyAudioMinutes = $Minutes
+    if ($null -ne $mnuCopyAudio) { foreach ($mi in $mnuCopyAudio.Items) { $mi.Checked = ([int]$mi.Tag -eq $Minutes) } }
+    Export-AppSettings
+}
+
+# Button main part: copy with the remembered choice.
+function Invoke-CopyAudio {
+    Show-Toast (Copy-LiveAudio -Minutes (Get-CopyAudioMinutes))
+}
+
+# A quick-menu pick is remembered and copies at once, as Copy for AI's menu does.
+# -1 is "Pumili ng oras..." (spec 5.6 B): the range dialog, which Task 16 adds.
+function Invoke-CopyAudioMenuItem {
+    param([int]$Tag)
+    if ($Tag -lt 0) { return }
+    Set-CopyAudioMinutes $Tag
+    Show-Toast (Copy-LiveAudio -Minutes $Tag)
+}
+
+function Initialize-CopyAudioMenu {
+    param($Menu)
+    $m = Get-CopyAudioMinutes
+    foreach ($mi in $Menu.Items) {
+        $mi.Checked = ([int]$mi.Tag -eq $m)
+        $mi.Add_Click({ param($s, $e) Invoke-CopyAudioMenuItem ([int]$s.Tag) })
     }
 }
 
@@ -8812,23 +9003,35 @@ function Show-CopyAiMenu {
     $Button.ContextMenuStrip.Show($Button, 0, $Button.Height)
 }
 
-function Initialize-CopyAiButton {
-    param($Button)
-    $script:copyMouseDownInArrow = $false
+# -OnClick is the name of the function the main part calls. The arrow state lives on the button
+# (MouseDownInArrow), so Copy for AI and Copy audio never share it.
+function Initialize-SplitButton {
+    param($Button, [string]$OnClick)
+    $Button | Add-Member -NotePropertyName MouseDownInArrow -NotePropertyValue $false -Force
+    $Button | Add-Member -NotePropertyName SplitOnClick -NotePropertyValue $OnClick -Force
     $Button.Add_MouseDown({
         param($s, $e)
         $zone = Get-SplitArrowZone $s.Width $s.Height
-        $script:copyMouseDownInArrow = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $zone.Contains($e.X, $e.Y))
+        $s.MouseDownInArrow = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $zone.Contains($e.X, $e.Y))
     })
-    $Button.Add_MouseLeave({ $script:copyMouseDownInArrow = $false })
-    $Button.Add_KeyDown({ $script:copyMouseDownInArrow = $false })
+    $Button.Add_MouseLeave({ $this.MouseDownInArrow = $false })
+    $Button.Add_KeyDown({ $this.MouseDownInArrow = $false })
     $Button.Add_Click({
         param($s, $e)
-        $arrow = $script:copyMouseDownInArrow
-        $script:copyMouseDownInArrow = $false
+        $arrow = [bool]$s.MouseDownInArrow
+        $s.MouseDownInArrow = $false
         if ($arrow) { Show-CopyAiMenu $s; return }
-        Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes)
+        & ([string]$s.SplitOnClick)
     })
+}
+
+function Invoke-CopyForAiButton {
+    Invoke-CopyForAi -Minutes ([int]$script:Settings.CopyMinutes)
+}
+
+function Initialize-CopyAiButton {
+    param($Button)
+    Initialize-SplitButton -Button $Button -OnClick 'Invoke-CopyForAiButton'
 }
 Initialize-CopyAiButton $btnCopyAi
 foreach ($mi in $mnuCopyAi.Items) {
@@ -8839,7 +9042,13 @@ foreach ($mi in $mnuCopyAi.Items) {
         Invoke-CopyForAi -Minutes $m
     })
 }
-$btnCopyAudio.Add_Click({ Show-Toast (Copy-LiveAudio -Minutes ([int]$script:Settings.CopyMinutes)) })
+Initialize-SplitButton -Button $btnCopyAudio -OnClick 'Invoke-CopyAudio'
+Initialize-CopyAudioMenu $mnuCopyAudio
+# Spec 5.6: the clip is written on a worker thread; this UI timer polls it and sets the clipboard.
+$script:copyAudioJob = $null
+$copyAudioTimer = New-Object System.Windows.Forms.Timer
+$copyAudioTimer.Interval = 100
+$copyAudioTimer.Add_Tick({ try { Step-CopyAudio } catch { $script:copyAudioJob = $null; $copyAudioTimer.Stop() } })
 
 # Global hotkey: WM_HOTKEY is counted by a C# message-only window; this UI timer
 # polls it, so no script ever runs on the message path. It runs for the whole
