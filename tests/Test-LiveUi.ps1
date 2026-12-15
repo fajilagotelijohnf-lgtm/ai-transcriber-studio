@@ -89,6 +89,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs','Exit-RecordStop',
  'Get-SessionMasterWav','Update-TranscriptHeaderPaths',
  'New-DoneSession','New-DoneEntry','Get-DoneDefaultName','Get-DoneDefaultFolder','Get-DoneTranscriptPath','Get-DoneFileList','Get-DoneMoveItems',
+ 'Write-AppLog','Sync-DoneEntryFields','Set-DoneFinishFailed','Set-PendingSaveError','Set-DoneFieldsText','Get-DoneProgressCore','Get-DoneWarningText',
  'Get-DoneStateText','Get-DoneProgressText','Get-DoneTitleText','Save-DoneEntryFields','Update-DonePanel','Show-DoneEntry','Hide-DonePanel','Set-DonePanel',
  'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
  'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Test-DoneJournalKept','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop',
@@ -1875,9 +1876,11 @@ $txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$t
 function Update-AppLayout{}   # shell-range layout; Test-Layout checks the chip
 $AppDataDir=Join-Path $fixture 'appdata';[void][IO.Directory]::CreateDirectory($AppDataDir)   # pending-save.json goes here, never to %APPDATA%
 $script:pendingPath=Join-Path $AppDataDir 'pending-save.json'
+$script:AppLogPath=Join-Path $fixture 'localappdata\AITranscriberStudio\app.log'   # the app log goes here, never to %LOCALAPPDATA%
+function Read-AppLog{if([IO.File]::Exists($script:AppLogPath)){[IO.File]::ReadAllText($script:AppLogPath)}else{''}}
 function Reset-Done{
  $script:doneEntries=New-Object Collections.ArrayList;$script:doneSeq=0;$script:doneShown=$null;$script:doneMoving=$null
- $script:doneListOn=$false;$script:doneSig='';$script:donePanelOn=$false;$script:doneStepping=$false
+ $script:doneListOn=$false;$script:doneSig='';$script:donePanelOn=$false;$script:doneStepping=$false;$script:doneFieldsLoading=$false;$script:pendingSaveError=''
  $pnlDone.Visible=$false;$btnDoneList.Visible=$false;$btnDoneList.Text='';$mnuDoneList.Items.Clear();$txtDoneName.Text='';$txtDoneFolder.Text=''
  $script:screenJobs.Clear();$script:recordingSessionActive=$false;$script:finalizing=$false
  $script:Settings.SaveFolder=Join-Path $fixture 'save-default';[void][IO.Directory]::CreateDirectory($script:Settings.SaveFolder);$script:Settings.LastSaveFolder=''
@@ -2036,7 +2039,7 @@ Check 'save waits for the final pass and the mux' {
  Require ($lblDoneFiles.Text.Contains('Screen recording (.mp4)')) "files [$($lblDoneFiles.Text)]"
  Request-DoneSave $e
  Require ($e.State -eq 'waiting') "state [$($e.State)]"
- Require ($txtDoneName.ReadOnly -and -not $btnDoneSave.Enabled -and -not $btnDoneBrowse.Enabled) 'fields still editable while waiting'
+ Require (-not $txtDoneName.ReadOnly -and $btnDoneBrowse.Enabled -and -not $btnDoneSave.Enabled) 'name or folder locked while waiting (spec 5.5), or I-save dito still on'
  for($i=0;$i -lt 3;$i++){Step-DoneSaves}
  Require ($null -eq $e.Mover -and $e.State -eq 'waiting') 'moved while the final pass runs'
  Require ($lblDoneProgress.Text -ceq 'Ise-save pagkatapos ng final transcript') "progress [$($lblDoneProgress.Text)]"
@@ -2174,6 +2177,7 @@ Check 'save errors leave everything in place and show a plain message' {
  Require (@((Read-Pending).entries).Count -eq 0) 'pending entry kept although nothing moved'
  Require (-not $txtDoneName.ReadOnly -and $btnDoneSave.Enabled -and $btnDoneBrowse.Enabled) 'fields not editable again after the error'
  Require ($script:Settings.LastSaveFolder -eq '') 'LastSaveFolder set by a failed save'
+ Require ((Read-AppLog).Contains('missing') -and (Read-AppLog).Contains($folder)) "the failed move is not in the app log: $(Read-AppLog)"
  # The other kinds, exactly.
  $F='D:\Pulong'
  Require ((Get-DoneErrorText 'denied' $F $F) -ceq ('Walang pahintulot magsulat sa folder: D:\Pulong'+$tail)) 'denied'
@@ -2230,6 +2234,128 @@ Check 'a failed move that kept its journal cannot be retried and keeps the journ
  Require (-not (Test-DoneJournalKept $e)) 'still kept after recovery'
  Update-DonePanel
  Require ($btnDoneSave.Enabled -and -not $txtDoneName.ReadOnly) 'Save stays off after the journal is gone'
+}
+
+# ---- Ruling 16 fix wave (spec 5.5): edits while waiting, a throwing completion, logged failures ----
+Check 'name and folder stay editable while the save waits; an edit re-targets the pending save' {
+ Reset-Done
+ $f=New-DoneFixture 'retarget'
+ $job=New-StubJob 'transcribing' 40;$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $os=New-DoneSession -SessionDir (Join-Path $fixture 'other_live') -MasterWav (Join-Path $fixture 'other.wav') -StartLocal ([datetime]'2026-12-15 09:00:00') -Duration '00:01:00'
+ $other=New-DoneEntry -Session $os
+ $folder=New-SaveFolder;$folder2=New-SaveFolder
+ # The app wires TextChanged to Sync-DoneEntryFields; the stand-ins get the same handler here.
+ $sync={ Sync-DoneEntryFields }
+ $txtDoneName.Add_TextChanged($sync);$txtDoneFolder.Add_TextChanged($sync)
+ try{
+  Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+  Request-DoneSave $e
+  Require ($e.State -eq 'waiting') "state [$($e.State)]"
+  Require (-not $txtDoneName.ReadOnly -and $btnDoneBrowse.Enabled) 'name or folder locked while the save waits'
+  Require (-not $btnDoneSave.Enabled) 'I-save dito still on while the save already waits'
+  $txtDoneName.Text='Team Renamed';$txtDoneFolder.Text=$folder2
+  Require ($e.Name -ceq 'Team Renamed' -and $e.Folder -eq $folder2) "entry not re-targeted [$($e.Name)] [$($e.Folder)]"
+  $x=@((Read-Pending).entries)
+  Require ($x.Count -eq 1 -and $x[0].name -ceq 'Team Renamed' -and $x[0].folder -eq $folder2 -and $x[0].journal -eq '') "pending-save.json not re-targeted: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
+  Require ($e.State -eq 'waiting' -and $lblDoneProgress.Text -ceq 'Ise-save pagkatapos ng final transcript') "an edit changed the wait [$($e.State)] [$($lblDoneProgress.Text)]"
+  # Showing another entry loads its own fields and changes neither entry.
+  Show-DoneEntry -Entry $other
+  Require ($other.Name -ceq 'Meeting 2026-12-15 09-00' -and $other.Folder -eq $script:Settings.SaveFolder) "the other entry took the typed fields [$($other.Name)] [$($other.Folder)]"
+  Require ($e.Name -ceq 'Team Renamed' -and $e.Folder -eq $folder2) "the waiting entry changed when another was shown [$($e.Name)] [$($e.Folder)]"
+  Show-DoneEntry -Entry $e
+  Require ($txtDoneName.Text -ceq 'Team Renamed' -and $txtDoneFolder.Text -eq $folder2) 'the fields were not reloaded'
+  # Names resolve at move start: the last edit (sanitized there) is the target.
+  $txtDoneName.Text='Team Final.'
+  Require ((@((Read-Pending).entries)[0]).name -ceq 'Team Final.') 'the last edit is not in pending-save.json'
+  $job.State='done';$job.FinalTranscript=$f.Txt
+  Step-DoneUntil $e
+  Require ($e.State -eq 'saved') "state [$($e.State)] [$($e.Message)]"
+  foreach($n in @('Team Final.wav','Team Final - Transcript.txt','Team Final - Live\status.json')){Require ([IO.File]::Exists((Join-Path $folder2 $n))) "missing $n in the edited folder"}
+  Require (@(Get-ChildItem -LiteralPath $folder).Count -eq 0) 'files went to the first folder'
+  Require ($e.Name -ceq 'Team Final' -and $txtDoneName.Text -ceq 'Team Final') "name not sanitized at move start [$($e.Name)] [$($txtDoneName.Text)]"
+  Require ($txtDoneName.ReadOnly -and -not $btnDoneBrowse.Enabled -and -not $btnDoneSave.Enabled) 'fields editable after the save'
+  Require ($other.Name -ceq 'Meeting 2026-12-15 09-00') 'the other entry changed'
+ }finally{$txtDoneName.Remove_TextChanged($sync);$txtDoneFolder.Remove_TextChanged($sync)}
+ Require ($source -match '\$txtDoneName\.Add_TextChanged\(\{\s*try \{ Sync-DoneEntryFields \} catch \{ \}\s*\}\)') 'the name box is not wired to Sync-DoneEntryFields'
+ Require ($source -match '\$txtDoneFolder\.Text = \$dlg\.SelectedPath; Sync-DoneEntryFields') 'Palitan does not re-target the pending save'
+}
+
+Check 'an exception while completing a move marks the entry as error, never moving forever' {
+ Reset-Done
+ $f=New-DoneFixture 'throw'
+ $job=New-StubJob 'done';$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live;$job.FinalTranscript=$f.Txt
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ $real=${function:Complete-DoneMove}
+ $threw=$null
+ try{
+  Set-Item -Path function:script:Complete-DoneMove -Value {param($Entry) throw 'boom in Complete-DoneMove'}
+  Request-DoneSave $e
+  for($i=0;$i -lt 400 -and $e.State -ne 'error';$i++){try{Step-DoneSaves}catch{$threw=$_.Exception.Message};if($e.State -eq 'moving'){Start-Sleep -Milliseconds 10}}
+ }finally{Set-Item -Path function:script:Complete-DoneMove -Value $real}
+ Require ($null -eq $threw) "Step-DoneSaves threw [$threw]"
+ Require ($e.State -eq 'error') "state [$($e.State)] (stuck moving)"
+ Require ($null -eq $script:doneMoving -and $null -eq $e.Mover) 'the entry still holds its mover'
+ Require ($e.Message.Contains('boom in Complete-DoneMove') -and -not $e.Message.Contains('Walang nailipat') -and $e.Message.Contains($folder)) "message [$($e.Message)]"
+ Require ($lblDoneProgress.Text -ceq $e.Message) "panel [$($lblDoneProgress.Text)]"
+ Require ((Get-DoneStateText $e) -ceq 'Hindi na-save') "chip [$(Get-DoneStateText $e)]"
+ Require ((Read-AppLog).Contains('boom in Complete-DoneMove')) "not in the app log: $(Read-AppLog)"
+ Require (@((Read-Pending).entries).Count -eq 0) "pending-save.json still names a finished move: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
+ for($i=0;$i -lt 3;$i++){Step-DoneSaves}
+ Require ($e.State -eq 'error' -and $null -eq $script:doneMoving) 'the entry left the error state by itself'
+}
+
+Check 'a status.json the save could not update is logged and shown, not a plain Na-save' {
+ Reset-Done
+ $f=New-DoneFixture 'stale'
+ $job=New-StubJob 'done';$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live;$job.FinalTranscript=$f.Txt
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ $st=Join-Path $f.Live 'status.json';$newSt=Join-Path $folder 'Team - Live\status.json'
+ [IO.File]::SetAttributes($st,[IO.FileAttributes]::ReadOnly)   # the move keeps it; the rewrite cannot replace it
+ try{
+  Request-DoneSave $e
+  Step-DoneUntil $e
+  Require ($e.State -eq 'saved') "state [$($e.State)] [$($e.Message)]"
+  Require ([IO.File]::Exists($newSt) -and [IO.File]::Exists((Join-Path $folder 'Team.wav'))) 'the set did not move'
+  Require ((Read-StatusAt (Join-Path $folder 'Team - Live')).masterWav -eq $f.Master) 'status.json was rewritten after all (the stand-in failure did not happen)'
+  $chip=Get-DoneStateText $e
+  Require ($chip -cne ($tick+' Na-save') -and $chip -ceq 'Na-save, may babala') "chip [$chip]"
+  $p=$lblDoneProgress.Text
+  Require (-not $p.StartsWith($tick) -and $p.Contains('status.json') -and $p.Contains($folder) -and $p.Contains('app.log')) "panel [$p]"
+  Require ((Read-AppLog).Contains('status.json') -and (Read-AppLog).Contains('Team')) "not in the app log: $(Read-AppLog)"
+ }finally{foreach($p in @($st,$newSt)){if([IO.File]::Exists($p)){[IO.File]::SetAttributes($p,[IO.FileAttributes]::Normal)}}}
+ Require ($source -match "\`$script:AppLogPath\s*=\s*Join-Path \`$env:LOCALAPPDATA 'AITranscriberStudio\\app\.log'") 'the app log is not under LOCALAPPDATA'
+}
+
+Check 'a pending-save.json that cannot be written is logged and shown' {
+ Reset-Done
+ $f=New-DoneFixture 'nopend'
+ $job=New-StubJob 'transcribing' 10;$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $folder=New-SaveFolder
+ Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+ $saved=$script:AppDataDir
+ $blocker=Join-Path $fixture ('blocker-'+[guid]::NewGuid().ToString('N').Substring(0,6));[IO.File]::WriteAllText($blocker,'x')
+ try{
+  $script:AppDataDir=Join-Path $blocker 'appdata'   # under a file: nothing can be written there
+  Request-DoneSave $e
+  Require ($e.State -eq 'waiting') "state [$($e.State)]"
+  $p=$lblDoneProgress.Text
+  Require ($p.StartsWith('Ise-save pagkatapos ng final transcript') -and $p.Contains('pending-save.json')) "panel [$p]"
+  Require ((Read-AppLog).Contains('pending-save.json')) "not in the app log: $(Read-AppLog)"
+ }finally{$script:AppDataDir=$saved}
+ # Written again: the warning goes away.
+ Write-PendingSaves
+ Update-DonePanel
+ Require ($lblDoneProgress.Text -ceq 'Ise-save pagkatapos ng final transcript') "panel after a good write [$($lblDoneProgress.Text)]"
+ Require (@((Read-Pending).entries).Count -eq 1) 'the good write did not land'
+ $job.State='done';$job.FinalTranscript=$f.Txt
+ Step-DoneUntil $e
+ Require ($e.State -eq 'saved') "state [$($e.State)] [$($e.Message)]"
 }
 
 Check 'Bagong recording never starts capture' {

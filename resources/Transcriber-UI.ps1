@@ -6289,6 +6289,7 @@ $script:chunkStartSample    = [long]0
 $script:LiveVadFile         = 'ggml-silero-v6.2.0.bin'
 $script:LiveServerLoadTimeoutMs = 15000
 $script:LivePointerPath     = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\current-session.json'
+$script:AppLogPath          = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\app.log'   # Write-AppLog: failures the owner may need later
 $script:LiveThreadsAutoCap  = 9       # whisper-server threads when the LiveThreads setting is auto (0); picked by the Task 5 bench
 # Show-AppPrompt: a harness may preset answers (id -> answer, or an array used in order).
 if ($null -eq $script:PromptAnswers) { $script:PromptAnswers = @{} }
@@ -9187,7 +9188,32 @@ $script:doneShown    = $null    # the entry the panel shows
 $script:doneMoving   = $null    # the entry whose SessionMove runs (one at a time)
 $script:doneSig      = ''       # what the chip and the panel last showed
 $script:doneStepping = $false
+$script:doneFieldsLoading = $false   # Show-DoneEntry / Request-DoneSave fill the boxes: TextChanged must not copy them
+$script:pendingSaveError  = ''       # the last pending-save.json write failure ('' when the last write worked)
 $script:DoneSuffixes = @('.wav', ' - Transcript.txt', '.json', '.wav.transcription.log', ' - Screen.mp4', ' - Screen.mkv', ' - Live')
+
+# One line, with the local time, appended to %LOCALAPPDATA%\AITranscriberStudio\app.log. Kept for
+# failures the panel can only summarize (which file, which exception). Never throws; past 1 MB the
+# log starts over (the previous one is kept as app.log.old).
+function Write-AppLog {
+    param([string]$Text)
+    $path = [string]$script:AppLogPath
+    if (-not $path -or -not $Text) { return }
+    try {
+        $dir = [IO.Path]::GetDirectoryName($path)
+        if ($dir -and -not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        try {
+            $fi = New-Object IO.FileInfo($path)
+            if ($fi.Exists -and $fi.Length -gt 1MB) {
+                $old = $path + '.old'
+                if ([IO.File]::Exists($old)) { [IO.File]::Delete($old) }
+                [IO.File]::Move($path, $old)
+            }
+        } catch { }
+        $line = [DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + ' ' + ($Text -replace "[`r`n]+", ' ') + "`r`n"
+        [IO.File]::AppendAllText($path, $line, (New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
 
 # The Stop part's record of a stopped session, read before the job takes its own copies.
 function New-DoneSession {
@@ -9222,7 +9248,7 @@ function New-DoneEntry {
     $entry = @{
         Id = [int]$script:doneSeq; Session = $Session; Job = $Job
         Name = (Get-DoneDefaultName $Session.StartLocal); Folder = (Get-DoneDefaultFolder)
-        State = 'idle'; Message = ''; Mover = $null; Journal = ''; Map = $null
+        State = 'idle'; Message = ''; Warning = ''; Mover = $null; Journal = ''; Map = $null
     }
     if ($null -eq $script:doneEntries) { $script:doneEntries = New-Object System.Collections.ArrayList }
     [void]$script:doneEntries.Add($entry)
@@ -9321,7 +9347,10 @@ function Get-DoneStateText {
     param($Entry)
     $ell = [string][char]0x2026
     switch ([string]$Entry.State) {
-        'saved'  { return ([string][char]0x2713 + ' Na-save') }
+        'saved'  {
+            if ($Entry.Warning) { return 'Na-save, may babala' }   # moved, but the app could not follow it everywhere
+            return ([string][char]0x2713 + ' Na-save')
+        }
         'moving' { return ('Inililipat' + $ell) }
         'error'  { return 'Hindi na-save' }
     }
@@ -9336,12 +9365,27 @@ function Get-DoneStateText {
     return ([string][char]0x2713 + ' Handa')
 }
 
-# The panel's progress line (same table).
+# The panel's progress line (same table). A save still pending says so when pending-save.json
+# could not be written (a close now would lose it).
 function Get-DoneProgressText {
+    param($Entry)
+    $t = Get-DoneProgressCore $Entry
+    if ($script:pendingSaveError -and @('waiting', 'moving') -contains [string]$Entry.State) {
+        $t += ' Babala: hindi maisulat ang pending-save.json (' + [string]$script:pendingSaveError + '); kapag isinara ang app bago matapos ang pag-save, hindi na ito maitutuloy.'
+    }
+    return $t
+}
+
+function Get-DoneProgressCore {
     param($Entry)
     $ell = [string][char]0x2026
     switch ([string]$Entry.State) {
         'saved'  {
+            if ($Entry.Warning) {
+                $t = 'Na-save sa ' + [string]$Entry.Folder + '.'
+                if ($Entry.Message) { $t += ' ' + [string]$Entry.Message }
+                return ($t + ' ' + [string]$Entry.Warning)
+            }
             $t = [string][char]0x2713 + ' Na-save sa ' + [string]$Entry.Folder
             if ($Entry.Message) { $t += ' ' + [string]$Entry.Message }   # a leftover old copy
             return $t
@@ -9372,13 +9416,41 @@ function Test-DoneJournalKept {
     try { return [IO.File]::Exists([string]$Entry.Journal) } catch { return $true }
 }
 
-# Copies the typed name and folder into the entry the panel shows, while they are still editable.
+# Copies the typed name and folder into the entry the panel shows, while they are still editable:
+# idle, error, and waiting (spec 5.5: the owner may type the name and choose the folder while the
+# final pass runs; Start-DoneMove resolves the names only when the move begins).
 function Save-DoneEntryFields {
     $e = $script:doneShown
-    if ($null -eq $e -or @('idle', 'error') -notcontains [string]$e.State) { return }
+    if ($null -eq $e -or @('idle', 'error', 'waiting') -notcontains [string]$e.State) { return }
     if (Test-DoneJournalKept $e) { return }
     $e.Name = [string]$txtDoneName.Text
     $e.Folder = [string]$txtDoneFolder.Text
+}
+
+# $txtDoneName TextChanged and Palitan: the typed fields go into the shown entry; a save that
+# waits is re-targeted, pending-save.json included.
+function Sync-DoneEntryFields {
+    if ($script:doneFieldsLoading) { return }
+    $e = $script:doneShown
+    if ($null -eq $e) { return }
+    $name = [string]$e.Name
+    $folder = [string]$e.Folder
+    Save-DoneEntryFields
+    if ([string]$e.State -eq 'waiting' -and ($name -cne [string]$e.Name -or $folder -cne [string]$e.Folder)) {
+        Write-PendingSaves
+        $script:doneSig = ''
+    }
+}
+
+# Fills the boxes from an entry without TextChanged copying them back (into whichever entry).
+function Set-DoneFieldsText {
+    param([string]$Name, [string]$Folder)
+    $was = [bool]$script:doneFieldsLoading
+    $script:doneFieldsLoading = $true
+    try {
+        $txtDoneName.Text = $Name
+        $txtDoneFolder.Text = $Folder
+    } finally { $script:doneFieldsLoading = $was }
 }
 
 # Refreshes the panel from the entry it shows (never touches the typed fields).
@@ -9390,26 +9462,25 @@ function Update-DonePanel {
     $lblDoneCost.Visible = ([double]$e.Session.CloudSeconds -gt 0)
     $prefix = if ($e.State -eq 'saved') { 'Nailipat: ' } else { 'Ililipat: ' }
     $lblDoneFiles.Text = $prefix + ((Get-DoneFileList $e) -join (' ' + [char]0xB7 + ' '))
-    $locked = (@('waiting', 'moving', 'saved') -contains [string]$e.State) -or (Test-DoneJournalKept $e)
+    $locked = (@('moving', 'saved') -contains [string]$e.State) -or (Test-DoneJournalKept $e)
     $txtDoneName.ReadOnly = $locked
     $btnDoneBrowse.Enabled = -not $locked
-    $btnDoneSave.Enabled = -not $locked
+    $btnDoneSave.Enabled = -not $locked -and [string]$e.State -ne 'waiting'   # already asked; edits re-target it
     $btnDoneNew.Text = if ($script:recordingSessionActive) { 'Itago' } else { 'Bagong recording' }
 }
 
 function Show-DoneEntry {
     param($Entry)
     if ($null -eq $Entry) { return }
-    Save-DoneEntryFields
+    Sync-DoneEntryFields
     $script:doneShown = $Entry
-    $txtDoneName.Text = [string]$Entry.Name
-    $txtDoneFolder.Text = [string]$Entry.Folder
+    Set-DoneFieldsText ([string]$Entry.Name) ([string]$Entry.Folder)
     Update-DonePanel
     Set-DonePanel $true
 }
 
 function Hide-DonePanel {
-    Save-DoneEntryFields
+    Sync-DoneEntryFields
     $script:doneShown = $null
     Set-DonePanel $false
 }
@@ -9476,6 +9547,10 @@ function Get-DoneErrorText {
         'toolong'  { return ('Masyadong mahaba ang pangalan o folder path.' + $tail) }
         'leftover' { return ('Nailipat na, pero naiwan ang lumang kopya ng ' + $file + '.') }
         'kept'     { return ('Hindi natapos ang paglipat: ' + $Message + ' Tatapusin o ibabalik ito sa susunod na pagbukas ng app; huwag munang galawin ang mga file sa ' + $Folder + '.') }
+        'unfinished' {
+            $why = if ($Message) { ': ' + $Message.TrimEnd('.') + '.' } else { '.' }
+            return ('Hindi natapos ang pag-save' + $why + ' Tingnan ang mga file sa ' + $Folder + ' at sa dating folder bago subukan ulit.')
+        }
     }
     return ('Hindi nailipat: ' + $Message + $tail)
 }
@@ -9494,14 +9569,31 @@ function Write-PendingSaves {
         })
     }
     $path = [IO.Path]::Combine($AppDataDir, 'pending-save.json')
-    $json = ConvertTo-Json -InputObject ([ordered]@{ version = 1; entries = @($list.ToArray()) }) -Depth 4
     $temp = $path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    $failure = ''
     try {
+        $json = ConvertTo-Json -InputObject ([ordered]@{ version = 1; entries = @($list.ToArray()) }) -Depth 4
         [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding($false)))
         if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, [NullString]::Value) }   # a plain $null becomes '' and throws
         else { [IO.File]::Move($temp, $path) }
-    } catch { }
-    finally { if ([IO.File]::Exists($temp)) { try { [IO.File]::Delete($temp) } catch { } } }
+    } catch { $failure = [string]$_.Exception.Message; if (-not $failure) { $failure = 'unknown error' } }
+    finally { try { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } } catch { } }
+    Set-PendingSaveError $failure $path
+}
+
+# A failed pending-save.json write is logged (once per distinct failure) and shown: a toast when
+# writes start failing, and the panel line of every save still pending (Get-DoneProgressText).
+function Set-PendingSaveError {
+    param([string]$Message, [string]$Path)
+    $was = [string]$script:pendingSaveError
+    $script:pendingSaveError = [string]$Message
+    if ($Message -and $Message -cne $was) {
+        Write-AppLog ('Could not write ' + $Path + ' (pending saves are lost if the app closes now): ' + $Message)
+        if (-not $was) { try { Show-Toast 'Hindi maisulat ang pending-save.json (detalye sa app.log)' } catch { } }
+    } elseif (-not $Message -and $was) {
+        Write-AppLog ('Wrote ' + $Path + ' again.')
+    }
+    if ($Message -cne $was) { $script:doneSig = '' }
 }
 
 # The saved list, or nothing when the file is missing or unreadable. Each item has sessionDir,
@@ -9529,9 +9621,10 @@ function Request-DoneSave {
     if (Test-DoneJournalKept $Entry) { return }   # the next start finishes that move first
     $Entry.Name = [AudioEngine.SessionNames]::Sanitize([string]$Entry.Name)
     if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder }
-    if ($script:doneShown -eq $Entry) { $txtDoneName.Text = $Entry.Name; $txtDoneFolder.Text = $Entry.Folder }
+    if ($script:doneShown -eq $Entry) { Set-DoneFieldsText ([string]$Entry.Name) ([string]$Entry.Folder) }
     $Entry.State = 'waiting'
     $Entry.Message = ''
+    $Entry.Warning = ''
     $Entry.Journal = ''
     Write-PendingSaves
     if ($script:doneShown -eq $Entry) { Update-DonePanel }
@@ -9561,11 +9654,37 @@ function Set-DoneError {
     if (-not $Kind -or $Kind -eq 'crash') { $Kind = 'other' }
     $Entry.Message = Get-DoneErrorText $Kind $Path ([string]$Entry.Folder) $Message
     $Entry.State = 'error'
+    Write-AppLog ('Save "' + [string]$Entry.Name + '" to ' + [string]$Entry.Folder + ' failed (' + $Kind + '): ' + [string]$Path + ' ' + [string]$Message)
 }
 
-# Resolves the names, records the journal in pending-save.json, then starts the mover thread.
+# Completing a finished move threw (or left the entry 'moving'): the entry becomes an error that
+# says the save did not finish, the cause goes to the app log, and pending-save.json keeps the
+# entry only while its move journal is still on disk (the next start finishes that move).
+function Set-DoneFinishFailed {
+    param($Entry, [string]$Message)
+    $Entry.Mover = $null
+    $Entry.State = 'error'
+    $Entry.Message = Get-DoneErrorText 'unfinished' '' ([string]$Entry.Folder) $Message
+    Write-AppLog ('Save "' + [string]$Entry.Name + '" to ' + [string]$Entry.Folder + ' did not finish: ' + $Message)
+    try { if (-not ($Entry.Journal -and [IO.File]::Exists([string]$Entry.Journal))) { $Entry.Journal = '' } } catch { }
+    try { Write-PendingSaves } catch { }
+    $script:doneSig = ''
+}
+
+# The saved entry's warning: the parts of the app that still name the old place.
+function Get-DoneWarningText {
+    param([string[]]$Parts)
+    return ('Babala: hindi na-update ang ' + ($Parts -join ', ') + '; maaaring lumang lokasyon ang makita ng AI agent. Detalye sa app.log.')
+}
+
+# Resolves the names, records the journal in pending-save.json, then starts the mover thread. The
+# name and folder are the ones typed last (they stay editable while the save waits).
 function Start-DoneMove {
     param($Entry)
+    if ($script:doneShown -eq $Entry) { Save-DoneEntryFields }
+    $Entry.Name = [AudioEngine.SessionNames]::Sanitize([string]$Entry.Name)
+    if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder }
+    if ($script:doneShown -eq $Entry) { Set-DoneFieldsText ([string]$Entry.Name) ([string]$Entry.Folder) }
     $folder = [string]$Entry.Folder
     $err = $null
     $resolved = $null
@@ -9595,7 +9714,16 @@ function Complete-DoneMove {
     $m = $Entry.Mover
     $Entry.Mover = $null
     if ($m.Ok -or $m.ErrorKind -eq 'leftover') {
-        try { Complete-SessionMove -Entry $Entry -Map $Entry.Map } catch { }
+        # Complete-SessionMove logs each step it could not do and sets $Entry.Warning, so the
+        # entry never reads a plain "Na-save" while status.json or the pointer name the old place.
+        $Entry.Warning = ''
+        try { Complete-SessionMove -Entry $Entry -Map $Entry.Map }
+        catch {
+            $why = [string]$_.Exception.Message
+            Write-AppLog ('Save "' + [string]$Entry.Name + '" moved to ' + [string]$Entry.Folder + ', but the app could not follow it: ' + $why)
+            $Entry.Warning = Get-DoneWarningText @('status.json', 'MCP pointer')
+        }
+        if ($m.ErrorKind -eq 'leftover') { Write-AppLog ('Save "' + [string]$Entry.Name + '" left an old copy behind: ' + [string]$m.ErrorPath) }
         $Entry.State = 'saved'
         $Entry.Message = if ($m.Ok) { '' } else { Get-DoneErrorText 'leftover' ([string]$m.ErrorPath) ([string]$Entry.Folder) }
         $Entry.Journal = ''
@@ -9622,7 +9750,14 @@ function Step-DoneSaves {
         $m = $script:doneMoving
         if ($null -ne $m -and ($null -eq $m.Mover -or $m.Mover.Done)) {
             $script:doneMoving = $null
-            if ($null -ne $m.Mover) { Complete-DoneMove $m }
+            # Off doneMoving now: whatever Complete-DoneMove does, the entry must not stay 'moving'.
+            try {
+                if ($null -ne $m.Mover) { Complete-DoneMove $m }
+            } catch {
+                Set-DoneFinishFailed $m ([string]$_.Exception.Message)
+            } finally {
+                if ([string]$m.State -eq 'moving') { Set-DoneFinishFailed $m 'walang sagot ang paglipat' }
+            }
         }
         if ($null -eq $script:doneMoving) {
             foreach ($e in @($script:doneEntries)) {
@@ -9666,16 +9801,42 @@ function Complete-SessionMove {
     }
     $newSnap = ''
     if ($oldSnap -and $oldDir -and $oldSnap.StartsWith($oldDir + '\', [StringComparison]::OrdinalIgnoreCase)) { $newSnap = $newDir + $oldSnap.Substring($oldDir.Length) }
-    if ($newDir) { try { [void][AudioEngine.LiveStore]::RewriteStatusPaths($newDir, $newWav, $newTxt, $newSnap) } catch { } }
-    if ($oldDir -and $newDir -ne $oldDir) { try { [void][AudioEngine.LiveStore]::MovePointer([string]$script:LivePointerPath, $oldDir, $newDir) } catch { } }
-    if ($newTxt -and $newDir) { try { [void][AudioEngine.LiveStore]::RewriteFinalTranscriptLine([IO.Path]::Combine($newDir, 'transcript.md'), $oldTxt, $newTxt) } catch { } }
-    if ($newTxt) { try { [void](Update-TranscriptHeaderPaths -Path $newTxt -OldWav $oldWav -NewWav $newWav) } catch { } }
+    # Each step that fails (not one with nothing to do) is logged, and the entry's Warning names it.
+    $failed = New-Object System.Collections.ArrayList
+    $why = @{}
+    if ($newDir) {
+        $ok = $false
+        try { $ok = [bool][AudioEngine.LiveStore]::RewriteStatusPaths($newDir, $newWav, $newTxt, $newSnap) } catch { $why['status.json'] = $_.Exception.Message }
+        if (-not $ok -and ($why.ContainsKey('status.json') -or [IO.File]::Exists([IO.Path]::Combine($newDir, 'status.json')))) { [void]$failed.Add('status.json') }
+    }
+    if ($oldDir -and $newDir -ne $oldDir) {
+        $ptr = [string]$script:LivePointerPath
+        $ok = $false
+        try { $ok = [bool][AudioEngine.LiveStore]::MovePointer($ptr, $oldDir, $newDir) } catch { $why['MCP pointer'] = $_.Exception.Message }
+        if (-not $ok -and $ptr -and [IO.File]::Exists($ptr)) {
+            # False is normal when the pointer names another session; stale only if it still names this one.
+            $stale = $true
+            $text = Read-SharedText $ptr
+            if ($text) { try { $stale = [string]::Equals(([string]($text | ConvertFrom-Json).sessionDir).TrimEnd('\', '/'), $oldDir, [StringComparison]::OrdinalIgnoreCase) } catch { $stale = $true } }
+            if ($stale) { [void]$failed.Add('MCP pointer') }
+        }
+    }
+    if ($newTxt -and $newDir) {
+        $md = [IO.Path]::Combine($newDir, 'transcript.md')
+        $ok = $false
+        try { $ok = [bool][AudioEngine.LiveStore]::RewriteFinalTranscriptLine($md, $oldTxt, $newTxt) } catch { $why['transcript.md'] = $_.Exception.Message }
+        if (-not $ok -and [IO.File]::Exists($md)) {
+            $text = Read-SharedText $md
+            if ($null -eq $text -or $text.Contains('Final transcript: ' + $oldTxt)) { [void]$failed.Add('transcript.md') }
+        }
+    }
+    if ($newTxt) { try { [void](Update-TranscriptHeaderPaths -Path $newTxt -OldWav $oldWav -NewWav $newWav) } catch { $why['final transcript header'] = $_.Exception.Message; [void]$failed.Add('final transcript header') } }
     $current = ($oldDir -and [string]::Equals(([string]$script:liveSessionDir).TrimEnd('\', '/'), $oldDir, [StringComparison]::OrdinalIgnoreCase)) -or
                ($oldWav -and [string]::Equals([string]$script:masterWav, $oldWav, [StringComparison]::OrdinalIgnoreCase))
     $recording = [bool]$script:recordingSessionActive
     try { if ([AudioEngine.CoreAudio]::IsRecording) { $recording = $true } } catch { }
     if ($current -and -not $recording) {
-        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { }
+        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { $why['Copy audio'] = $_.Exception.Message; [void]$failed.Add('Copy audio') }
         $script:masterWav = $newWav
         if ($oldDir) { $script:liveSessionDir = $newDir }
         $snapNow = [string]$script:liveLatestSnapshot
@@ -9692,7 +9853,12 @@ function Complete-SessionMove {
         $job.MasterWav = $newWav
         if ($newTxt) { $job.FinalTranscript = $newTxt }
     }
-    if ($oldDir -and $newDir -ne $oldDir) { try { Move-RecoverySessionDir -Entry $Entry -OldDir $oldDir -NewDir $newDir } catch { } }
+    if ($oldDir -and $newDir -ne $oldDir) { try { Move-RecoverySessionDir -Entry $Entry -OldDir $oldDir -NewDir $newDir } catch { $why['recovery list'] = $_.Exception.Message; [void]$failed.Add('recovery list') } }
+    foreach ($part in $failed) {
+        $detail = if ($why.ContainsKey($part)) { ': ' + [string]$why[$part] } else { '' }
+        Write-AppLog ('Save "' + [string]$Entry.Name + '" moved to ' + $newDir + ', but ' + $part + ' was not updated' + $detail)
+    }
+    $Entry.Warning = if ($failed.Count -gt 0) { Get-DoneWarningText @($failed.ToArray()) } else { '' }
 }
 
 # The cancel-at-Stop branch (the app is closing; FormClosing deferred it during this Stop): no
@@ -10088,13 +10254,15 @@ $btnDoneList.Add_Click({ try { $mnuDoneList.Show($btnDoneList, 0, $btnDoneList.H
 $btnDoneSave.Add_Click({ try { if ($null -ne $script:doneShown) { Request-DoneSave $script:doneShown; Step-DoneSaves } } catch { } })
 $btnDoneOpen.Add_Click({ try { Invoke-DoneOpen } catch { } })
 $btnDoneNew.Add_Click({ try { Invoke-DoneNew } catch { } })
+# Typing a name re-targets a save that waits for its final pass (pending-save.json included).
+$txtDoneName.Add_TextChanged({ try { Sync-DoneEntryFields } catch { } })
 $btnDoneBrowse.Add_Click({
     try {
         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
         try {
             $dlg.Description = 'Saan ise-save ang meeting?'
             if ($txtDoneFolder.Text -and [IO.Directory]::Exists($txtDoneFolder.Text)) { $dlg.SelectedPath = $txtDoneFolder.Text }
-            if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $txtDoneFolder.Text = $dlg.SelectedPath; Save-DoneEntryFields }
+            if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $txtDoneFolder.Text = $dlg.SelectedPath; Sync-DoneEntryFields }
         } finally { $dlg.Dispose() }
     } catch { }
 })
