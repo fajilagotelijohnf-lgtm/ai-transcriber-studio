@@ -46,6 +46,9 @@ foreach ($case in $Cases) {
     $appdata=Join-Path $caseDir 'isolated-appdata'
     $settings=Join-Path $appdata 'AITranscriberStudio'
     [void][IO.Directory]::CreateDirectory($settings)
+    # The pointer and the cloud key live in LOCALAPPDATA: the startup scan must never read the owner's.
+    $localappdata=Join-Path $caseDir 'isolated-localappdata'
+    [void][IO.Directory]::CreateDirectory($localappdata)
     @{UseSystem=$false;UseMic=$false;FileModel='ggml-small.bin';LiveModel='ggml-small.bin';FinalModel='ggml-small.bin';SaveFolder=$output} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settings 'settings.json') -Encoding UTF8
     $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments='-NoProfile -STA -ExecutionPolicy Bypass -File '+(Quote-RecordingArgument (Join-Path $PSScriptRoot 'Recording-Smoke-Harness.ps1'))+' -InstallDir '+(Quote-RecordingArgument $install)+' -ResultDir '+(Quote-RecordingArgument $output)+' -Case '+$case
@@ -53,6 +56,7 @@ foreach ($case in $Cases) {
     $info=New-Object Diagnostics.ProcessStartInfo($ps,$arguments)
     $info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.WindowStyle='Hidden';$info.WorkingDirectory=$install
     $info.EnvironmentVariables['APPDATA']=$appdata
+    $info.EnvironmentVariables['LOCALAPPDATA']=$localappdata
     $info.EnvironmentVariables['PATH']=$install+';'+$info.EnvironmentVariables['PATH']
     $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
     $process=New-Object Diagnostics.Process

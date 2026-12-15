@@ -4931,6 +4931,7 @@ $script:Settings = @{
     LiveThreads = 0          # live v2 5.1.4: 0 = auto (min(LiveThreadsAutoCap, Threads)); 4-12 = fixed
     SmallPromptAnswer = ''   # live v2 5.1.1: '' = not asked yet, 'oo' or 'hindi' once answered
     LastSaveFolder = ''      # live v2 5.5: the folder of the last I-save dito; SaveFolder stays the recording default
+    DeclinedFinals = ''      # live v2 5.7: session dirs whose startup final-pass offer got Hindi, joined with |, last 50
 }
 
 function Import-AppSettings {
@@ -6722,6 +6723,8 @@ function Close-Banner {
     if ($script:bannerMode -eq 'lag') {
         if ($null -ne $script:lagWarning) { $script:lagWarning.Dismiss($Lag, $NowMs) }
         Add-LiveMetricNote 'warning dismissed'
+    } elseif ($script:bannerMode -eq 'offer') {
+        Clear-RecoveryOffers   # not now: offered again at the next start
     }
     Hide-Banner
 }
@@ -6736,7 +6739,9 @@ function Add-LiveMetricNote {
 }
 
 # The banner's action button. 'settings' does nothing until Task 17 wires Show-SettingsPanel.
+# In offer mode it is the startup offer's Oo.
 function Invoke-BannerAction {
+    if ($script:bannerMode -eq 'offer') { Invoke-RecoveryOfferAnswer -Answer 'oo'; return }
     if ($script:bannerMode -ne 'lag') { return }
     if ($script:bannerAction -eq 'small') {
         $lag = Get-LiveLagSeconds
@@ -6775,6 +6780,8 @@ function Step-LagWarning {
 function Reset-LagWarning {
     $script:lagWarning = New-Object AudioEngine.LagWarning
     $script:lagClock = [Diagnostics.Stopwatch]::StartNew()
+    # An offer never covers a recording (so Step-LagWarning never skips a 'show' for one).
+    Clear-RecoveryOffers
     if ($script:bannerMode) { Hide-Banner }
     if ($null -ne $pillLag) {
         Set-Pill $pillLag (Get-LagPillText -Engine 'local' -Lag 0) 'ok'
@@ -8769,7 +8776,7 @@ $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
 
 # Spec 5.2 banner buttons (UI-thread Click handlers).
 $btnBannerAction.Add_Click({ try { Invoke-BannerAction } catch { } })
-$btnBannerAlt.Add_Click({ try { Hide-Banner } catch { } })   # offer mode only; Task 14 records the decline
+$btnBannerAlt.Add_Click({ try { Invoke-RecoveryOfferAnswer -Answer 'hindi' } catch { } })   # offer mode only
 $btnBannerClose.Add_Click({ try { Close-Banner } catch { } })
 $snapTimer = New-Object System.Windows.Forms.Timer
 $snapTimer.Interval = 5000
@@ -8852,7 +8859,8 @@ $hotkeyTimer.Add_Tick({ try { Invoke-HotkeyTick } catch { } })
 # ffmpeg conversion, a gain pass for a quiet source, whisper-cli, formatting.
 
 # A new job, queued. Reads $WhisperExe and Format-Transcript through the caller's
-# scope, so it must be called from the Stop part (the smoke harness overrides both).
+# scope, so it must be called from the Stop part or the startup offer's Oo (the smoke
+# harness overrides both). -Store $null -SessionDir <dir>: a session recovered at startup.
 function New-FinalPassJob {
     param($Store, [string]$MasterWav, [string]$SessionDir, $Model, [string]$Language, [string]$LiveLabel,
           [string]$Vocabulary, [string]$Duration, [datetime]$StartLocal, [string]$Note, [double]$CloudSeconds = 0)
@@ -8964,6 +8972,25 @@ function Close-FinalPassStore {
     $Job.StoreClosed = $true
 }
 
+# Finishes the job's session: its store, or for a session recovered at startup (no store in
+# memory) the files on disk with FinishExisting, once (StoreClosed marks it). A store-less session
+# with no status.json (its store never opened) is left alone.
+function Complete-FinalPassStore {
+    param($Job, [string]$FinalTranscript, [string]$Note)
+    if ($null -ne $Job.Store) {
+        if (-not $Job.StoreClosed) { try { $Job.Store.Finish($FinalTranscript, $Note) } catch { } }
+        return
+    }
+    $dir = [string]$Job.SessionDir
+    if ($Job.StoreClosed -or [string]::IsNullOrEmpty($dir)) { return }
+    $Job.StoreClosed = $true
+    try {
+        if ([IO.File]::Exists([IO.Path]::Combine($dir, 'status.json'))) {
+            [AudioEngine.LiveStore]::FinishExisting($dir, $FinalTranscript, $Note, [string]$script:LivePointerPath)
+        }
+    } catch { }
+}
+
 # v1's failure path: the error and the diagnostic log beside the master WAV.
 function Set-FinalPassFailed {
     param($Job, [string]$Message)
@@ -8976,7 +9003,7 @@ function Set-FinalPassFailed {
         if ($shown) { Add-Line $txtLiveFeed "Diagnostic log: $log" }
     } catch { }
     Close-FinalPassJob $Job
-    if ($null -ne $Job.Store -and -not $Job.StoreClosed) { try { $Job.Store.Finish($null, $Job.Note) } catch { } }
+    Complete-FinalPassStore $Job '' $Job.Note
     Close-FinalPassStore $Job
     $Job.State = 'failed'
     if ($shown) {
@@ -9001,7 +9028,7 @@ function Step-FinalPassJobs {
         try {
             if ($job.Cancel) {
                 Close-FinalPassJob $job
-                if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $job.Note) } catch { } }
+                Complete-FinalPassStore $job '' $job.Note
                 Close-FinalPassStore $job
                 $job.State = 'cancelled'
                 if (Test-FinalPassShown $job) { Set-Pill $pillLive 'CANCELLED' 'error' }
@@ -9077,7 +9104,7 @@ function Step-FinalPassJobs {
                         Add-Line $txtLiveFeed "Transcript saved: $txtPath"
                         Add-Line $txtLiveFeed ("   {0} segments, average confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
                     }
-                    if ($null -ne $job.Store) { try { $job.Store.Finish($job.FinalTranscript, $job.Note) } catch { } }
+                    Complete-FinalPassStore $job $job.FinalTranscript $job.Note
                     $job.State = 'done'
                     Close-FinalPassJob $job
                     Close-FinalPassStore $job
@@ -9111,7 +9138,7 @@ function Stop-FinalPassJobs {
         $job.Cancel = $true
         Close-FinalPassJob $job
         $note = (@([string]$job.Note, [string]$closeNote) | Where-Object { $_ }) -join ' '
-        if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $note) } catch { } }
+        Complete-FinalPassStore $job '' $note
         Close-FinalPassStore $job
         $job.State = 'cancelled'
     }
@@ -9686,6 +9713,330 @@ function Complete-CancelledStop {
     $lblStreamInfo.Text = 'Audio kept. ' + $failureMessage
 }
 
+# ==============================================================================
+#  STARTUP RECOVERY (spec 5.5 interruption, 5.7 crash recovery)
+# ==============================================================================
+# At Shown, first: a move a crash interrupted is finished or rolled back, the other pending saves
+# are queued again, and sessions left without a final transcript are offered on the banner, one
+# at a time. Never a modal (the smoke harnesses start on Application.Idle, after Shown), and the
+# scan never opens a cloud placeholder (that would download it).
+$script:recoveryOffer  = $null   # the session the banner offers now
+$script:recoveryOffers = @()     # the sessions still to offer in this run
+
+function Clear-RecoveryOffers {
+    $script:recoveryOffer = $null
+    $script:recoveryOffers = @()
+}
+
+# A cloud placeholder (OneDrive): Offline (0x1000) or RecallOnDataAccess (0x400000).
+function Test-PlaceholderDir {
+    param($Item)
+    if ($null -eq $Item) { return $false }
+    try { $a = [long]$Item.Attributes } catch { return $false }
+    return [bool]((($a -band 0x1000) -ne 0) -or (($a -band 0x400000) -ne 0))
+}
+
+# A small file read shared (a store or another window may be writing it), or $null.
+function Read-SharedText {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    try {
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'))
+        try { return (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
+    } catch { return $null }
+}
+
+function Read-SessionStatus {
+    param([string]$Dir)
+    if ([string]::IsNullOrEmpty($Dir)) { return $null }
+    $text = Read-SharedText ([IO.Path]::Combine($Dir, 'status.json'))
+    if (-not $text) { return $null }
+    try { return ($text | ConvertFrom-Json) } catch { return $null }
+}
+
+# The meeting's name from its live folder: Recording_<stamp>_live -> Recording_<stamp>, <name> - Live -> <name>.
+function Get-SessionDisplayName {
+    param([string]$Dir)
+    $n = [IO.Path]::GetFileName(([string]$Dir).TrimEnd('\', '/'))
+    if ($n.EndsWith(' - Live', [StringComparison]::OrdinalIgnoreCase)) { return $n.Substring(0, $n.Length - 7) }
+    if ($n.EndsWith('_live', [StringComparison]::OrdinalIgnoreCase)) { return $n.Substring(0, $n.Length - 5) }
+    return $n
+}
+
+# A master WAV's length as $lblDuration shows it: the data bytes after the 44-byte header / 32000
+# (16 kHz mono 16-bit), whole seconds.
+function Get-SessionWavDuration {
+    param([string]$Wav)
+    $len = [long]0
+    try { if ($Wav) { $len = (New-Object IO.FileInfo($Wav)).Length } } catch { $len = 0 }
+    $ts = [TimeSpan]::FromSeconds([Math]::Floor([Math]::Max(0, $len - 44) / 32000.0))
+    return ('{0:00}:{1:00}:{2:00}' -f [int][Math]::Floor($ts.TotalHours), $ts.Minutes, $ts.Seconds)
+}
+
+function Get-DeclinedFinals {
+    return @(([string]$script:Settings['DeclinedFinals']) -split '\|' | Where-Object { $_ })
+}
+
+# Hindi: that session is not offered again (the last 50 are kept).
+function Add-DeclinedFinal {
+    param([string]$Dir)
+    $d = ([string]$Dir).TrimEnd('\', '/')
+    if (-not $d) { return }
+    $list = @(@(Get-DeclinedFinals | Where-Object { -not [string]::Equals($_.TrimEnd('\', '/'), $d, [StringComparison]::OrdinalIgnoreCase) }) + $d)
+    if ($list.Count -gt 50) { $list = @($list | Select-Object -Last 50) }
+    $script:Settings.DeclinedFinals = $list -join '|'
+    Export-AppSettings
+}
+
+# Sessions left without a final transcript that still have their audio: status.json says
+# finished=false or has no finalTranscript, the master WAV exists (Get-SessionMasterWav), and the
+# owner has not said Hindi. Candidates: -SessionDirs (pending saves, the pointer), then the top
+# level of each folder (named *_live or * - Live, the newest 50). Placeholders are skipped, and the
+# scan stops at BudgetMs. An unfinished session written less than 30 s ago (MCP's stale rule) is
+# another window's live session, not a crash.
+function Find-UnfinishedSessions {
+    param([string[]]$Folders = @(), [string[]]$SessionDirs = @(), [int]$BudgetMs = 2000)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $declined = @{}
+    foreach ($d in (Get-DeclinedFinals)) { $declined[$d.TrimEnd('\', '/').ToLowerInvariant()] = $true }
+    $cands = New-Object System.Collections.ArrayList
+    foreach ($d in @($SessionDirs)) {
+        if ([string]::IsNullOrEmpty($d)) { continue }
+        try { [void]$cands.Add((New-Object IO.DirectoryInfo(([string]$d).TrimEnd('\', '/')))) } catch { }
+    }
+    foreach ($f in @($Folders)) {
+        if ($clock.ElapsedMilliseconds -ge $BudgetMs) { break }
+        if ([string]::IsNullOrEmpty($f)) { continue }
+        try {
+            $root = New-Object IO.DirectoryInfo($f)
+            if (-not $root.Exists -or (Test-PlaceholderDir $root)) { continue }
+            $found = New-Object System.Collections.ArrayList
+            foreach ($di in $root.EnumerateDirectories()) {
+                if ($clock.ElapsedMilliseconds -ge $BudgetMs) { break }
+                if ($di.Name -like '*_live' -or $di.Name -like '* - Live') { [void]$found.Add($di) }
+            }
+            foreach ($di in @($found | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 50)) { [void]$cands.Add($di) }
+        } catch { }
+    }
+    $seen = @{}
+    foreach ($di in $cands) {
+        if ($clock.ElapsedMilliseconds -ge $BudgetMs) { break }
+        try {
+            $dir = $di.FullName.TrimEnd('\', '/')
+            $key = $dir.ToLowerInvariant()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            if (-not ($di.Name -like '*_live' -or $di.Name -like '* - Live')) { continue }
+            if (-not $di.Exists -or (Test-PlaceholderDir $di) -or $declined.ContainsKey($key)) { continue }
+            $statusFile = New-Object IO.FileInfo([IO.Path]::Combine($dir, 'status.json'))
+            if (-not $statusFile.Exists -or (Test-PlaceholderDir $statusFile)) { continue }
+            $st = Read-SessionStatus $dir
+            if ($null -eq $st) { continue }
+            $finished = ($st.finished -eq $true)
+            if ($finished -and -not [string]::IsNullOrEmpty([string]$st.finalTranscript)) { continue }
+            if (-not $finished) {
+                $upd = [DateTimeOffset]::MinValue
+                if ([DateTimeOffset]::TryParse([string]$st.updated, $inv, [Globalization.DateTimeStyles]::None, [ref]$upd) -and
+                    [Math]::Abs(([DateTimeOffset]::Now - $upd).TotalSeconds) -lt 30) { continue }
+            }
+            $wav = Get-SessionMasterWav $dir
+            if (-not $wav) { continue }
+            [pscustomobject]@{ Dir = $dir; Name = (Get-SessionDisplayName $dir); MasterWav = [string]$wav }
+        } catch { }
+    }
+}
+
+# The New-FinalPassJob arguments (splatted, ruling 6) for a session that is not in memory, read
+# from its files. The model, the selected language and the vocabulary are the ones set now.
+function Get-RecoveredJobArgs {
+    param([string]$Dir)
+    $d = ([string]$Dir).TrimEnd('\', '/')
+    $st = Read-SessionStatus $d
+    $wav = Get-SessionMasterWav $d
+    $start = [datetime]::MinValue
+    try { $start = [DateTimeOffset]::Parse([string]$st.sessionStart, [Globalization.CultureInfo]::InvariantCulture).LocalDateTime }
+    catch { try { if ($wav) { $start = [IO.File]::GetCreationTime($wav) } } catch { } }
+    $label = if ($null -ne $st) { [string]$st.language } else { '' }
+    $locked = ''
+    if ($null -ne $st -and $st.languageLocked -eq $true) {
+        $m = [regex]::Match($label, '\(([^()]*)\)[^()]*$')
+        if ($m.Success) { $locked = $m.Groups[1].Value.Trim() }
+    }
+    $model = Get-SelectedModel $cmbFinalModel
+    return @{
+        Store = $null; SessionDir = $d; MasterWav = [string]$wav; Model = $model
+        Language = (Get-FinalPassLanguage -Model $model -Locked $locked -Selected (Get-LangCode $cmbLang))
+        LiveLabel = $label; Vocabulary = [string]$txtLiveKeywords.Text; Duration = (Get-SessionWavDuration $wav)
+        StartLocal = $start; Note = ''; CloudSeconds = 0
+    }
+}
+
+# Old path -> new path for a pending save's set: the journal's items while it exists (read before
+# Recover deletes it), else the I-save dito names (<folder>\<name>.wav, ' - Transcript.txt',
+# ' - Live') from the journal's file name: the move ended but pending-save.json was not rewritten.
+function Get-RecoveryMap {
+    param($Pending)
+    $map = @{}
+    $journal = [string]$Pending.journal
+    if (-not $journal) { return $map }
+    try {
+        if ([IO.File]::Exists($journal)) {
+            $j = [IO.File]::ReadAllText($journal, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            foreach ($it in @($j.items)) { if ($null -ne $it -and $it.src) { $map[[string]$it.src] = [string]$it.dst } }
+            if ($map.Count -gt 0) { return $map }
+        }
+    } catch { }
+    $name = [IO.Path]::GetFileName($journal)
+    if (-not $name.EndsWith('.move.json', [StringComparison]::OrdinalIgnoreCase)) { return $map }
+    $base = [IO.Path]::Combine([IO.Path]::GetDirectoryName($journal), $name.Substring(0, $name.Length - 10))
+    $wav = [string]$Pending.masterWav
+    $txt = [string]$Pending.finalTranscript
+    if ($wav) {
+        $map[$wav] = $base + '.wav'
+        if (-not $txt) { $txt = [IO.Path]::Combine([IO.Path]::GetDirectoryName($wav), [IO.Path]::GetFileNameWithoutExtension($wav) + '_Transcript.txt') }
+    }
+    if ($txt) { $map[$txt] = $base + ' - Transcript.txt' }
+    if ($Pending.sessionDir) { $map[([string]$Pending.sessionDir).TrimEnd('\', '/')] = $base + ' - Live' }
+    return $map
+}
+
+# Startup, in order: 1. each pending save with a move journal is recovered (SessionMove.Recover);
+# when its files now sit in the target, the app follows them (Complete-SessionMove). 2. Every other
+# pending save waits again, with no job (its final pass is over). 3. Unfinished sessions are
+# offered on the banner. Returns notes for the feed.
+function Invoke-StartupRecovery {
+    $notes = New-Object System.Collections.ArrayList
+    $dirs = New-Object System.Collections.ArrayList
+    $kept = @{}
+    $pending = @(Read-PendingSaves)
+    $exportSettings = $false
+    foreach ($p in $pending) {
+        if ($null -eq $p) { continue }
+        try {
+            $wav = [string]$p.masterWav
+            $dir = ([string]$p.sessionDir).TrimEnd('\', '/')
+            $start = [datetime]::MinValue
+            try { $start = [DateTimeOffset]::Parse([string](Read-SessionStatus $dir).sessionStart, [Globalization.CultureInfo]::InvariantCulture).LocalDateTime } catch { }
+            $session = New-DoneSession -SessionDir $dir -MasterWav $wav -StartLocal $start -Duration (Get-SessionWavDuration $wav)
+            if ($p.finalTranscript) { $session.FinalTranscript = [string]$p.finalTranscript }
+            $entry = New-DoneEntry -Session $session
+            if ($p.name) { $entry.Name = [string]$p.name }
+            if ($p.folder) { $entry.Folder = [string]$p.folder }
+            if ($p.journal) {
+                $map = Get-RecoveryMap $p
+                $err = $null
+                $ok = $false
+                try { $ok = [AudioEngine.SessionMove]::Recover([string]$p.journal, [ref]$err) } catch { $ok = $false; $err = $_.Exception.Message }
+                if (-not $ok) {
+                    # Neither finished nor rolled back: the journal stays, the next start tries again.
+                    $entry.Journal = [string]$p.journal
+                    $entry.State = 'error'
+                    $entry.Message = Get-DoneErrorText 'kept' '' ([string]$entry.Folder) ([string]$err)
+                    if ($dir) { $kept[$dir.ToLowerInvariant()] = $true }
+                    [void]$notes.Add([string]$entry.Message)
+                    continue
+                }
+                $key = if ($wav -and $map.ContainsKey($wav)) { $wav } else { $dir }
+                $moved = $false
+                if ($key -and $map.ContainsKey($key)) {
+                    $dst = [string]$map[$key]
+                    $there = [IO.File]::Exists($dst) -or [IO.Directory]::Exists($dst)
+                    $gone = -not ([IO.File]::Exists($key) -or [IO.Directory]::Exists($key))
+                    $moved = $there -and ($gone -or $err -eq 'leftover')
+                }
+                if ($moved) {
+                    try { Complete-SessionMove -Entry $entry -Map $map } catch { }
+                    $entry.State = 'saved'
+                    $entry.Message = if ($err -eq 'leftover') { Get-DoneErrorText 'leftover' $key ([string]$entry.Folder) } else { '' }
+                    $script:Settings.LastSaveFolder = [string]$entry.Folder
+                    $exportSettings = $true
+                    [void]$notes.Add('Natapos ang naputol na pag-save ng ' + $entry.Name + ' sa ' + $entry.Folder + '.')
+                    [void]$dirs.Add([string]$entry.Session.SessionDir)
+                    continue
+                }
+            }
+            $entry.State = 'waiting'
+            [void]$notes.Add('Itutuloy ang pag-save ng ' + $entry.Name + ' sa ' + $entry.Folder + '.')
+            [void]$dirs.Add($dir)
+        } catch { }
+    }
+    if ($pending.Count -gt 0) { Write-PendingSaves }
+    if ($exportSettings) { Export-AppSettings }
+    if (@($script:doneEntries).Count -gt 0) {
+        $script:doneSig = ''
+        try { Update-DoneList } catch { }
+        if ($null -ne $finalPassTimer) { $finalPassTimer.Start() }
+    }
+    # 3. The offer. The pointer's session is a candidate wherever it is.
+    try {
+        $ptr = Read-SharedText ([string]$script:LivePointerPath)
+        if ($ptr) { $pd = [string](($ptr | ConvertFrom-Json).sessionDir); if ($pd) { [void]$dirs.Add($pd) } }
+    } catch { }
+    $folders = @(@([string]$script:Settings['SaveFolder'], [string]$script:Settings['LastSaveFolder']) | Where-Object { $_ } | Select-Object -Unique)
+    $offers = New-Object System.Collections.ArrayList
+    foreach ($o in @(Find-UnfinishedSessions -Folders $folders -SessionDirs @($dirs.ToArray()) -BudgetMs 2000)) {
+        if ($null -eq $o -or $kept.ContainsKey(([string]$o.Dir).ToLowerInvariant())) { continue }
+        $match = $null
+        foreach ($e in @($script:doneEntries)) {
+            if ($null -ne $e -and [string]::Equals(([string]$e.Session.SessionDir).TrimEnd('\', '/'), [string]$o.Dir, [StringComparison]::OrdinalIgnoreCase)) { $match = $e }
+        }
+        $o | Add-Member -NotePropertyName Entry -NotePropertyValue $match -Force
+        [void]$offers.Add($o)
+    }
+    $script:recoveryOffers = @($offers.ToArray())
+    Show-NextRecoveryOffer
+    return [string[]]$notes.ToArray()
+}
+
+# The banner shows the next queued offer, or an offer is hidden when none is left. Never while a
+# recording runs (Record start clears the queue), so an offer never covers a lag banner.
+function Show-NextRecoveryOffer {
+    $script:recoveryOffer = $null
+    if ($script:recordingSessionActive -or $script:bannerMode -eq 'lag') { Clear-RecoveryOffers; return }
+    $queue = @($script:recoveryOffers)
+    if ($queue.Count -eq 0) {
+        if ($script:bannerMode -eq 'offer') { Hide-Banner }
+        return
+    }
+    $o = $queue[0]
+    $script:recoveryOffers = @($queue | Select-Object -Skip 1)
+    $script:recoveryOffer = $o
+    Show-Banner -Mode 'offer' -Text ('Gawin ang final transcript ng ' + [string]$o.Name + '?') -ButtonText 'Oo' -AltText 'Hindi'
+}
+
+# The offer's buttons. Hindi: that session is never offered again. Oo: its final pass is queued as a
+# job on the session's files (no store in memory; FinishExisting ends it) with its own Tapos na
+# entry, or on the entry its pending save already has, so that save waits for the job.
+function Invoke-RecoveryOfferAnswer {
+    param([ValidateSet('oo', 'hindi')][string]$Answer)
+    $o = $script:recoveryOffer
+    if ($script:bannerMode -ne 'offer' -or $null -eq $o) { return }
+    if ($Answer -eq 'hindi') {
+        Add-DeclinedFinal ([string]$o.Dir)
+        Show-NextRecoveryOffer
+        return
+    }
+    $entry = $o.Entry
+    $dir = [string]$o.Dir
+    if ($null -ne $entry) {
+        if ($entry.State -eq 'moving') { Show-Toast 'Inililipat pa ang mga file; subukan ulit mamaya.'; return }
+        $dir = [string]$entry.Session.SessionDir
+    }
+    $a = Get-RecoveredJobArgs -Dir $dir
+    $job = New-FinalPassJob @a
+    Add-FinalPassJob $job
+    if ($null -ne $entry -and $null -eq $entry.Job) { $entry.Job = $job }
+    else {
+        $session = New-DoneSession -SessionDir $dir -MasterWav ([string]$a.MasterWav) -StartLocal $a.StartLocal -Duration ([string]$a.Duration)
+        $entry = New-DoneEntry -Session $session -Job $job
+    }
+    $script:doneSig = ''
+    Update-DoneList
+    Show-DoneEntry -Entry $entry
+    Show-NextRecoveryOffer
+}
+
 # Panel and chip handlers (UI-thread Click events).
 $btnDoneList.Add_Click({ try { $mnuDoneList.Show($btnDoneList, 0, $btnDoneList.Height) } catch { } })
 $btnDoneSave.Add_Click({ try { if ($null -ne $script:doneShown) { Request-DoneSave $script:doneShown; Step-DoneSaves } } catch { } })
@@ -10190,6 +10541,9 @@ $form.Add_Shown({
     if (-not $script:FfmpegPath) {
         Add-Line $txtStatus '[warning] FFmpeg not found - only WAV input will work. Install: winget install Gyan.FFmpeg'
     }
+    # Spec 5.5/5.7: finish interrupted saves, re-queue pending ones, offer missing final transcripts
+    # (on the banner; never a modal).
+    try { foreach ($n in @(Invoke-StartupRecovery)) { if ($n) { Add-Line $txtLiveFeed $n } } } catch { }
 })
 
 $form.Add_FormClosing({
