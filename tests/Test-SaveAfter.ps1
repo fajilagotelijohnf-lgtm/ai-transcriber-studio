@@ -233,6 +233,7 @@ Check 'crash at any step recovers to old or new place, never neither' {
    $err='x';$ok=[AudioEngine.SessionMove]::Recover($s.Journal,[ref]$err)
    if(-not $ok){throw "cross=$($mode.Cross) k=$k Recover false: $err"}
    try{$where=Assert-ExactlyOnce $s}catch{throw "cross=$($mode.Cross) k=${k}: $($_.Exception.Message)"}
+   if($where -eq 'mixed'){throw "cross=$($mode.Cross) k=${k}: the set is split between the folders"}
    $dirs[$where]=1
    Assert-NoParts $s
    if([IO.File]::Exists($s.Journal) -or [IO.File]::Exists($s.Journal+'.tmp')){throw "cross=$($mode.Cross) k=${k}: journal remains"}
@@ -241,17 +242,59 @@ Check 'crash at any step recovers to old or new place, never neither' {
  }
 }
 Check 'recovery rolls back when the target cannot be written' {
- [AudioEngine.SessionMove]::CrashAfterStep=2
+ # Rename mode writes the journal once before the first change, then after each item: 3 writes = 2 items.
+ [AudioEngine.SessionMove]::CrashAfterStep=3
  $s=New-Set
  $m=[AudioEngine.SessionMove]::Begin($s.Dst,$s.Journal,$s.Items);Wait-Move $m
  [AudioEngine.SessionMove]::CrashAfterStep=-1
  if($m.ErrorKind -ne 'crash'){throw "kind=$($m.ErrorKind)"}
- if(-not [IO.File]::Exists($s.Items[0].Target)){throw 'the first item was not moved before the crash'}
+ foreach($i in 0,1){if(-not [IO.File]::Exists($s.Items[$i].Target)){throw "item $i was not moved before the crash"}}
+ if([IO.File]::Exists($s.Items[2].Target)){throw 'a third item was moved before the crash'}
  Set-DenyWrite $s.Dst
  try{$err='x';$ok=[AudioEngine.SessionMove]::Recover($s.Journal,[ref]$err)}finally{Clear-DenyWrite $s.Dst}
  if(-not $ok){throw "Recover false: $err"}
  Assert-AllAtSource $s
  if([IO.File]::Exists($s.Journal)){throw 'journal remains'}
+}
+# Copy mode: 11 journal writes in phase copy, then 1 for phase place and 1 per entry, so
+# CrashAfterStep=14 stops with Team.wav and Team - Transcript.txt placed, everything else still a part.
+function New-PlaceCrash{
+ [AudioEngine.SessionMove]::ForceCrossVolume=$true;[AudioEngine.SessionMove]::CrashAfterStep=14
+ $s=New-Set
+ $m=[AudioEngine.SessionMove]::Begin($s.Dst,$s.Journal,$s.Items);Wait-Move $m
+ [AudioEngine.SessionMove]::CrashAfterStep=-1
+ if($m.ErrorKind -ne 'crash'){throw "kind=$($m.ErrorKind)"}
+ $j=[IO.File]::ReadAllText($s.Journal)
+ if($j -notmatch '"phase":"place"'){throw "journal is not in phase place: $j"}
+ foreach($i in 0,1){if(-not [IO.File]::Exists($s.Items[$i].Target)){throw "item $i was not placed before the crash"}}
+ if(-not [IO.File]::Exists($s.Items[2].Target+'.ats-part')){throw 'item 2 is not a part'}
+ $s.JournalText=$j
+ $s
+}
+Check 'a copy rollback stopped halfway is rolled back at next start' {
+ # A failed live run in phase place marks its rollback (phase copy) before it deletes its copies.
+ # Emulate that cleanup stopping after it deleted one of the two placed targets.
+ $s=New-PlaceCrash
+ [IO.File]::WriteAllText($s.Journal,$s.JournalText.Replace('"phase":"place"','"phase":"copy"'),$enc)
+ [IO.File]::Delete($s.Items[0].Target)
+ $err='x';$ok=[AudioEngine.SessionMove]::Recover($s.Journal,[ref]$err)
+ if(-not $ok -or $null -ne $err){throw "Recover ok=$ok error '$err'"}
+ Assert-AllAtSource $s;Assert-NoParts $s
+ if([IO.File]::Exists($s.Journal)){throw 'journal remains'}
+}
+Check 'forward recovery with a missing copy fails and deletes no source' {
+ # Phase place, but a placed target is gone: the move cannot finish forward. It must not be
+ # reported as moved, and no source may be deleted.
+ $s=New-PlaceCrash
+ [IO.File]::Delete($s.Items[0].Target)
+ $err=$null;$ok=[AudioEngine.SessionMove]::Recover($s.Journal,[ref]$err)
+ if($ok){throw "Recover true, error '$err'"}
+ if("$err" -notmatch 'missing'){throw "error '$err'"}
+ if(-not [IO.File]::Exists($s.Journal)){throw 'journal deleted'}
+ foreach($f in $s.Files){
+  if(-not [IO.File]::Exists($f[0])){throw "source deleted: $($f[0])"}
+  if((Get-Sha $f[0]) -ne $f[2]){throw "source hash differs: $($f[0])"}
+ }
 }
 Check 'json reader' {
  $v=[AudioEngine.JsonLite]::Parse('{"a":[1,"x",true,null],"b":{"c":"\u00e9"}}')

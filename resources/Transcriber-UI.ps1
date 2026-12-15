@@ -3749,7 +3749,6 @@ namespace AudioEngine
         {
             BeginPhase("copy");
             if (Step(false)) return;
-            List<Entry> placed = new List<Entry>();
             try
             {
                 if (Step(true)) return;
@@ -3770,7 +3769,6 @@ namespace AudioEngine
                         ErrorPath = e.Dst;
                         File.Move(e.Dst + PartExt, e.Dst);
                         ErrorPath = null;
-                        placed.Add(e);
                     }
                     e.IsDone = true;
                     if (Step(true)) return;
@@ -3779,8 +3777,23 @@ namespace AudioEngine
             catch (Exception ex)
             {
                 if (ErrorKind == null) Fail(Classify(ex), ErrorPath, ex.Message);
-                if (RemoveCopies(_entries, placed)) { DeleteQuiet(_journal); DeleteQuiet(_journal + ".tmp"); }
-                else ErrorMessage += " (cleanup incomplete; finished at next start)";
+                // Mark the rollback in the journal before undoing anything: a journal that still
+                // said "place" would make Recover finish a half-undone move forward. Phase copy
+                // is what Recover rolls back.
+                string failedPhase = _phase;
+                _phase = "copy";
+                bool marked = true;
+                try { WriteJournal(_journal, _mode, _phase, _entries); }
+                catch (Exception) { marked = false; }
+                if (!marked && failedPhase != "copy")
+                {
+                    // The journal on disk still says place, and the files still match it:
+                    // leave them for Recover to finish forward.
+                    ErrorMessage += " (finished at next start)";
+                    return;
+                }
+                if (RemoveCopies(_entries)) { DeleteQuiet(_journal); DeleteQuiet(_journal + ".tmp"); }
+                else ErrorMessage += " (cleanup incomplete; rolled back at next start)";
                 return;
             }
             BeginPhase("delete");
@@ -3863,13 +3876,23 @@ namespace AudioEngine
             throw new IOException("test copy failure 0x" + hr.ToString("X8", CultureInfo.InvariantCulture), hr);
         }
 
-        // Deletes this operation's parts and placed targets, then its (now empty) target dirs.
-        // The sources are never touched. True when nothing of ours is left.
-        static bool RemoveCopies(List<Entry> entries, List<Entry> placed)
+        // Rolls a copy back: deletes this operation's parts and placed targets, then its (now
+        // empty) target dirs. The sources are never touched, and a placed target is deleted only
+        // while its source is still there with the same length; otherwise it is kept and the
+        // rollback is not clean. True when nothing of ours is left.
+        static bool RemoveCopies(List<Entry> entries)
         {
             bool clean = true;
-            foreach (Entry e in placed) if (!DeleteQuiet(e.Dst)) clean = false;
-            foreach (Entry e in entries) if (!e.Dir && !DeleteQuiet(e.Dst + PartExt)) clean = false;
+            foreach (Entry e in entries)
+            {
+                if (e.Dir) continue;
+                if (!DeleteQuiet(e.Dst + PartExt)) clean = false;
+                if (!File.Exists(e.Dst)) continue;
+                bool sourceKept;
+                try { sourceKept = File.Exists(e.Src) && new FileInfo(e.Src).Length == new FileInfo(e.Dst).Length; }
+                catch (Exception) { sourceKept = false; }
+                if (!sourceKept || !DeleteQuiet(e.Dst)) clean = false;
+            }
             for (int i = entries.Count - 1; i >= 0; i--)
             {
                 Entry e = entries[i];
@@ -3934,10 +3957,12 @@ namespace AudioEngine
 
         /// <summary>
         /// Finishes or rolls back a move a crash interrupted. Rename mode completes forward when
-        /// the folder is writable, else rolls back. Copy mode rolls back in phase copy and
-        /// completes forward in phases place and delete. Afterwards no .ats-part is left and the
-        /// journal is deleted. False (journal kept) when that could not be done; error then
-        /// says why. True with error "leftover" when the files are in place but an old copy stayed.
+        /// the folder is writable, else rolls back. Copy mode rolls back in phase copy (a failed
+        /// live run also marks its rollback as phase copy) and completes forward in phases place
+        /// and delete. Afterwards no .ats-part is left and the journal is deleted. False (journal
+        /// kept) when that could not be done, for example when a copy that should be in place is
+        /// missing; error then says why. True with error "leftover" when every file is in place
+        /// but an old copy stayed.
         /// </summary>
         public static bool Recover(string journalPath, out string error)
         {
@@ -4035,9 +4060,10 @@ namespace AudioEngine
             error = null;
             if (phase == "copy")
             {
-                // Copies were not all verified yet: drop them, the sources are intact.
-                if (RemoveCopies(entries, new List<Entry>())) return true;
-                error = "other: could not remove the partial copies";
+                // Copies were not all verified yet, or a failed live run marked its rollback:
+                // drop the copies, the sources are intact.
+                if (RemoveCopies(entries)) return true;
+                error = "other: could not remove the copies";
                 return false;
             }
             if (phase != "place" && phase != "delete") { error = "other: journal phase '" + phase + "'"; return false; }
@@ -4051,6 +4077,15 @@ namespace AudioEngine
                     if (!File.Exists(e.Dst)) File.Move(part, e.Dst);
                     else if (File.Exists(e.Src)) File.Delete(part);
                 }
+            }
+            // A source whose copy is not in place cannot move forward. Delete no source then:
+            // the move is unfinished, not "moved with an old copy left"; the journal stays.
+            foreach (Entry e in entries)
+            {
+                if (e.Dir || !File.Exists(e.Src)) continue;
+                if (!File.Exists(e.Dst)) { error = "other: the copy of " + e.Src + " is missing"; return false; }
+                if (new FileInfo(e.Dst).Length != new FileInfo(e.Src).Length)
+                { error = "other: the copy of " + e.Src + " differs"; return false; }
             }
             string leftover = null;
             foreach (Entry e in DeleteOrder(entries))
