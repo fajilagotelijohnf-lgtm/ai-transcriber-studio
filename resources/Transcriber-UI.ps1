@@ -3203,6 +3203,880 @@ namespace AudioEngine
             return r;
         }
     }
+
+    /// <summary>
+    /// A small JSON reader for the move journal and the cloud engine's tokens.
+    /// Objects become Dictionary&lt;string,object&gt;, arrays List&lt;object&gt;, numbers
+    /// double, plus string, bool and null. Bad input throws FormatException.
+    /// </summary>
+    public static class JsonLite
+    {
+        public static object Parse(string json)
+        {
+            if (json == null) throw new FormatException("json: null input");
+            int i = 0;
+            object v = ReadValue(json, ref i, 0);
+            SkipWs(json, ref i);
+            if (i != json.Length) throw new FormatException("json: extra text at " + i);
+            return v;
+        }
+
+        static void SkipWs(string s, ref int i)
+        {
+            while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+        }
+
+        static object ReadValue(string s, ref int i, int depth)
+        {
+            if (depth > 64) throw new FormatException("json: nested too deep");
+            SkipWs(s, ref i);
+            if (i >= s.Length) throw new FormatException("json: unexpected end");
+            char c = s[i];
+            if (c == '{')
+            {
+                Dictionary<string, object> o = new Dictionary<string, object>(StringComparer.Ordinal);
+                i++; SkipWs(s, ref i);
+                if (i < s.Length && s[i] == '}') { i++; return o; }
+                while (true)
+                {
+                    SkipWs(s, ref i);
+                    if (i >= s.Length || s[i] != '"') throw new FormatException("json: expected a key at " + i);
+                    string key = ReadString(s, ref i);
+                    SkipWs(s, ref i);
+                    if (i >= s.Length || s[i] != ':') throw new FormatException("json: expected ':' at " + i);
+                    i++;
+                    o[key] = ReadValue(s, ref i, depth + 1);
+                    SkipWs(s, ref i);
+                    if (i < s.Length && s[i] == ',') { i++; continue; }
+                    if (i < s.Length && s[i] == '}') { i++; return o; }
+                    throw new FormatException("json: expected ',' or '}' at " + i);
+                }
+            }
+            if (c == '[')
+            {
+                List<object> a = new List<object>();
+                i++; SkipWs(s, ref i);
+                if (i < s.Length && s[i] == ']') { i++; return a; }
+                while (true)
+                {
+                    a.Add(ReadValue(s, ref i, depth + 1));
+                    SkipWs(s, ref i);
+                    if (i < s.Length && s[i] == ',') { i++; continue; }
+                    if (i < s.Length && s[i] == ']') { i++; return a; }
+                    throw new FormatException("json: expected ',' or ']' at " + i);
+                }
+            }
+            if (c == '"') return ReadString(s, ref i);
+            if (Word(s, ref i, "true")) return true;
+            if (Word(s, ref i, "false")) return false;
+            if (Word(s, ref i, "null")) return null;
+            if (c == '-' || (c >= '0' && c <= '9'))
+            {
+                int start = i;
+                i++;
+                while (i < s.Length && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-')) i++;
+                double d;
+                if (!double.TryParse(s.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+                    throw new FormatException("json: bad number at " + start);
+                return d;
+            }
+            throw new FormatException("json: unexpected '" + c + "' at " + i);
+        }
+
+        static bool Word(string s, ref int i, string w)
+        {
+            if (string.CompareOrdinal(s, i, w, 0, w.Length) != 0) return false;
+            i += w.Length;
+            return true;
+        }
+
+        static string ReadString(string s, ref int i)
+        {
+            i++; // opening quote
+            StringBuilder sb = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (c == '"') return sb.ToString();
+                if (c != '\\') { sb.Append(c); continue; }
+                if (i >= s.Length) break;
+                char e = s[i++];
+                switch (e)
+                {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        int code;
+                        if (i + 4 > s.Length || !int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                            throw new FormatException("json: bad \\u escape at " + i);
+                        sb.Append((char)code);
+                        i += 4;
+                        break;
+                    default: throw new FormatException("json: bad escape at " + i);
+                }
+            }
+            throw new FormatException("json: unterminated string");
+        }
+
+        /// <summary>A JSON string literal, quotes included.</summary>
+        public static string Quote(string v)
+        {
+            if (v == null) return "null";
+            StringBuilder sb = new StringBuilder(v.Length + 2);
+            sb.Append('"');
+            foreach (char c in v)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+    }
+
+    /// <summary>Target names for a saved session set (spec 5.5).</summary>
+    public static class SessionNames
+    {
+        static readonly string[] Reserved = {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9" };
+
+        // Room for the longest path inside "<name> - Live": " - Live\snapshots\snap_HHmmss_NNN.jpg"
+        // and " - Live\audio_HHmmss-HHmmss_HHmmss_NN.wav".
+        const int LongestTail = 48;
+
+        public static string Sanitize(string name)
+        {
+            if (name == null) name = "";
+            char[] bad = Path.GetInvalidFileNameChars();
+            StringBuilder sb = new StringBuilder(name.Length);
+            foreach (char c in name) sb.Append(Array.IndexOf(bad, c) >= 0 ? '_' : c);
+            string s = sb.ToString().Trim().TrimEnd('.', ' ');
+            if (s.Length == 0) return "Meeting";
+            int dot = s.IndexOf('.');
+            string stem = dot < 0 ? s : s.Substring(0, dot);
+            // Windows also treats "CON .txt" as CON, so compare without trailing spaces.
+            string bare = stem.TrimEnd(' ');
+            foreach (string r in Reserved)
+            {
+                if (string.Equals(bare, r, StringComparison.OrdinalIgnoreCase))
+                    return s.Substring(0, bare.Length) + "_" + s.Substring(bare.Length);
+            }
+            return s;
+        }
+
+        /// <summary>
+        /// The first of name, "name (2)" ... "name (99)" for which no folder\candidate+suffix
+        /// exists (nor a leftover candidate.move.json). error: null, "toolong", or "other"
+        /// when all 99 are taken.
+        /// </summary>
+        public static string Resolve(string folder, string name, string[] suffixes, out string error)
+        {
+            error = null;
+            if (suffixes == null) suffixes = new string[0];
+            for (int n = 1; n <= 99; n++)
+            {
+                string candidate = n == 1 ? name : name + " (" + n.ToString(CultureInfo.InvariantCulture) + ")";
+                if (folder.Length + 1 + candidate.Length + LongestTail > 259) { error = "toolong"; return null; }
+                bool taken = Taken(Path.Combine(folder, candidate + ".move.json"));
+                for (int k = 0; k < suffixes.Length && !taken; k++)
+                    taken = Taken(Path.Combine(folder, candidate + suffixes[k]));
+                if (!taken) return candidate;
+            }
+            error = "other";
+            return null;
+        }
+
+        static bool Taken(string p) { return File.Exists(p) || Directory.Exists(p); }
+    }
+
+    public sealed class MoveItem
+    {
+        public string Source;
+        public string Target;
+        public bool IsDirectory;
+    }
+
+    /// <summary>
+    /// Moves a finished session set into a folder on its own thread (spec 5.5). Same volume:
+    /// File.Move / Directory.Move, renamed back on failure. Cross volume: copy to .ats-part,
+    /// verify length and SHA-256, place, then delete the sources. A journal next to the
+    /// targets lets Recover finish or roll back after a crash: every file stays in its old
+    /// or its new place, never neither. The UI polls Done; nothing here calls PowerShell.
+    /// </summary>
+    public sealed class SessionMove
+    {
+        // Test hooks: plain static fields read by the mover thread (never PowerShell delegates).
+        public static bool ForceCrossVolume;
+        public static long FreeBytesOverride = -1;
+        public static int FailCopyAtIndex = -1;
+        public static int FailHResult;
+        public static int CrashAfterStep = -1;
+        public static int[] RetryMs = { 100, 200, 400, 800, 1600 };
+
+        public volatile bool Done;
+        public bool Ok;
+        public string ErrorKind;
+        public string ErrorPath;
+        public string ErrorMessage;
+        /// <summary>Percent of the journal steps done, 0..100.</summary>
+        public int Progress;
+
+        const long SpareBytes = 16L * 1024 * 1024;
+        const int HrDiskFull = unchecked((int)0x80070070);
+        const int HrHandleDiskFull = unchecked((int)0x80070027);
+        const int HrSharing = unchecked((int)0x80070020);
+        const int HrLock = unchecked((int)0x80070021);
+        const int HrAccess = unchecked((int)0x80070005);
+        const string PartExt = ".ats-part";
+
+        sealed class Entry
+        {
+            public string Src;
+            public string Dst;
+            public bool Dir;
+            public bool IsDone;
+        }
+
+        static class Native
+        {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool GetVolumePathNameW(string fileName, StringBuilder volumePath, int bufferLength);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool GetDiskFreeSpaceExW(string directory, out ulong freeForCaller, out ulong total, out ulong totalFree);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool MoveFileExW(string existing, string target, int flags);
+        }
+
+        readonly string _folder;
+        readonly string _journal;
+        readonly MoveItem[] _items;
+        string _mode;
+        string _phase;
+        List<Entry> _entries;
+        int _writes;
+        int _stepsTotal;
+
+        SessionMove(string folder, string journalPath, MoveItem[] items)
+        {
+            _folder = folder;
+            _journal = journalPath;
+            _items = items;
+        }
+
+        public static bool SameVolume(string a, string b)
+        {
+            string va = VolumeOf(a), vb = VolumeOf(b);
+            return va != null && vb != null && string.Equals(va, vb, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static string VolumeOf(string path)
+        {
+            try
+            {
+                string full = Path.GetFullPath(path);
+                StringBuilder sb = new StringBuilder(1024);
+                if (Native.GetVolumePathNameW(full, sb, sb.Capacity)) return sb.ToString();
+                return Path.GetPathRoot(full);
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Free bytes for this user on the folder's volume; -1 when unknown.</summary>
+        public static long FreeBytes(string folder)
+        {
+            long o = FreeBytesOverride;
+            if (o >= 0) return o;
+            ulong free, total, totalFree;
+            try
+            {
+                if (Native.GetDiskFreeSpaceExW(folder, out free, out total, out totalFree))
+                    return free > (ulong)long.MaxValue ? long.MaxValue : (long)free;
+            }
+            catch (Exception) { }
+            return -1;
+        }
+
+        public static SessionMove Begin(string folder, string journalPath, MoveItem[] items)
+        {
+            SessionMove m = new SessionMove(folder, journalPath, items);
+            Thread t = new Thread(m.Run);
+            t.IsBackground = true;
+            t.Name = "SessionMove";
+            t.Start();
+            return m;
+        }
+
+        // ---------------- the mover thread ----------------
+
+        void Run()
+        {
+            try
+            {
+                if (!Preflight()) return;
+                if (_mode == "rename") RunRename();
+                else RunCopy();
+            }
+            catch (Exception ex)
+            {
+                Ok = false;
+                if (ErrorKind == null) ErrorKind = Classify(ex);
+                if (ErrorMessage == null) ErrorMessage = ex.Message;
+            }
+            finally
+            {
+                Done = true;
+            }
+        }
+
+        void Fail(string kind, string path, string message)
+        {
+            Ok = false;
+            ErrorKind = kind;
+            ErrorPath = path;
+            ErrorMessage = message;
+        }
+
+        bool Preflight()
+        {
+            if (string.IsNullOrEmpty(_folder) || string.IsNullOrEmpty(_journal) || _items == null || _items.Length == 0)
+            { Fail("other", _folder, "nothing to move"); return false; }
+            if (!Directory.Exists(_folder)) { Fail("missing", _folder, "folder not found"); return false; }
+            string probe = Path.Combine(_folder, ".ats-write-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (FileStream fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { fs.WriteByte(0); }
+                File.Delete(probe);
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(probe)) File.Delete(probe); } catch (Exception) { }
+                string kind = Classify(ex);
+                if (kind == "other" || kind == "inuse") kind = "denied";
+                Fail(kind, _folder, ex.Message);
+                return false;
+            }
+            if (File.Exists(_journal)) { Fail("other", _journal, "an earlier move into this folder is not finished"); return false; }
+            bool cross = ForceCrossVolume;
+            foreach (MoveItem it in _items)
+            {
+                if (it == null || string.IsNullOrEmpty(it.Source) || string.IsNullOrEmpty(it.Target))
+                { Fail("other", null, "empty move item"); return false; }
+                bool exists = it.IsDirectory ? Directory.Exists(it.Source) : File.Exists(it.Source);
+                if (!exists) { Fail("other", it.Source, "source not found"); return false; }
+                if (File.Exists(it.Target) || Directory.Exists(it.Target))
+                { Fail("other", it.Target, "target already exists"); return false; }
+                if (!SameVolume(it.Source, _folder)) cross = true;
+            }
+            _mode = cross ? "copy" : "rename";
+            _entries = new List<Entry>();
+            if (!cross)
+            {
+                foreach (MoveItem it in _items) _entries.Add(NewEntry(it.Source, it.Target, it.IsDirectory));
+                _stepsTotal = 1 + _entries.Count;
+                return true;
+            }
+            long total = 0;
+            foreach (MoveItem it in _items)
+            {
+                if (!it.IsDirectory) { _entries.Add(NewEntry(it.Source, it.Target, false)); total += new FileInfo(it.Source).Length; }
+                else total += ExpandDir(it.Source, it.Target);
+            }
+            long free = FreeBytes(_folder);
+            if (free >= 0 && free < total + SpareBytes)
+            { Fail("full", _folder, "not enough free space"); return false; }
+            _stepsTotal = 3 * (1 + _entries.Count);
+            return true;
+        }
+
+        static Entry NewEntry(string src, string dst, bool dir)
+        {
+            Entry e = new Entry();
+            e.Src = src; e.Dst = dst; e.Dir = dir;
+            return e;
+        }
+
+        // Pre-order: the directory, its files, then its subdirectories.
+        long ExpandDir(string src, string dst)
+        {
+            _entries.Add(NewEntry(src, dst, true));
+            long bytes = 0;
+            string[] files = Directory.GetFiles(src);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            foreach (string f in files)
+            {
+                _entries.Add(NewEntry(f, Path.Combine(dst, Path.GetFileName(f)), false));
+                bytes += new FileInfo(f).Length;
+            }
+            string[] dirs = Directory.GetDirectories(src);
+            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+            foreach (string d in dirs) bytes += ExpandDir(d, Path.Combine(dst, Path.GetFileName(d)));
+            return bytes;
+        }
+
+        // Writes the journal; true when the CrashAfterStep hook says to stop here, as a
+        // killed process would (no cleanup). Called with write=false it only checks the hook.
+        bool Step(bool write)
+        {
+            if (write)
+            {
+                WriteJournal(_journal, _mode, _phase, _entries);
+                _writes++;
+                if (_stepsTotal > 0) Progress = Math.Min(100, _writes * 100 / _stepsTotal);
+            }
+            int k = CrashAfterStep;
+            if (k >= 0 && _writes >= k)
+            {
+                Fail("crash", null, "test crash after " + _writes + " journal writes");
+                return true;
+            }
+            return false;
+        }
+
+        void BeginPhase(string phase)
+        {
+            _phase = phase;
+            foreach (Entry e in _entries) e.IsDone = false;
+        }
+
+        void Finish()
+        {
+            DeleteQuiet(_journal);
+            DeleteQuiet(_journal + ".tmp");
+            Progress = 100;
+            Ok = true;
+        }
+
+        // ---- same volume ----
+
+        void RunRename()
+        {
+            BeginPhase("rename");
+            if (Step(false)) return;
+            List<Entry> moved = new List<Entry>();
+            try
+            {
+                if (Step(true)) return;
+                foreach (Entry e in _entries)
+                {
+                    RenameWithRetry(e);
+                    moved.Add(e);
+                    e.IsDone = true;
+                    if (Step(true)) return;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (ErrorKind == null) Fail(Classify(ex), ErrorPath, ex.Message);
+                bool clean = true;
+                for (int i = moved.Count - 1; i >= 0; i--)
+                {
+                    try { RenameOnce(moved[i].Dst, moved[i].Src, moved[i].Dir); }
+                    catch (Exception) { clean = false; }
+                }
+                // A rollback that could not finish keeps the journal, so Recover can.
+                if (clean) { DeleteQuiet(_journal); DeleteQuiet(_journal + ".tmp"); }
+                else ErrorMessage += " (rollback incomplete; finished at next start)";
+                return;
+            }
+            Finish();
+        }
+
+        static void RenameOnce(string src, string dst, bool dir)
+        {
+            if (dir) Directory.Move(src, dst);
+            else File.Move(src, dst);
+        }
+
+        void RenameWithRetry(Entry e)
+        {
+            int[] waits = RetryMs ?? new int[0];
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    RenameOnce(e.Src, e.Dst, e.Dir);
+                    return;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    // gaps 1.3: any open handle inside a folder makes Directory.Move fail with
+                    // "access denied", and the preflight already proved the folder is writable.
+                    if (!e.Dir) { Fail("denied", e.Src, ex.Message); throw; }
+                    if (attempt >= waits.Length) { Fail("inuse", e.Src, ex.Message); throw; }
+                }
+                catch (IOException ex)
+                {
+                    string kind = Classify(ex);
+                    // .NET Framework's Directory.Move reports ERROR_ACCESS_DENIED as an IOException
+                    // with HResult 0x80070005 (same text as UnauthorizedAccessException): in use too.
+                    if (e.Dir && kind == "denied") kind = "inuse";
+                    if (kind != "inuse" && kind != "other") { Fail(kind, e.Src, ex.Message); throw; }
+                    if (ex is FileNotFoundException || ex is DirectoryNotFoundException || IsAlreadyExists(ex))
+                    { Fail("other", e.Src, ex.Message); throw; }
+                    if (attempt >= waits.Length) { Fail("inuse", e.Src, ex.Message); throw; }
+                }
+                Thread.Sleep(Math.Max(0, waits[attempt]));
+            }
+        }
+
+        static bool IsAlreadyExists(Exception ex)
+        {
+            int hr = ex.HResult;
+            return hr == unchecked((int)0x800700B7) || hr == unchecked((int)0x80070050);
+        }
+
+        // ---- cross volume ----
+
+        void RunCopy()
+        {
+            BeginPhase("copy");
+            if (Step(false)) return;
+            List<Entry> placed = new List<Entry>();
+            try
+            {
+                if (Step(true)) return;
+                int fileIndex = 0;
+                foreach (Entry e in _entries)
+                {
+                    if (e.Dir) Directory.CreateDirectory(e.Dst);
+                    else { CopyVerified(e, fileIndex); fileIndex++; }
+                    e.IsDone = true;
+                    if (Step(true)) return;
+                }
+                BeginPhase("place");
+                if (Step(true)) return;
+                foreach (Entry e in _entries)
+                {
+                    if (!e.Dir)
+                    {
+                        ErrorPath = e.Dst;
+                        File.Move(e.Dst + PartExt, e.Dst);
+                        ErrorPath = null;
+                        placed.Add(e);
+                    }
+                    e.IsDone = true;
+                    if (Step(true)) return;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (ErrorKind == null) Fail(Classify(ex), ErrorPath, ex.Message);
+                if (RemoveCopies(_entries, placed)) { DeleteQuiet(_journal); DeleteQuiet(_journal + ".tmp"); }
+                else ErrorMessage += " (cleanup incomplete; finished at next start)";
+                return;
+            }
+            BeginPhase("delete");
+            if (Step(true)) return;
+            string leftover = null, leftoverMsg = null;
+            foreach (Entry e in DeleteOrder(_entries))
+            {
+                try
+                {
+                    if (e.Dir) { if (Directory.Exists(e.Src)) Directory.Delete(e.Src, false); }
+                    else if (File.Exists(e.Src)) { File.SetAttributes(e.Src, FileAttributes.Normal); File.Delete(e.Src); }
+                }
+                catch (Exception ex)
+                {
+                    if (leftover == null) { leftover = e.Src; leftoverMsg = ex.Message; }
+                }
+                e.IsDone = true;
+                if (Step(true)) return;
+            }
+            if (leftover != null)
+            {
+                // Both copies exist: the move is complete, the old copy stays. Never data loss.
+                DeleteQuiet(_journal);
+                DeleteQuiet(_journal + ".tmp");
+                Fail("leftover", leftover, leftoverMsg);
+                return;
+            }
+            Finish();
+        }
+
+        // Files in order, then directories deepest first.
+        static List<Entry> DeleteOrder(List<Entry> entries)
+        {
+            List<Entry> order = new List<Entry>();
+            foreach (Entry e in entries) if (!e.Dir) order.Add(e);
+            for (int i = entries.Count - 1; i >= 0; i--) if (entries[i].Dir) order.Add(entries[i]);
+            return order;
+        }
+
+        void CopyVerified(Entry e, int fileIndex)
+        {
+            string part = e.Dst + PartExt;
+            ErrorPath = e.Src;
+            byte[] srcHash;
+            long length = 0;
+            using (FileStream src = new FileStream(e.Src, FileMode.Open, FileAccess.Read, FileShare.Read, 81920))
+            using (FileStream dst = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920))
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] buf = new byte[81920];
+                bool injected = FailCopyAtIndex >= 0 && FailCopyAtIndex == fileIndex;
+                int n;
+                while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                {
+                    dst.Write(buf, 0, n);
+                    sha.TransformBlock(buf, 0, n, null, 0);
+                    length += n;
+                    if (injected) ThrowInjected();
+                }
+                if (injected) ThrowInjected();
+                sha.TransformFinalBlock(buf, 0, 0);
+                srcHash = sha.Hash;
+                dst.Flush(true);
+            }
+            using (FileStream chk = new FileStream(part, FileMode.Open, FileAccess.Read, FileShare.Read, 81920))
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                if (chk.Length != length) throw new IOException("copy of " + Path.GetFileName(e.Src) + " has the wrong size");
+                byte[] h = sha.ComputeHash(chk);
+                for (int i = 0; i < h.Length; i++)
+                    if (h[i] != srcHash[i]) throw new IOException("copy of " + Path.GetFileName(e.Src) + " does not match the original");
+            }
+            ErrorPath = null;
+        }
+
+        static void ThrowInjected()
+        {
+            int hr = FailHResult;
+            if (hr == 0) throw new IOException("test copy failure");
+            throw new IOException("test copy failure 0x" + hr.ToString("X8", CultureInfo.InvariantCulture), hr);
+        }
+
+        // Deletes this operation's parts and placed targets, then its (now empty) target dirs.
+        // The sources are never touched. True when nothing of ours is left.
+        static bool RemoveCopies(List<Entry> entries, List<Entry> placed)
+        {
+            bool clean = true;
+            foreach (Entry e in placed) if (!DeleteQuiet(e.Dst)) clean = false;
+            foreach (Entry e in entries) if (!e.Dir && !DeleteQuiet(e.Dst + PartExt)) clean = false;
+            for (int i = entries.Count - 1; i >= 0; i--)
+            {
+                Entry e = entries[i];
+                if (!e.Dir || !Directory.Exists(e.Dst)) continue;
+                try { Directory.Delete(e.Dst, false); } catch (Exception) { clean = false; }
+            }
+            return clean;
+        }
+
+        static bool DeleteQuiet(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) { File.SetAttributes(path, FileAttributes.Normal); File.Delete(path); }
+                return !File.Exists(path);
+            }
+            catch (Exception) { return false; }
+        }
+
+        static string Classify(Exception ex)
+        {
+            if (ex is PathTooLongException) return "toolong";
+            if (ex is UnauthorizedAccessException) return "denied";
+            if (ex is IOException)
+            {
+                int hr = ex.HResult;
+                if (hr == HrDiskFull || hr == HrHandleDiskFull) return "full";
+                if (hr == HrSharing || hr == HrLock) return "inuse";
+                if (hr == HrAccess) return "denied";
+            }
+            return "other";
+        }
+
+        // ---------------- journal ----------------
+
+        static void WriteJournal(string path, string mode, string phase, List<Entry> entries)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"v\":1,\"mode\":").Append(JsonLite.Quote(mode));
+            sb.Append(",\"phase\":").Append(JsonLite.Quote(phase)).Append(",\"items\":[");
+            for (int i = 0; i < entries.Count; i++)
+            {
+                Entry e = entries[i];
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"src\":").Append(JsonLite.Quote(e.Src));
+                sb.Append(",\"dst\":").Append(JsonLite.Quote(e.Dst));
+                sb.Append(",\"dir\":").Append(e.Dir ? "true" : "false");
+                sb.Append(",\"done\":").Append(e.IsDone ? "true" : "false").Append('}');
+            }
+            sb.Append("]}");
+            byte[] bytes = new UTF8Encoding(false).GetBytes(sb.ToString());
+            string tmp = path + ".tmp";
+            using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(true);
+            }
+            // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+            if (!Native.MoveFileExW(tmp, path, 0x1 | 0x8))
+                throw new IOException("journal write failed", Marshal.GetHRForLastWin32Error());
+        }
+
+        /// <summary>
+        /// Finishes or rolls back a move a crash interrupted. Rename mode completes forward when
+        /// the folder is writable, else rolls back. Copy mode rolls back in phase copy and
+        /// completes forward in phases place and delete. Afterwards no .ats-part is left and the
+        /// journal is deleted. False (journal kept) when that could not be done; error then
+        /// says why. True with error "leftover" when the files are in place but an old copy stayed.
+        /// </summary>
+        public static bool Recover(string journalPath, out string error)
+        {
+            error = null;
+            try
+            {
+                string folder = Path.GetDirectoryName(journalPath);
+                if (!File.Exists(journalPath))
+                {
+                    if (!Directory.Exists(folder)) { error = "missing"; return false; }
+                    DeleteQuiet(journalPath + ".tmp");
+                    return true;
+                }
+                Dictionary<string, object> j = JsonLite.Parse(File.ReadAllText(journalPath, Encoding.UTF8)) as Dictionary<string, object>;
+                if (j == null) throw new FormatException("journal is not an object");
+                string mode = j["mode"] as string;
+                string phase = j["phase"] as string;
+                List<Entry> entries = new List<Entry>();
+                foreach (object o in (List<object>)j["items"])
+                {
+                    Dictionary<string, object> d = (Dictionary<string, object>)o;
+                    Entry e = NewEntry((string)d["src"], (string)d["dst"], (bool)d["dir"]);
+                    e.IsDone = (bool)d["done"];
+                    entries.Add(e);
+                }
+                bool ok;
+                if (mode == "rename") ok = RecoverRename(folder, entries, out error);
+                else if (mode == "copy") ok = RecoverCopy(phase, entries, out error);
+                else throw new FormatException("journal mode '" + mode + "'");
+                if (!ok) return false;
+                DeleteQuiet(journalPath);
+                DeleteQuiet(journalPath + ".tmp");
+                if (File.Exists(journalPath)) { error = "other"; return false; }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = Classify(ex) + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        static bool Writable(string folder)
+        {
+            string probe = Path.Combine(folder, ".ats-write-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (FileStream fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { fs.WriteByte(0); }
+                File.Delete(probe);
+                return true;
+            }
+            catch (Exception)
+            {
+                DeleteQuiet(probe);
+                return false;
+            }
+        }
+
+        static bool Exists(Entry e, string path)
+        {
+            return e.Dir ? Directory.Exists(path) : File.Exists(path);
+        }
+
+        static bool RecoverRename(string folder, List<Entry> entries, out string error)
+        {
+            error = null;
+            if (Directory.Exists(folder) && Writable(folder))
+            {
+                try
+                {
+                    foreach (Entry e in entries)
+                        if (Exists(e, e.Src) && !Exists(e, e.Dst)) RenameOnce(e.Src, e.Dst, e.Dir);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = Classify(ex) + ": " + ex.Message;
+                    // Fall through: put everything back instead.
+                }
+            }
+            bool clean = true;
+            for (int i = entries.Count - 1; i >= 0; i--)
+            {
+                Entry e = entries[i];
+                if (!Exists(e, e.Dst) || Exists(e, e.Src)) continue;
+                try { RenameOnce(e.Dst, e.Src, e.Dir); }
+                catch (Exception ex) { clean = false; if (error == null) error = Classify(ex) + ": " + ex.Message; }
+            }
+            if (clean) error = null;
+            return clean;
+        }
+
+        static bool RecoverCopy(string phase, List<Entry> entries, out string error)
+        {
+            error = null;
+            if (phase == "copy")
+            {
+                // Copies were not all verified yet: drop them, the sources are intact.
+                if (RemoveCopies(entries, new List<Entry>())) return true;
+                error = "other: could not remove the partial copies";
+                return false;
+            }
+            if (phase != "place" && phase != "delete") { error = "other: journal phase '" + phase + "'"; return false; }
+            // Every copy was verified before phase place began: finish forward.
+            foreach (Entry e in entries)
+            {
+                if (e.Dir) { Directory.CreateDirectory(e.Dst); continue; }
+                string part = e.Dst + PartExt;
+                if (File.Exists(part))
+                {
+                    if (!File.Exists(e.Dst)) File.Move(part, e.Dst);
+                    else if (File.Exists(e.Src)) File.Delete(part);
+                }
+            }
+            string leftover = null;
+            foreach (Entry e in DeleteOrder(entries))
+            {
+                try
+                {
+                    if (e.Dir)
+                    {
+                        if (Directory.Exists(e.Src)) Directory.Delete(e.Src, false);
+                    }
+                    else if (File.Exists(e.Src))
+                    {
+                        // Delete a source only when its copy is in place.
+                        if (!File.Exists(e.Dst) || new FileInfo(e.Dst).Length != new FileInfo(e.Src).Length) { leftover = e.Src; continue; }
+                        File.SetAttributes(e.Src, FileAttributes.Normal);
+                        File.Delete(e.Src);
+                    }
+                }
+                catch (Exception) { if (leftover == null) leftover = e.Src; }
+            }
+            foreach (Entry e in entries)
+                if (!e.Dir && File.Exists(e.Dst + PartExt)) { error = "other: a partial copy is left"; return false; }
+            if (leftover != null) error = "leftover";
+            return true;
+        }
+    }
 }
 '@
 }
