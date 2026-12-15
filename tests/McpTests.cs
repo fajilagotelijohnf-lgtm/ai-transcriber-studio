@@ -215,6 +215,27 @@ public partial class InstallerTests {
   File.WriteAllText(Path.Combine(sdir,"status.json"),McpStatus("2026-12-11T14:21:00+08:00",false,true,"",elsewhere,"C:\\rec\\Recording_x_Transcript.txt","2026-12-11T14:41:05+08:00"),Utf8NoBom);
   Check(LiveSession.FormatForAi(sdir,5,new DateTime(2026,12,11,18,0,0))==afterStop&&McpIsError(McpToolCall(spointer,"get_audio_clip","{\"last_minutes\":1}"))&&Directory.GetFiles(sdir,"audio_*").Length==0,"mcp ignores a status.json masterWav that is not the session's sibling WAV");
 
+  // ---- spec 5.5: after I-save dito the session is <folder>\<name> - Live with <folder>\<name>.wav ----
+  string vroot=Fixture(),vdir=Path.Combine(vroot,"Meeting X - Live"),vwav=Path.Combine(vroot,"Meeting X.wav");
+  Directory.CreateDirectory(vdir);
+  File.WriteAllText(Path.Combine(vdir,"status.json"),McpStatus("2026-12-11T14:21:00+08:00",false,true,"",vwav,Path.Combine(vroot,"Meeting X - Transcript.txt"),"2026-12-11T15:30:00+08:00"),Utf8NoBom);
+  File.WriteAllText(Path.Combine(vdir,"transcript.md"),"# Live transcript — 2026-12-11 14:21\nModel: small · Engine: whisper-server\n\n[14:21:05] isa\n\n--- tapos na ang recording ---\n",Utf8NoBom);
+  McpWav(vwav,70,true);
+  string vpointer=Path.Combine(vroot,"current-session.json");
+  File.WriteAllText(vpointer,"{\"sessionDir\":\""+McpEsc(vdir)+"\",\"status\":\"finished\",\"updated\":\"2026-12-11T15:30:00+08:00\"}\n",Utf8NoBom);
+  string vtext=LiveSession.FormatForAi(vdir,0,new DateTime(2026,12,11,18,0,0));
+  var vres=McpToolCall(vpointer,"get_audio_clip","{\"last_minutes\":1}");
+  string[] vclips=Directory.GetFiles(vdir,"audio_last1min_*.wav");
+  Check(vtext.StartsWith("# Live meeting transcript (buong meeting) — 2:22 PM\n")&&!McpIsError(vres)&&McpText(vres).Contains("60.0 s")&&vclips.Length==1&&new FileInfo(vclips[0]).Length==44+60*32000,"mcp reads a moved \" - Live\" session");
+  // status.json masterWav in the session's parent folder wins over the name derived from the folder.
+  string oroot=Fixture(),opointer,ostamp="20261211_150000_000_otherwav";
+  string owav=Path.Combine(oroot,"Other.wav");
+  string odir=McpSession(oroot,ostamp,McpStatus("2026-12-11T15:00:00+08:00",false,true,"",owav,"","2026-12-11T16:00:00+08:00"),"# Live transcript — 2026-12-11 15:00\nModel: small · Engine: whisper-server\n\n",out opointer);
+  McpWav(Path.Combine(oroot,"Recording_"+ostamp+".wav"),10,true);McpWav(owav,70,true);
+  var ores=McpToolCall(opointer,"get_audio_clip","{\"last_minutes\":1}");
+  string[] oclips=Directory.GetFiles(odir,"audio_last1min_*.wav");
+  Check(!McpIsError(ores)&&McpText(ores).Contains("60.0 s")&&oclips.Length==1&&new FileInfo(oclips[0]).Length==44+60*32000,"status masterWav in the parent folder wins over the derived name");
+
   // ---- Stop pressed, final pass still running: recording false, finished false (parity with Copy for AI) ----
   string golden5Stopped=File.ReadAllText(Path.Combine(fx,"expected-stopped-last5.md"),Utf8NoBom);
   string troot=Fixture(),tpointer,tstamp="20261211_142100_000_stopped0";

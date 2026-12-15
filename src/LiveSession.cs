@@ -28,7 +28,7 @@ namespace AITranscriberInstaller {
   sealed class Line { public DateTime WallClock; public string Text; }
   sealed class State {
    public string Dir; public DateTime Start; public bool Recording, Finished, Crashed; public DateTime? Updated;
-   public string Language = "", Model = "", Partial = "", FinalTranscript = "", LatestSnapshot = "";
+   public string Language = "", Model = "", Partial = "", FinalTranscript = "", LatestSnapshot = "", MasterWav = "";
    public List<Line> Lines = new List<Line>();
   }
 
@@ -231,15 +231,36 @@ namespace AITranscriberInstaller {
 
   static long WavSamples(long fileLength) { return Math.Max(0L, (fileLength - 44) / 2); }
 
-  // The app's master WAV is the session folder's sibling: <dest>\Recording_<stamp>_live <->
-  // <dest>\Recording_<stamp>.wav. status.json "masterWav" names that same file; any other
-  // path there is ignored.
+  // The session's master WAV (spec 5.5; the app's twin is Get-SessionMasterWav, same rule):
+  // 1. status.json "masterWav" when it is a rooted local .wav (no \\?\, \\.\ or \\ prefix) in the
+  //    session folder's parent and exists (I-save dito writes the moved name there);
+  // 2. else the sibling named from the folder: <dest>\Recording_<stamp>_live <-> Recording_<stamp>.wav,
+  //    <dest>\<name> - Live <-> <name>.wav, when it exists;
+  // 3. else null. Any other masterWav (another folder, a share, a device path) is ignored.
   static string MasterWavPath(State s) {
    string dir = s.Dir.TrimEnd('\\', '/');
    string name = Path.GetFileName(dir), parent = Path.GetDirectoryName(dir);
-   if (parent == null || !name.EndsWith("_live", StringComparison.OrdinalIgnoreCase)) return null;
-   string derived = Path.Combine(parent, name.Substring(0, name.Length - 5) + ".wav");
+   if (string.IsNullOrEmpty(parent)) return null;
+   string fromStatus = StatusMasterWav(parent, s.MasterWav);
+   if (fromStatus != null) return fromStatus;
+   string baseName = null;
+   if (name.EndsWith("_live", StringComparison.OrdinalIgnoreCase)) baseName = name.Substring(0, name.Length - 5);
+   else if (name.EndsWith(" - Live", StringComparison.OrdinalIgnoreCase)) baseName = name.Substring(0, name.Length - 7);
+   if (baseName == null) return null;
+   string derived = Path.Combine(parent, baseName + ".wav");
    return File.Exists(derived) ? derived : null;
+  }
+
+  static string StatusMasterWav(string parent, string wav) {
+   if (string.IsNullOrEmpty(wav) || !wav.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) || !Path.IsPathRooted(wav)) return null;
+   if (wav.StartsWith(@"\\?\", StringComparison.Ordinal) || wav.StartsWith(@"\\.\", StringComparison.Ordinal) || wav.StartsWith(@"\\", StringComparison.Ordinal) || wav.StartsWith("//", StringComparison.Ordinal)) return null;
+   try {
+    string full = Path.GetFullPath(wav);
+    string wavDir = Path.GetDirectoryName(full);
+    if (full.StartsWith(@"\\", StringComparison.Ordinal) || wavDir == null) return null;
+    if (!string.Equals(wavDir.TrimEnd('\\', '/'), Path.GetFullPath(parent).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) return null;
+    return File.Exists(full) ? full : null;
+   } catch (Exception) { return null; }   // invalid characters and the like: not a usable path
   }
 
   static State Load(string sessionDir) {
@@ -256,6 +277,7 @@ namespace AITranscriberInstaller {
    s.Language = Str(st, "language") ?? ""; s.Model = Str(st, "model") ?? "";
    s.Partial = Str(st, "partial") ?? ""; s.FinalTranscript = Str(st, "finalTranscript") ?? "";
    s.LatestSnapshot = Str(st, "latestSnapshot") ?? "";
+   s.MasterWav = Str(st, "masterWav") ?? "";
    string md = Path.Combine(sessionDir, "transcript.md");
    if (File.Exists(md)) ParseTranscript(ReadText(md), s);
    if (s.Finished) s.Partial = "";

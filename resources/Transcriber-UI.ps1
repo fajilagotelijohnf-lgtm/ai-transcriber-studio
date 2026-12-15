@@ -1056,6 +1056,21 @@ namespace AudioEngine
             _sysPeak = 0f; _micPeak = 0f;
         }
 
+        // Spec 5.5: after I-save dito moved the finished session's WAV, ReadSamples reads the
+        // part outside the ring from the new path. Only between recordings, after the WAV is closed.
+        public static void SetFinishedWavPath(string path)
+        {
+            lock (_recLifecycleLock)
+            {
+                if (_recRunning) throw new InvalidOperationException("The WAV path cannot change while recording.");
+                lock (_wavLock)
+                {
+                    if (_wav != null) throw new InvalidOperationException("The WAV is still open.");
+                    _wavPath = path ?? "";
+                }
+            }
+        }
+
         static void FinalizeRecordingFile()
         {
             lock (_wavLock)
@@ -2072,6 +2087,8 @@ namespace AudioEngine
         }
 
         public LiveSessionInfo Info { get { return _info; } }
+        // A disposed store never writes status.json or the pointer again (I-save dito may have moved its folder).
+        public bool IsDisposed { get { lock (_lock) return _disposed; } }
         public int Version { get { lock (_lock) return _version; } }
         public string Partial { get { lock (_lock) return _partial; } }
 
@@ -2127,6 +2144,7 @@ namespace AudioEngine
             bool force;
             lock (_lock)
             {
+                if (_disposed) return;
                 string snap = latestSnapshot ?? "";
                 bool changed = _delay != delaySec || _lag != lagSec || _snapshot != snap || _recording != recording;
                 force = _recording != recording || _snapshot != snap;
@@ -2217,6 +2235,11 @@ namespace AudioEngine
         // The pointer's "sessionDir" string, or null when the file is missing or unreadable.
         static string ReadPointerDir(string pointerPath)
         {
+            return ParsePointerDir(ReadPointerText(pointerPath));
+        }
+
+        static string ReadPointerText(string pointerPath)
+        {
             string text = null;
             for (int i = 0; i < 3 && text == null; i++)
             {
@@ -2232,6 +2255,11 @@ namespace AudioEngine
                 catch (IOException) { Thread.Sleep(20); }
                 catch (UnauthorizedAccessException) { Thread.Sleep(20); }
             }
+            return text;
+        }
+
+        static string ParsePointerDir(string text)
+        {
             if (text == null) return null;
             int k = text.IndexOf("\"sessionDir\"", StringComparison.Ordinal);
             if (k < 0) return null;
@@ -2289,6 +2317,7 @@ namespace AudioEngine
             string json;
             lock (_lock)
             {
+                if (_disposed) return;
                 long now = _clock.ElapsedMilliseconds;
                 if (!force && _hasWrittenStatus && now - _lastStatusMs < MinStatusIntervalMs) return;
                 _lastStatusMs = now; _hasWrittenStatus = true;
@@ -2320,21 +2349,295 @@ namespace AudioEngine
         void WritePointer(string status)
         {
             if (string.IsNullOrEmpty(_pointerPath)) return;
-            string json = "{\"sessionDir\":" + LiveFormat.Json(_dir) + ",\"status\":" + LiveFormat.Json(status) + ",\"updated\":" + LiveFormat.Json(Iso(DateTime.Now)) + "}\n";
+            lock (_lock) { if (_disposed) return; }
+            lock (_fileLock) WritePointerFile(_pointerPath, _dir, status);
+        }
+
+        static bool WritePointerFile(string pointerPath, string sessionDir, string status)
+        {
+            string json = "{\"sessionDir\":" + LiveFormat.Json(sessionDir) + ",\"status\":" + LiveFormat.Json(status) + ",\"updated\":" + LiveFormat.Json(Iso(DateTime.Now)) + "}\n";
             try
             {
-                string d = Path.GetDirectoryName(_pointerPath);
+                string d = Path.GetDirectoryName(pointerPath);
                 if (!string.IsNullOrEmpty(d)) Directory.CreateDirectory(d);
-                lock (_fileLock) WriteAtomic(_pointerPath, json);
+                WriteAtomic(pointerPath, json);
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        // ---- After I-save dito (spec 5.5). The move starts only once the store is finished and
+        // disposed, so these work on the files and never on a live store's state. ----
+
+        const string EndMarkerLine = "--- tapos na ang recording ---";
+        const string FinalLinePrefix = "Final transcript: ";
+
+        // Rewrites only the values of masterWav, finalTranscript, transcriptPath (<sessionDir>\transcript.md)
+        // and latestSnapshot in <sessionDir>\status.json; every other byte and the key order stay. Atomic
+        // (temp + File.Replace). False when status.json is missing, not a JSON object, or cannot be written.
+        public static bool RewriteStatusPaths(string sessionDir, string masterWav, string finalTranscript, string latestSnapshot)
+        {
+            if (string.IsNullOrEmpty(sessionDir)) return false;
+            List<KeyValuePair<string, string>> edits = new List<KeyValuePair<string, string>>();
+            edits.Add(new KeyValuePair<string, string>("latestSnapshot", LiveFormat.Json(latestSnapshot ?? "")));
+            edits.Add(new KeyValuePair<string, string>("masterWav", LiveFormat.Json(masterWav ?? "")));
+            edits.Add(new KeyValuePair<string, string>("finalTranscript", LiveFormat.Json(finalTranscript ?? "")));
+            edits.Add(new KeyValuePair<string, string>("transcriptPath", LiveFormat.Json(Path.Combine(sessionDir, "transcript.md"))));
+            return EditStatusFile(Path.Combine(sessionDir, "status.json"), edits);
+        }
+
+        // Points current-session.json at newDir, only when it names oldDir now. Keeps its status and
+        // refreshes "updated". False when the pointer is missing, unreadable, names another session
+        // (a newer Record), or cannot be written.
+        public static bool MovePointer(string pointerPath, string oldDir, string newDir)
+        {
+            if (string.IsNullOrEmpty(pointerPath) || string.IsNullOrEmpty(oldDir) || string.IsNullOrEmpty(newDir)) return false;
+            string text = ReadPointerText(pointerPath);
+            string cur = ParsePointerDir(text);
+            if (cur == null || !SameDir(cur, oldDir)) return false;
+            string status = "finished";
+            try
+            {
+                Dictionary<string, object> o = JsonLite.Parse(text) as Dictionary<string, object>;
+                object v;
+                if (o != null && o.TryGetValue("status", out v) && v is string) status = (string)v;
+            }
+            catch (Exception) { }
+            return WritePointerFile(pointerPath, newDir, status);
+        }
+
+        // Finish for a session that has no store in memory (startup recovery): the end marker once,
+        // the note and "Final transcript: <path>" lines, status.json finished=true, recording=false
+        // and finalTranscript (when given), and the pointer under Finish's rule (written only when it
+        // is missing, unreadable or names this session). Best effort: IO errors are swallowed.
+        public static void FinishExisting(string sessionDir, string finalTranscriptPath, string note, string pointerPath)
+        {
+            if (string.IsNullOrEmpty(sessionDir)) return;
+            string md = Path.Combine(sessionDir, "transcript.md");
+            try
+            {
+                byte[] raw = ReadAllShared(md);
+                bool closed = false;
+                if (raw != null)
+                {
+                    foreach (string row in new UTF8Encoding(false).GetString(raw).Split('\n'))
+                        if (row.TrimEnd('\r') == EndMarkerLine) { closed = true; break; }
+                }
+                StringBuilder sb = new StringBuilder();
+                if (!closed) sb.Append("\n" + EndMarkerLine + "\n");
+                if (!string.IsNullOrEmpty(note)) sb.Append(OneLine(note)).Append('\n');
+                if (!string.IsNullOrEmpty(finalTranscriptPath)) sb.Append(FinalLinePrefix).Append(OneLine(finalTranscriptPath)).Append('\n');
+                if (sb.Length > 0 && Directory.Exists(sessionDir))
+                {
+                    byte[] add = new UTF8Encoding(false).GetBytes(sb.ToString());
+                    using (FileStream fs = new FileStream(md, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                        fs.Write(add, 0, add.Length);
+                }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            List<KeyValuePair<string, string>> edits = new List<KeyValuePair<string, string>>();
+            edits.Add(new KeyValuePair<string, string>("recording", "false"));
+            edits.Add(new KeyValuePair<string, string>("finished", "true"));
+            if (!string.IsNullOrEmpty(finalTranscriptPath)) edits.Add(new KeyValuePair<string, string>("finalTranscript", LiveFormat.Json(finalTranscriptPath)));
+            EditStatusFile(Path.Combine(sessionDir, "status.json"), edits);
+            if (!string.IsNullOrEmpty(pointerPath))
+            {
+                string cur = ReadPointerDir(pointerPath);
+                if (cur == null || NormalDir(cur) == null || SameDir(cur, sessionDir)) WritePointerFile(pointerPath, sessionDir, "finished");
+            }
+        }
+
+        // Replaces each line that is exactly "Final transcript: <oldPath>" with "Final transcript: <newPath>";
+        // every other byte (BOM, line endings, the rest of the file) is kept. Temp + File.Replace.
+        // False when no line matched or the file cannot be read or written.
+        public static bool RewriteFinalTranscriptLine(string transcriptMd, string oldPath, string newPath)
+        {
+            if (string.IsNullOrEmpty(transcriptMd) || string.IsNullOrEmpty(oldPath) || string.IsNullOrEmpty(newPath)) return false;
+            byte[] raw;
+            try { raw = ReadAllShared(transcriptMd); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            if (raw == null) return false;
+            UTF8Encoding utf8 = new UTF8Encoding(false);
+            byte[] oldLine = utf8.GetBytes(FinalLinePrefix + oldPath), newLine = utf8.GetBytes(FinalLinePrefix + OneLine(newPath));
+            MemoryStream ms = new MemoryStream(raw.Length + 64);
+            int pos = 0;
+            if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) { ms.Write(raw, 0, 3); pos = 3; }
+            bool any = false;
+            while (true)
+            {
+                int nl = Array.IndexOf(raw, (byte)'\n', pos);
+                int end = nl < 0 ? raw.Length : nl;
+                int content = end;
+                if (content > pos && raw[content - 1] == (byte)'\r') content--;
+                if (content - pos == oldLine.Length && BytesAt(raw, pos, oldLine))
+                {
+                    ms.Write(newLine, 0, newLine.Length);
+                    ms.Write(raw, content, end - content);
+                    any = true;
+                }
+                else ms.Write(raw, pos, end - pos);
+                if (nl < 0) break;
+                ms.WriteByte((byte)'\n');
+                pos = nl + 1;
+            }
+            if (!any) return false;
+            try { WriteAtomic(transcriptMd, ms.ToArray()); return true; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        static bool BytesAt(byte[] raw, int pos, byte[] want)
+        {
+            for (int i = 0; i < want.Length; i++) if (raw[pos + i] != want[i]) return false;
+            return true;
+        }
+
+        static string OneLine(string s) { return s.Replace("\r", " ").Replace("\n", " "); }
+
+        // The whole file, read with every share mode; null when it does not exist.
+        static byte[] ReadAllShared(string path)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (!File.Exists(path)) return null;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        MemoryStream ms = new MemoryStream();
+                        fs.CopyTo(ms);
+                        return ms.ToArray();
+                    }
+                }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+                catch (IOException) { if (attempt >= 4) throw; Thread.Sleep(40); }
+                catch (UnauthorizedAccessException) { if (attempt >= 4) throw; Thread.Sleep(40); }
+            }
+        }
+
+        // Replaces the values of the given top-level keys of a status.json in place (a key that is
+        // missing is added at the end). Values are raw JSON. Keeps a BOM if there is one.
+        static bool EditStatusFile(string statusPath, List<KeyValuePair<string, string>> edits)
+        {
+            try
+            {
+                byte[] raw = ReadAllShared(statusPath);
+                if (raw == null) return false;
+                bool bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
+                UTF8Encoding utf8 = new UTF8Encoding(false);
+                string text = utf8.GetString(raw, bom ? 3 : 0, raw.Length - (bom ? 3 : 0));
+                int close;
+                List<KeyValuePair<string, int[]>> spans = TopLevelSpans(text, out close);
+                if (spans == null || spans.Count == 0) return false;
+                // [start, end, replacement]: applied from the end so earlier offsets stay valid.
+                List<KeyValuePair<int[], string>> reps = new List<KeyValuePair<int[], string>>();
+                StringBuilder added = new StringBuilder();
+                foreach (KeyValuePair<string, string> e in edits)
+                {
+                    bool found = false;
+                    foreach (KeyValuePair<string, int[]> sp in spans)
+                        if (sp.Key == e.Key) { reps.Add(new KeyValuePair<int[], string>(sp.Value, e.Value)); found = true; }
+                    if (!found) added.Append(",\n  ").Append(LiveFormat.Json(e.Key)).Append(": ").Append(e.Value);
+                }
+                int lastEnd = spans[spans.Count - 1].Value[1];
+                if (added.Length > 0) reps.Add(new KeyValuePair<int[], string>(new int[] { lastEnd, lastEnd }, added.ToString()));
+                reps.Sort(delegate(KeyValuePair<int[], string> a, KeyValuePair<int[], string> b) { return b.Key[0].CompareTo(a.Key[0]); });
+                StringBuilder sb = new StringBuilder(text);
+                foreach (KeyValuePair<int[], string> r in reps)
+                {
+                    sb.Remove(r.Key[0], r.Key[1] - r.Key[0]);
+                    sb.Insert(r.Key[0], r.Value);
+                }
+                byte[] body = utf8.GetBytes(sb.ToString());
+                byte[] outBytes = body;
+                if (bom)
+                {
+                    outBytes = new byte[body.Length + 3];
+                    outBytes[0] = 0xEF; outBytes[1] = 0xBB; outBytes[2] = 0xBF;
+                    Buffer.BlockCopy(body, 0, outBytes, 3, body.Length);
+                }
+                WriteAtomic(statusPath, outBytes);
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        // The [start, end) span of each top-level value of a JSON object, in file order, and the
+        // offset of its closing brace. Null when the text is not a JSON object.
+        static List<KeyValuePair<string, int[]>> TopLevelSpans(string s, out int close)
+        {
+            close = -1;
+            try { if (!(JsonLite.Parse(s) is Dictionary<string, object>)) return null; }
+            catch (Exception) { return null; }
+            List<KeyValuePair<string, int[]>> spans = new List<KeyValuePair<string, int[]>>();
+            int i = 0;
+            SkipJsonWs(s, ref i);
+            i++;   // '{'
+            while (true)
+            {
+                SkipJsonWs(s, ref i);
+                if (s[i] == '}') { close = i; return spans; }
+                int ks = i;
+                SkipJsonString(s, ref i);
+                string key = (string)JsonLite.Parse(s.Substring(ks, i - ks));
+                SkipJsonWs(s, ref i);
+                i++;   // ':'
+                SkipJsonWs(s, ref i);
+                int vs = i;
+                SkipJsonValue(s, ref i);
+                spans.Add(new KeyValuePair<string, int[]>(key, new int[] { vs, i }));
+                SkipJsonWs(s, ref i);
+                if (s[i] == ',') { i++; continue; }
+                close = i;
+                return spans;
+            }
+        }
+
+        static void SkipJsonWs(string s, ref int i)
+        {
+            while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+        }
+
+        static void SkipJsonString(string s, ref int i)
+        {
+            i++;   // opening quote
+            while (s[i] != '"') i += s[i] == '\\' ? 2 : 1;
+            i++;
+        }
+
+        static void SkipJsonValue(string s, ref int i)
+        {
+            char c = s[i];
+            if (c == '"') { SkipJsonString(s, ref i); return; }
+            if (c == '{' || c == '[')
+            {
+                int depth = 0;
+                while (true)
+                {
+                    char d = s[i];
+                    if (d == '"') { SkipJsonString(s, ref i); continue; }
+                    if (d == '{' || d == '[') depth++;
+                    else if (d == '}' || d == ']') { depth--; if (depth == 0) { i++; return; } }
+                    i++;
+                }
+            }
+            while (i < s.Length && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') i++;
         }
 
         static void WriteAtomic(string path, string content)
         {
+            WriteAtomic(path, new UTF8Encoding(false).GetBytes(content));
+        }
+
+        static void WriteAtomic(string path, byte[] content)
+        {
             string tmp = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-            File.WriteAllText(tmp, content, new UTF8Encoding(false));
+            File.WriteAllBytes(tmp, content);
             for (int i = 0; ; i++)
             {
                 try
@@ -6326,6 +6629,73 @@ function Get-LiveEndNote {
     $lines = $Store.Lines()
     if ($lines.Length -gt 0) { $when = $lines[$lines.Length - 1].WallClock }
     return ('Natapos ang live transcript sa {0}; nasa final transcript ang kabuuan.' -f $when.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))
+}
+
+# Spec 5.5: the PowerShell twin of LiveSession.MasterWavPath (src\LiveSession.cs), same rule.
+# 1. status.json masterWav, when it is a rooted local .wav (no \\?\, \\.\ or \\ prefix) in the session
+#    folder's parent and exists (I-save dito writes the moved name there);
+# 2. else the sibling named from the folder: Recording_<stamp>_live -> Recording_<stamp>.wav,
+#    <name> - Live -> <name>.wav, when it exists;
+# 3. else $null.
+function Get-SessionMasterWav {
+    param([string]$SessionDir)
+    if ([string]::IsNullOrEmpty($SessionDir)) { return $null }
+    try {
+        $dir = $SessionDir.TrimEnd('\', '/')
+        $name = [IO.Path]::GetFileName($dir)
+        $parent = [IO.Path]::GetDirectoryName($dir)
+    } catch { return $null }
+    if ([string]::IsNullOrEmpty($parent)) { return $null }
+    $wav = ''
+    try {
+        $fs = New-Object IO.FileStream(([IO.Path]::Combine($dir, 'status.json')), [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'))
+        try { $text = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
+        $wav = [string](($text | ConvertFrom-Json).masterWav)
+    } catch { $wav = '' }
+    if ($wav -and $wav.EndsWith('.wav', [StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::IsPathRooted($wav) -and
+        -not $wav.StartsWith('\\', [StringComparison]::Ordinal) -and -not $wav.StartsWith('//', [StringComparison]::Ordinal)) {
+        try {
+            $full = [IO.Path]::GetFullPath($wav)
+            $wavDir = [IO.Path]::GetDirectoryName($full)
+            $parentFull = [IO.Path]::GetFullPath($parent).TrimEnd('\', '/')
+            if (-not $full.StartsWith('\\', [StringComparison]::Ordinal) -and $wavDir -and
+                [string]::Equals($wavDir.TrimEnd('\', '/'), $parentFull, [StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($full)) { return $full }
+        } catch { }
+    }
+    $base = $null
+    if ($name.EndsWith('_live', [StringComparison]::OrdinalIgnoreCase)) { $base = $name.Substring(0, $name.Length - 5) }
+    elseif ($name.EndsWith(' - Live', [StringComparison]::OrdinalIgnoreCase)) { $base = $name.Substring(0, $name.Length - 7) }
+    if ($null -eq $base) { return $null }
+    $derived = [IO.Path]::Combine($parent, $base + '.wav')
+    if ([IO.File]::Exists($derived)) { return $derived }
+    return $null
+}
+
+# Spec 5.5: after a move, the final transcript's "Master audio  : <old wav>" header line names the
+# new WAV. Only that line changes: the BOM, the line endings and every other byte stay. Temp file
+# in the same folder, then File.Replace. $false when the file or the line is not there.
+function Update-TranscriptHeaderPaths {
+    param([string]$Path, [string]$OldWav, [string]$NewWav)
+    if ([string]::IsNullOrEmpty($Path) -or [string]::IsNullOrEmpty($OldWav) -or [string]::IsNullOrEmpty($NewWav)) { return $false }
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $skip = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $skip = 3 }
+    $enc = New-Object Text.UTF8Encoding($false)
+    $text = $enc.GetString($bytes, $skip, $bytes.Length - $skip)
+    $re = New-Object Text.RegularExpressions.Regex(('(?m)^' + [regex]::Escape('Master audio  : ' + $OldWav) + '(?=\r?$)'))
+    if (-not $re.IsMatch($text)) { return $false }
+    $text = $re.Replace($text, ('Master audio  : ' + $NewWav).Replace('$', '$$'), 1)
+    $body = $enc.GetBytes($text)
+    $out = New-Object byte[] ($skip + $body.Length)
+    if ($skip) { [Array]::Copy($bytes, 0, $out, 0, 3) }
+    [Array]::Copy($body, 0, $out, $skip, $body.Length)
+    $temp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Path), ('.' + [IO.Path]::GetFileName($Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp'))
+    try {
+        [IO.File]::WriteAllBytes($temp, $out)
+        [IO.File]::Replace($temp, $Path, [NullString]::Value)   # a plain $null becomes '' and throws
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+    return $true
 }
 
 # Keeps the tail of the server's console output for diagnostics.

@@ -86,7 +86,8 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
  'Test-FinalPassShown','Start-FinalPassRunner','Start-FinalPassWhisper','Receive-FinalPassRunner','Set-FinalPassFailed','Close-FinalPassJob','Close-FinalPassStore',
- 'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs','Exit-RecordStop')
+ 'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs','Exit-RecordStop',
+ 'Get-SessionMasterWav','Update-TranscriptHeaderPaths')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -1799,6 +1800,51 @@ Check 'record and stop wire the lag warning' {
  Require ($source -notmatch 'function Get-LiveDelayColor') 'Get-LiveDelayColor still exists'
  Require ($source -match '\$btnBannerClose\.Add_Click\(\{\s*try \{ Close-Banner \} catch \{ \}\s*\}\)') 'x is not wired to Close-Banner'
  Require ($source -match '\$btnBannerAction\.Add_Click\(\{\s*try \{ Invoke-BannerAction \} catch \{ \}\s*\}\)') 'the action button is not wired'
+}
+# ---- Task 12: the PowerShell twin of LiveSession.MasterWavPath and the moved transcript header ----
+function New-WavStub([string]$Path){[IO.File]::WriteAllBytes($Path,(New-Object byte[] 64))}
+function New-SessionFixture([string]$Dir,[string]$MasterWav){
+ [void][IO.Directory]::CreateDirectory($Dir)
+ [IO.File]::WriteAllText((Join-Path $Dir 'status.json'),(@{sessionStart='2026-12-11T14:21:00+08:00';finished=$true;masterWav=$MasterWav}|ConvertTo-Json),(New-Object Text.UTF8Encoding($false)))
+}
+Check 'Get-SessionMasterWav matches the MCP rule' {
+ # 1: <folder>\<name> - Live with <folder>\<name>.wav (status names it).
+ $r1=Join-Path $fixture 'mw1';$d1=Join-Path $r1 'Meeting X - Live';$w1=Join-Path $r1 'Meeting X.wav'
+ New-SessionFixture $d1 $w1;New-WavStub $w1
+ Require ((Get-SessionMasterWav $d1) -eq $w1) "moved session: $(Get-SessionMasterWav $d1)"
+ Require ((Get-SessionMasterWav ($d1+'\')) -eq $w1) 'a trailing separator changes the answer'
+ # Derived from the " - Live" name alone when status.json names nothing usable.
+ New-SessionFixture $d1 '';Require ((Get-SessionMasterWav $d1) -eq $w1) "derived - Live: $(Get-SessionMasterWav $d1)"
+ # 2: a status masterWav in the parent folder wins over the derived Recording_Y.wav.
+ $r2=Join-Path $fixture 'mw2';$d2=Join-Path $r2 'Recording_Y_live';$other=Join-Path $r2 'Other.wav'
+ New-SessionFixture $d2 $other;New-WavStub (Join-Path $r2 'Recording_Y.wav');New-WavStub $other
+ Require ((Get-SessionMasterWav $d2) -eq $other) "status wins: $(Get-SessionMasterWav $d2)"
+ # 3: (McpTests 200-218) a missing status masterWav, or one in another folder, is ignored.
+ $r3=Join-Path $fixture 'mw3';$d3=Join-Path $r3 'Recording_Z_live';$derived=Join-Path $r3 'Recording_Z.wav'
+ New-SessionFixture $d3 (Join-Path $r3 'moved-elsewhere.wav');New-WavStub $derived
+ Require ((Get-SessionMasterWav $d3) -eq $derived) "missing status wav: $(Get-SessionMasterWav $d3)"
+ $elsewhere=Join-Path $fixture 'mw3-other\Recording_other.wav';[void][IO.Directory]::CreateDirectory((Split-Path $elsewhere));New-WavStub $elsewhere
+ New-SessionFixture $d3 $elsewhere
+ Require ((Get-SessionMasterWav $d3) -eq $derived) "status wav in another folder: $(Get-SessionMasterWav $d3)"
+ foreach($bad in @(('\\?\'+$other),('\\.\'+$other),(Join-Path $r3 'Recording_Z.mp3'),'Recording_Z.wav')){
+  New-SessionFixture $d3 $bad;Require ((Get-SessionMasterWav $d3) -eq $derived) "status wav '$bad' was used"
+ }
+ [IO.File]::Delete($derived);Require ($null -eq (Get-SessionMasterWav $d3)) 'no wav at all is not $null'
+ Require ($null -eq (Get-SessionMasterWav (Join-Path $r2 'Not a session'))) 'a folder without a known suffix gave a wav'
+}
+Check 'transcript header follows the moved wav' {
+ $p=Join-Path $fixture 'Meeting H - Transcript.txt'
+ $oldWav='C:\rec\Recording_20261211_142100.wav';$newWav='D:\Pulong\Se'+[char]0xF1+'or '+[char]0x2014+' Meeting H.wav'
+ $bom=New-Object Text.UTF8Encoding($true)
+ $lines=@(('='*78),'LIVE SESSION TRANSCRIPT',('='*78),"Master audio  : $oldWav",'Recorded      : December 11, 2026  2:21 PM',('='*78),'',('[00:00:01] sabi ni Se'+[char]0xF1+'or: Master audio  : '+$oldWav),'[END OF TRANSCRIPT]')
+ [IO.File]::WriteAllLines($p,$lines,$bom)
+ Require (Update-TranscriptHeaderPaths -Path $p -OldWav $oldWav -NewWav $newWav) 'returned false'
+ $want=Join-Path $fixture 'want.txt';$lines[3]="Master audio  : $newWav";[IO.File]::WriteAllLines($want,$lines,$bom)
+ $got=[IO.File]::ReadAllBytes($p)
+ Require ($got[0] -eq 0xEF -and $got[1] -eq 0xBB -and $got[2] -eq 0xBF) 'BOM lost'
+ Require ([Convert]::ToBase64String($got) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($want))) 'more than the header line changed'
+ Require (-not (Update-TranscriptHeaderPaths -Path $p -OldWav $oldWav -NewWav $newWav)) 'second call returned true'
+ Require (@(Get-ChildItem -LiteralPath $fixture -Filter '*Meeting H - Transcript.txt*.tmp').Count -eq 0) 'temp file left behind'
 }
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}

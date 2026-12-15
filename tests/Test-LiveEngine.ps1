@@ -1141,6 +1141,108 @@ Check 'finish writes the pointer when it is unreadable' {
   if($p.sessionDir -ne $da -or $p.status -ne 'finished'){throw "pointer after Finish: $($p.sessionDir) $($p.status)"}
  }finally{$a.Dispose()}
 }
+
+# ---- Task 12: after I-save dito moved a finished, disposed session ----
+function Get-StatusKeys($dir){([IO.File]::ReadAllText((Join-Path $dir 'status.json'),$enc)|ConvertFrom-Json).PSObject.Properties.Name -join ','}
+Check 'status and pointer follow a moved session, and only when the pointer named it' {
+ $r=New-Store 'movea';$s=$r[0];$old=$r[1];$ptr=$r[2]
+ $s.Finish('C:\x\a_Transcript.txt','done');$s.Dispose()
+ if(-not $s.IsDisposed){throw 'IsDisposed false after Dispose'}
+ $keys=Get-StatusKeys $old
+ $new=Join-Path $fixture 'Meeting A - Live';[IO.Directory]::Move($old,$new)
+ $wav=Join-Path $fixture 'Meeting A.wav';$txt=Join-Path $fixture 'Meeting A - Transcript.txt';$snap=Join-Path $new 'snapshots\snap_142200.jpg'
+ if(-not [AudioEngine.LiveStore]::RewriteStatusPaths($new,$wav,$txt,$snap)){throw 'RewriteStatusPaths returned false'}
+ $j=[IO.File]::ReadAllText((Join-Path $new 'status.json'),$enc)|ConvertFrom-Json
+ if($j.masterWav -ne $wav -or $j.finalTranscript -ne $txt -or $j.latestSnapshot -ne $snap -or $j.transcriptPath -ne (Join-Path $new 'transcript.md')){throw "paths: $($j.masterWav) | $($j.finalTranscript) | $($j.latestSnapshot) | $($j.transcriptPath)"}
+ if((Get-StatusKeys $new) -ne $keys){throw "keys changed: $(Get-StatusKeys $new)"}
+ if(-not [AudioEngine.LiveStore]::MovePointer($ptr,$old,$new)){throw 'MovePointer returned false'}
+ $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+ if($p.sessionDir -ne $new -or $p.status -ne 'finished'){throw "pointer: $($p.sessionDir) $($p.status)"}
+ # The pointer names another (newer) session: it is left alone, byte for byte.
+ $other=Join-Path $fixture 'newer-session'
+ [IO.File]::WriteAllText($ptr,('{"sessionDir":'+[AudioEngine.LiveFormat]::Json($other)+',"status":"recording","updated":"2026-12-11T15:00:00+08:00"}'+"`n"),$enc)
+ $before=[IO.File]::ReadAllBytes($ptr)
+ $new2=Join-Path $fixture 'Meeting A (2) - Live';[IO.Directory]::Move($new,$new2)
+ if([AudioEngine.LiveStore]::MovePointer($ptr,$new,$new2)){throw 'MovePointer returned true for a pointer naming another session'}
+ if([Convert]::ToBase64String([IO.File]::ReadAllBytes($ptr)) -ne [Convert]::ToBase64String($before)){throw 'pointer bytes changed'}
+}
+Check 'a disposed store never writes again' {
+ $r=New-Store 'disposeda';$s=$r[0];$old=$r[1];$ptr=$r[2]
+ $s.Finish($null,'done');$s.Dispose()
+ $moved=Join-Path $fixture 'disposeda-moved';[IO.Directory]::Move($old,$moved)
+ $before=[IO.File]::ReadAllBytes($ptr)
+ $s.UpdateStatus(1.0,'',$false)
+ if([IO.Directory]::Exists($old)){throw 'the old folder exists again'}
+ if([Convert]::ToBase64String([IO.File]::ReadAllBytes($ptr)) -ne [Convert]::ToBase64String($before)){throw 'pointer changed after UpdateStatus'}
+ # A late Finish (a pointer that is missing would otherwise be written) never points back at the old folder.
+ [IO.File]::Delete($ptr)
+ $s.Finish('C:\x\late.txt','late')
+ if([IO.File]::Exists($ptr)){throw "a late Finish wrote the pointer: $([IO.File]::ReadAllText($ptr))"}
+ if([IO.Directory]::Exists($old)){throw 'the old folder exists again after a late Finish'}
+ $j=[IO.File]::ReadAllText((Join-Path $moved 'status.json'),$enc)|ConvertFrom-Json
+ if($j.finalTranscript -ne ''){throw 'a late Finish changed the moved status.json'}
+}
+Check 'the Final transcript line follows the move' {
+ $r=New-Store 'finline';$s=$r[0];$d=$r[1]
+ $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:22:00';$l.Text='Final transcript: C:\x\a_Transcript.txt is spoken here';$s.Commit($l)
+ $s.Finish('C:\x\a_Transcript.txt','done');$s.Dispose()
+ $md=Join-Path $d 'transcript.md';$orig=[IO.File]::ReadAllText($md,$enc)
+ if(-not [AudioEngine.LiveStore]::RewriteFinalTranscriptLine($md,'C:\x\a_Transcript.txt','D:\y\M - Transcript.txt')){throw 'returned false'}
+ $after=[IO.File]::ReadAllText($md,$enc)
+ if(([regex]::Matches($after,'(?m)^Final transcript: D:\\y\\M - Transcript\.txt$')).Count -ne 1){throw $after}
+ if($after.Contains("`nFinal transcript: C:\x\a_Transcript.txt`n")){throw 'old line still there'}
+ $strip={param($t,$line)$t.Replace("`n$line`n","`n")}
+ if((&$strip $after 'Final transcript: D:\y\M - Transcript.txt') -cne (&$strip $orig 'Final transcript: C:\x\a_Transcript.txt')){throw 'other bytes changed'}
+ if(-not $after.Contains('] Final transcript: C:\x\a_Transcript.txt is spoken here')){throw 'a transcript line was rewritten'}
+ if([AudioEngine.LiveStore]::RewriteFinalTranscriptLine($md,'C:\x\a_Transcript.txt','D:\y\M - Transcript.txt')){throw 'second call returned true'}
+}
+Check 'RewriteStatusPaths keeps key order and other values' {
+ $r=New-Store 'keeporder';$s=$r[0];$d=$r[1]
+ $s.SetPartial('may "quote" at \backslash');$s.UpdateStatus(2.5,1.25,'C:\old\snap.jpg',$false);$s.Finish('C:\old\a_Transcript.txt','done');$s.Dispose()
+ $sp=Join-Path $d 'status.json';$b=[IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json
+ if(-not [AudioEngine.LiveStore]::RewriteStatusPaths($d,'D:\new\M.wav','D:\new\M - Transcript.txt','')){throw 'returned false'}
+ $a=[IO.File]::ReadAllText($sp,$enc)|ConvertFrom-Json
+ $kb=$b.PSObject.Properties.Name;$ka=$a.PSObject.Properties.Name
+ if(($kb -join ',') -ne ($ka -join ',')){throw "keys $($ka -join ',')"}
+ foreach($k in $kb){if(@('masterWav','finalTranscript','transcriptPath','latestSnapshot') -notcontains $k -and [string]$a.$k -cne [string]$b.$k){throw "value of $k changed: '$($b.$k)' -> '$($a.$k)'"}}
+ if($a.masterWav -ne 'D:\new\M.wav' -or $a.finalTranscript -ne 'D:\new\M - Transcript.txt' -or $a.latestSnapshot -ne '' -or $a.transcriptPath -ne (Join-Path $d 'transcript.md')){throw 'paths'}
+ if([AudioEngine.LiveStore]::RewriteStatusPaths((Join-Path $fixture 'no-such-session'),'a.wav','','')){throw 'true for a folder without status.json'}
+}
+Check 'SetFinishedWavPath refuses while recording and lets ReadSamples read the moved file' {
+ Set-Field '_recRunning' $true
+ try{$threw=$false;try{[AudioEngine.CoreAudio]::SetFinishedWavPath((Join-Path $fixture 'x.wav'))}catch{$threw=$_.Exception.InnerException -is [InvalidOperationException]};if(-not $threw){throw 'no InvalidOperationException while recording'}}
+ finally{Set-Field '_recRunning' $false}
+ $path=Open-Wav 'tomove.wav';Write-Ramp 130 30011
+ $type.GetMethod('FinalizeRecordingFile',$flags).Invoke($null,@())
+ Close-Wav
+ if((Get-Field '_wavPath') -ne ''){throw '_wavPath not empty after close'}
+ $buf=New-Object 'int16[]' 100
+ if([AudioEngine.CoreAudio]::ReadSamples(0,$buf,100) -ne -1){throw 'read before SetFinishedWavPath'}
+ $moved=Join-Path $fixture 'Meeting W.wav';[IO.File]::Move($path,$moved)
+ [AudioEngine.CoreAudio]::SetFinishedWavPath($moved)
+ if([AudioEngine.CoreAudio]::ReadSamples(0,$buf,100) -ne 100 -or $buf[5] -ne 5){throw "read from the moved file: $($buf[5])"}
+}
+Check 'FinishExisting appends the end marker once and rewrites status' {
+ $r=New-Store 'finexist';$s=$r[0];$d=$r[1];$ptr=$r[2]
+ $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:22:00';$l.Text='isa';$s.Commit($l)
+ $s.UpdateStatus(0,'',$false);$s.Dispose()   # the app ended before the final pass finished
+ $keys=Get-StatusKeys $d
+ [AudioEngine.LiveStore]::FinishExisting($d,'C:\x\rec_Transcript.txt','tapos sa recovery',$ptr)
+ [AudioEngine.LiveStore]::FinishExisting($d,$null,$null,$ptr)
+ $md=[IO.File]::ReadAllText((Join-Path $d 'transcript.md'),$enc)
+ if(([regex]::Matches($md,'--- tapos na ang recording ---')).Count -ne 1){throw "marker count: $md"}
+ if(-not $md.EndsWith("[14:22:00] isa`n`n--- tapos na ang recording ---`ntapos sa recovery`nFinal transcript: C:\x\rec_Transcript.txt`n")){throw $md}
+ $j=[IO.File]::ReadAllText((Join-Path $d 'status.json'),$enc)|ConvertFrom-Json
+ if($j.finished -ne $true -or $j.recording -ne $false -or $j.finalTranscript -ne 'C:\x\rec_Transcript.txt'){throw "status finished=$($j.finished) recording=$($j.recording) final=$($j.finalTranscript)"}
+ if((Get-StatusKeys $d) -ne $keys){throw 'keys changed'}
+ $p=[IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json
+ if($p.sessionDir -ne $d -or $p.status -ne 'finished'){throw "pointer: $($p.sessionDir) $($p.status)"}
+ # The Task 8 guard: a pointer naming another session is never moved back.
+ $other=Join-Path $fixture 'newer-session-b'
+ [IO.File]::WriteAllText($ptr,('{"sessionDir":'+[AudioEngine.LiveFormat]::Json($other)+',"status":"recording","updated":"2026-12-11T15:00:00+08:00"}'+"`n"),$enc)
+ [AudioEngine.LiveStore]::FinishExisting($d,$null,$null,$ptr)
+ if(([IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json).sessionDir -ne $other){throw 'FinishExisting moved the pointer back'}
+}
 }finally{
  try{[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}catch{}
  Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
