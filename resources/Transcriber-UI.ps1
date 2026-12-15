@@ -4580,7 +4580,7 @@ $script:chunkStartSample    = [long]0
 $script:LiveVadFile         = 'ggml-silero-v6.2.0.bin'
 $script:LiveServerLoadTimeoutMs = 15000
 $script:LivePointerPath     = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\current-session.json'
-$script:LiveThreadsAutoCap  = 8       # whisper-server threads when the LiveThreads setting is auto (0)
+$script:LiveThreadsAutoCap  = 9       # whisper-server threads when the LiveThreads setting is auto (0); picked by the Task 5 bench
 # Show-AppPrompt: a harness may preset answers (id -> answer, or an array used in order).
 if ($null -eq $script:PromptAnswers) { $script:PromptAnswers = @{} }
 $script:PromptLog           = New-Object System.Collections.ArrayList

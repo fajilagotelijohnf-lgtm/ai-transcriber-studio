@@ -114,7 +114,7 @@ $script:LiveVadFile='ggml-silero-v6.2.0.bin'
 $script:masterWav=Join-Path $fixture 'Recording_test.wav'
 $SettingsPath=Join-Path $fixture 'settings.json'   # Export-AppSettings writes here, never to %APPDATA%
 $script:Settings=@{LiveThreads=0}                  # SETTINGS does not run here; Start-LiveServerAttempt reads LiveThreads
-$script:LiveThreadsAutoCap=8                       # STATE value (checked against the source below)
+$script:LiveThreadsAutoCap=9                       # STATE value (checked against the source below)
 
 # Start-Child stand-in: records each start and hands out the runner the test chose.
 $script:startCalls=New-Object Collections.ArrayList
@@ -526,15 +526,15 @@ function New-ModelCombos{
 function Reset-Prompts{$script:PromptLog=New-Object Collections.ArrayList;$script:PromptAnswers=@{}}
 
 Check 'live server thread cap follows the setting' {
- Require ((Get-LiveServerThreads 9 0) -eq 8) ('9 0 -> '+(Get-LiveServerThreads 9 0))
+ Require ((Get-LiveServerThreads 9 0) -eq 9) ('9 0 -> '+(Get-LiveServerThreads 9 0))
  Require ((Get-LiveServerThreads 4 0) -eq 4) ('4 0 -> '+(Get-LiveServerThreads 4 0))
  Require ((Get-LiveServerThreads 9 6) -eq 6) ('9 6 -> '+(Get-LiveServerThreads 9 6))
- Require ((Get-LiveServerThreads 9 3) -eq 8) ('9 3 -> '+(Get-LiveServerThreads 9 3))
+ Require ((Get-LiveServerThreads 9 3) -eq 9) ('9 3 -> '+(Get-LiveServerThreads 9 3))
  $want=[Math]::Min(12,[Environment]::ProcessorCount)
  Require ((Get-LiveServerThreads 9 12) -eq $want) ('9 12 -> '+(Get-LiveServerThreads 9 12)+", want $want")
  Require ((Get-LiveServerThreads 0 0) -eq 1) 'never fewer than one thread'
  Require ((Get-LiveServerThreads 9 0) -is [int]) 'not an int'
- Require ($source -match '\$script:LiveThreadsAutoCap\s*=\s*8\b') 'STATE does not set LiveThreadsAutoCap = 8'
+ Require ($source -match '\$script:LiveThreadsAutoCap\s*=\s*9\b') 'STATE does not set LiveThreadsAutoCap = 9 (Task 5 bench)'
  Require ($source -match "-Threads \(Get-LiveServerThreads -Threads \`$script:Threads -Setting \(\[int\]\`$script:Settings\['LiveThreads'\]\)\)") 'Start-LiveServerAttempt does not use Get-LiveServerThreads with the LiveThreads setting'
  Require ($source -match "LiveThreads = 0\b") 'settings defaults lack LiveThreads = 0'
  Require ($source -match "SmallPromptAnswer = ''") "settings defaults lack SmallPromptAnswer = ''"
