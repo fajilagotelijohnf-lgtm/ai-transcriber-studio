@@ -78,11 +78,12 @@ public sealed class FakeWhisperServer : IDisposable
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'App parse errors'}
-$names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelayColor','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveEndNote',
+$names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
  'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
- 'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings')
+ 'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
+ 'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -95,12 +96,18 @@ function Check($name,[scriptblock]$test){try{&$test;$script:pass++;Write-Output 
 function Require($value,$message){if(-not $value){throw $message}}
 
 # UI stand-ins the functions read through dynamic scope.
-$Theme=@{Ink=[Drawing.Color]::FromArgb(15,23,42);InkMuted=[Drawing.Color]::FromArgb(130,143,163);Amber=[Drawing.Color]::FromArgb(217,119,6);Danger=[Drawing.Color]::FromArgb(220,38,38)}
+$Theme=@{Ink=[Drawing.Color]::FromArgb(15,23,42);InkSoft=[Drawing.Color]::FromArgb(71,85,105);InkMuted=[Drawing.Color]::FromArgb(130,143,163);Amber=[Drawing.Color]::FromArgb(217,119,6);AmberSoft=[Drawing.Color]::FromArgb(255,251,235);Danger=[Drawing.Color]::FromArgb(220,38,38)}
 $form=New-Object Windows.Forms.Form
 $txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$txtLiveFeed.ForeColor=$Theme.Ink;$txtLiveFeed.DetectUrls=$false
 $form.Controls.Add($txtLiveFeed);$null=$txtLiveFeed.Handle
 $lblStreamInfo=New-Object Windows.Forms.Label
 $pillLive=[pscustomobject]@{Caption='';Tone='idle'}
+$pillLag=[pscustomobject]@{Caption='';Tone='idle';Visible=$false}
+$pnlBanner=New-Object Windows.Forms.Panel;$pnlBanner.Visible=$false
+$lblBanner=New-Object Windows.Forms.Label;$pnlBanner.Controls.Add($lblBanner)
+$btnBannerAction=New-Object Windows.Forms.Button;$btnBannerAlt=New-Object Windows.Forms.Button;$btnBannerClose=New-Object Windows.Forms.Button
+foreach($b in @($btnBannerAction,$btnBannerAlt,$btnBannerClose)){$pnlBanner.Controls.Add($b)}
+function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
 function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle'){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone}}
 $liveEngineTimer=$null
 $WhisperDir=Join-Path $fixture 'app';[void][IO.Directory]::CreateDirectory($WhisperDir)
@@ -394,14 +401,18 @@ Check 'feed shows committed lines in ink and the partial in muted gray' {
  Require ($text.TrimEnd() -match '\[warning\] status$') 'status line not last'
  $script:liveStore.SetPartial('again');Update-LiveFeed
  Require ($txtLiveFeed.Text.TrimEnd() -match 'again$') 'partial not redrawn after a status line'
- Require ($lblStreamInfo.Text -match ('^'+$bullet+' server '+$dot+' lang: auto-detecting '+$dot+' delay ~\d+ s$')) "label [$($lblStreamInfo.Text)]"
+ Require ($lblStreamInfo.Text -match ('^'+$bullet+' server '+$dot+' lang: auto-detecting$')) "label [$($lblStreamInfo.Text)]"
 }
 
-Check 'delay colours follow the thresholds' {
- Require ((Get-LiveDelayColor 5).ToArgb() -eq $Theme.InkMuted.ToArgb()) '5 s'
- Require ((Get-LiveDelayColor 5.5).ToArgb() -eq $Theme.Amber.ToArgb()) '5.5 s'
- Require ((Get-LiveDelayColor 15).ToArgb() -eq $Theme.Amber.ToArgb()) '15 s'
- Require ((Get-LiveDelayColor 15.5).ToArgb() -eq $Theme.Danger.ToArgb()) '15.5 s'
+Check 'lag pill tone follows the thresholds' {
+ $script:liveEngine='server'
+ foreach($v in @(@(0,'ok'),@(4.99,'ok'),@(5,'busy'),@(15,'busy'),@(15.01,'error'))){
+  $tone=[AudioEngine.LagWarning]::Tone($v[0])
+  Require ($tone -eq $v[1]) "Tone($($v[0])) [$tone], want $($v[1])"
+  Update-LagPill $v[0]
+  Require ($pillLag.Tone -eq $v[1]) "pill tone at $($v[0]) [$($pillLag.Tone)]"
+ }
+ Require ($pillLag.Caption -ceq ('Live '+$dot+' 15.0 s')) "pill caption [$($pillLag.Caption)]"
 }
 
 Check 'Get-LiveLagSeconds mirrors the engine states' {
@@ -1062,6 +1073,210 @@ Check 'Clear-FinishedChildren keeps the runner the snapshot job still owns' {
   $left=@($script:childProcs)
   Require ($left.Count -eq 2 -and [object]::ReferenceEquals($left[0],$snap) -and [object]::ReferenceEquals($left[1],$alive)) "childProcs count $($left.Count)"
  }finally{$script:snapJob=$null}
+}
+# ---- Live v2 Task 7: lag pill, delay warning banner, switch to Small now ----
+function Reset-Banner{$script:lagWarning=$null;$script:lagClock=$null;Hide-Banner}
+function Read-SharedLines([string]$file){
+ $fs=New-Object IO.FileStream($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete')
+ try{$all=(New-Object IO.StreamReader($fs)).ReadToEnd()}finally{$fs.Dispose()}
+ return ,@($all -split "`r?`n")
+}
+$bannerHeavy='Masyadong mabigat ang model para sa PC na ito.'
+Check 'lag pill text' {
+ $a=Get-LagPillText local 1.84;Require ($a -ceq ('Live '+$dot+' 1.8 s')) "local [$a]"
+ $b=Get-LagPillText cloud 0.9 -CostUsd 0.034;Require ($b -ceq ('Cloud '+$dot+' 0.9 s '+$dot+' ~$0.03')) "cloud [$b]"
+ $c=Get-LagPillText cloud 0.9;Require ($c -ceq ('Cloud '+$dot+' 0.9 s')) "cloud without cost [$c]"
+ $saved=[Threading.Thread]::CurrentThread.CurrentCulture
+ try{
+  [Threading.Thread]::CurrentThread.CurrentCulture=[Globalization.CultureInfo]::GetCultureInfo('de-DE')
+  $d=Get-LagPillText cloud 12.25 -CostUsd 1.5;Require ($d -ceq ('Cloud '+$dot+' 12.3 s '+$dot+' ~$1.50') -or $d -ceq ('Cloud '+$dot+' 12.2 s '+$dot+' ~$1.50')) "not invariant [$d]"
+ }finally{[Threading.Thread]::CurrentThread.CurrentCulture=$saved}
+}
+Check 'banner text picks the right fix' {
+ $live='Bumabagal ang live (20 s). '
+ $r=Get-LagBannerText 20.4 3 $true $false
+ Require ($r.Text -ceq $live+$bannerHeavy) "heavy+small text [$($r.Text)]"
+ Require ($r.Action -eq 'small' -and $r.ButtonText -ceq 'Lumipat sa Small ngayon') "heavy+small action [$($r.Action)] [$($r.ButtonText)]"
+ $r=Get-LagBannerText 20 3 $false $true
+ Require ($r.Text -ceq $live+$bannerHeavy+' I-download ang Small sa Models pagkatapos ng recording.') "heavy, no small text [$($r.Text)]"
+ Require ($r.Action -eq '' -and $r.ButtonText -eq '') "heavy, no small action [$($r.Action)] [$($r.ButtonText)]"
+ $r=Get-LagBannerText 19.6 2 $true $true
+ Require ($r.Text -ceq $live+'Puwedeng gamitin ang Cloud (may bayad) sa susunod na recording.') "small+key text [$($r.Text)]"
+ Require ($r.Action -eq 'settings' -and $r.ButtonText -ceq 'Buksan ang Settings') "small+key action [$($r.Action)] [$($r.ButtonText)]"
+ $r=Get-LagBannerText 20 2 $true $false
+ Require ($r.Text -ceq $live+'Isara ang ibang mabibigat na app, o bawasan ang Live threads.') "otherwise text [$($r.Text)]"
+ Require ($r.Action -eq '' -and $r.ButtonText -eq '') "otherwise action [$($r.Action)]"
+ $r=Get-LagBannerText 20 3 $true $true -Engine cloud
+ Require ($r.Text -ceq 'Bumabagal ang Cloud (20 s). Mabagal ang koneksyon sa Soniox; lilipat sa Local kapag naputol.') "cloud text [$($r.Text)]"
+ Require ($r.Action -eq '' -and $r.ButtonText -eq '') "cloud offered [$($r.Action)] [$($r.ButtonText)]"
+ $r=Get-LagBannerText 20 2 $true $true -Engine local
+ Require ($r.Action -eq 'settings') 'explicit local engine'
+}
+Check 'small switch is never offered when ggml-small.bin is missing' {
+ $srv=New-Object FakeWhisperServer
+ try{
+  Use-FakePort $srv.Port
+  $script:ModelCatalog=@($catMedium)
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'ready') "engine [$($script:liveEngine)] state [$($script:liveEngineState)]"
+  $r=Get-LagBannerText 20 3 $false $false
+  Require ($r.Action -eq '') "action [$($r.Action)]"
+  $n=$script:startCalls.Count
+  $ok=Switch-LiveModelNow
+  Require ($ok -is [bool] -and -not $ok) "returned [$ok]"
+  Require ($script:startCalls.Count -eq $n) "start calls $n -> $($script:startCalls.Count)"
+  Require ($script:liveModel.File -eq 'ggml-medium.bin' -and $script:liveEngineState -eq 'ready') 'state changed'
+  # The live banner itself shows no switch button.
+  Reset-Banner
+  for($ms=0;$ms -le 20000;$ms+=100){Step-LagWarning -Lag 20 -NowMs $ms}
+  Require ($pnlBanner.Visible) 'banner not shown'
+  Require ($script:bannerAction -eq '' -and $btnBannerAction.Text -eq '' -and -not $btnBannerAction.Visible) "switch offered: [$($script:bannerAction)] [$($btnBannerAction.Text)]"
+  Require ($lblBanner.Text.EndsWith('I-download ang Small sa Models pagkatapos ng recording.')) "text [$($lblBanner.Text)]"
+  Invoke-BannerAction
+  Require ($script:startCalls.Count -eq $n) 'the action button restarted the server'
+ }finally{$srv.Dispose();Reset-Banner}
+}
+Check 'switch to small restarts the server without using the automatic restart' {
+ $srv=New-Object FakeWhisperServer;$srv2=New-Object FakeWhisperServer
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:ModelCatalog=@($catTiny,$catSmall,$catMedium)
+ $savedSettings=$script:Settings;$script:Settings=@{LiveModel='ggml-medium.bin';FinalModel='';FileModel='';LiveThreads=0}
+ try{
+  Update-ModelCombos
+  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-medium.bin') 'setup: Medium not selected'
+  Use-FakePort $srv.Port
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngineState -eq 'ready') 'not ready on Medium'
+  $t=$script:liveTranscriber
+  Use-FakePort $srv2.Port
+  $ok=Switch-LiveModelNow
+  Require ($ok -is [bool] -and $ok) "returned [$ok]"
+  Require ($script:startCalls.Count -eq 2) "start calls $($script:startCalls.Count)"
+  Require ($script:startCalls[1] -match 'ggml-small\.bin') "last start [$($script:startCalls[1])]"
+  Require ($script:startCalls[1] -match ('--port '+$srv2.Port+' ')) 'not started on the new port'
+  Require ($script:runners[0].Killed) 'the Medium server was not killed'
+  Require ($script:liveServerRestarts -eq 0) "restarts $($script:liveServerRestarts)"
+  Require ([object]::ReferenceEquals($t,$script:liveTranscriber)) 'the transcriber was replaced'
+  Require ($script:liveStore.Info.Model -eq 'small') "store model [$($script:liveStore.Info.Model)]"
+  Require ($pillLive.Caption -eq 'LOADING MODEL') "pill [$($pillLive.Caption)]"
+  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('combo '+(Get-SelectedModel $cmbLiveModel).File)
+  Step-LiveEngine
+  Require ($script:liveEngineState -eq 'ready' -and $pillLive.Caption -eq 'RECORDING') "after load: state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
+  # The one automatic restart after a server death is still unused.
+  $srv2.Dead=$true;$script:runners[1].HasExited=$true
+  Step-LiveEngine
+  Require ($script:liveServerRestarts -eq 1 -and $script:liveEngine -eq 'server') "restarts $($script:liveServerRestarts) engine [$($script:liveEngine)]"
+  Require ($script:startCalls.Count -eq 3 -and $script:startCalls[2] -match 'ggml-small\.bin') 'the automatic restart did not reload Small'
+ }finally{$srv.Dispose();$srv2.Dispose();$script:Settings=$savedSettings}
+}
+Check 'switch to small loses no audio' {
+ $flags=[Reflection.BindingFlags]'Static,NonPublic';$ca=[AudioEngine.CoreAudio]
+ $tail=$ca.GetField('_tail',$flags).GetValue($null)
+ for($i=8000;$i -lt 40000;$i++){$tail[$i]=[int16](9830*[Math]::Sin(2*[Math]::PI*440*$i/16000.0))}
+ $ca.GetField('_totalSamples',$flags).SetValue($null,[long]56000)
+ $srv=New-Object FakeWhisperServer;$srv2=New-Object FakeWhisperServer
+ New-ModelCombos;$cmbLiveModel=$script:t3Live;$cmbFinalModel=$script:t3Final;$cmbModel=$script:t3File
+ $script:ModelCatalog=@($catSmall,$catMedium)
+ $savedSettings=$script:Settings;$script:Settings=@{LiveModel='ggml-medium.bin';FinalModel='';FileModel='';LiveThreads=0}
+ try{
+  Update-ModelCombos
+  $srv.InferenceBody='{"text":" kumusta po","language":"tagalog"}';$srv.DelayMs=5000
+  $srv2.InferenceBody='{"text":" kumusta po","language":"tagalog"}'
+  Use-FakePort $srv.Port
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngineState -eq 'ready') 'not ready'
+  $sw=[Diagnostics.Stopwatch]::StartNew();while(-not $srv.LastPath -and $sw.ElapsedMilliseconds -lt 8000){Start-Sleep -Milliseconds 20}
+  Require ($srv.LastPath) 'no request reached the Medium server'
+  Use-FakePort $srv2.Port
+  Require (Switch-LiveModelNow) 'switch refused'
+  # The killed Medium server drops the request it was working on.
+  $srv.Dead=$true;$srv.Dispose()
+  Step-LiveEngine
+  Require ($script:liveEngineState -eq 'ready') "state after the switch [$($script:liveEngineState)]"
+  $sw.Restart();while($script:liveStore.Lines().Length -lt 1 -and $sw.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 50}
+  Start-Sleep -Milliseconds 1500   # a duplicate would land by now
+  $lines=$script:liveStore.Lines()
+  $texts=@($lines|ForEach-Object{$_.Text})
+  Require (($texts -join '|') -ceq 'kumusta po') ('lines: '+($texts -join '|'))
+  Require (-not ($texts -contains '[hindi ma-transcribe ang bahaging ito]')) 'the in-flight utterance was marked failed'
+  Require ($lines[0].StartSample -le 8000) "line starts at sample $($lines[0].StartSample)"
+  Require ($srv2.LastPath) 'the Small server never got the utterance'
+  Require ($script:liveServerRestarts -eq 0 -and $script:liveEngine -eq 'server') "restarts $($script:liveServerRestarts) engine [$($script:liveEngine)]"
+ }finally{$srv.Dispose();$srv2.Dispose();$script:Settings=$savedSettings;$ca.GetField('_totalSamples',$flags).SetValue($null,[long]0);[Array]::Clear($tail,0,$tail.Length)}
+}
+Check 'banner shows after 20 s and logs a note' {
+ $srv=New-Object FakeWhisperServer
+ try{
+  Use-FakePort $srv.Port
+  $script:ModelCatalog=@($catSmall,$catMedium)
+  $null=Start-LiveEngine -Model $catMedium -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($script:liveEngineState -eq 'ready' -and $null -ne $script:liveTranscriber) 'no real transcriber'
+  $dir=$script:liveSessionDir
+  Reset-Banner
+  for($ms=0;$ms -le 19900;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require (-not $pnlBanner.Visible) 'shown before 20 s'
+  Step-LagWarning -Lag 16 -NowMs 20000
+  Require ($pnlBanner.Visible) 'not shown at 20 s'
+  Require ($script:bannerMode -eq 'lag') "mode [$($script:bannerMode)]"
+  Require ($lblBanner.Text -ceq ('Bumabagal ang live (16 s). '+$bannerHeavy)) "text [$($lblBanner.Text)]"
+  Require ($btnBannerAction.Text -ceq 'Lumipat sa Small ngayon' -and $btnBannerAction.Visible) "action [$($btnBannerAction.Text)]"
+  Require (-not $btnBannerAlt.Visible) 'the offer button shows on a lag banner'
+  # Below 5 s for 10 s hides it.
+  for($ms=20100;$ms -le 30000;$ms+=100){Step-LagWarning -Lag 4 -NowMs $ms}
+  Require ($pnlBanner.Visible) 'hidden before 10 s below 5'
+  Step-LagWarning -Lag 4 -NowMs 30100
+  Require (-not $pnlBanner.Visible -and $script:bannerMode -eq '') 'not hidden after 10 s below 5'
+  # Shown again, then x: hidden at once and kept hidden.
+  for($ms=30200;$ms -le 50200;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require ($pnlBanner.Visible) 'not shown again'
+  Close-Banner -Lag 16 -NowMs 50300
+  Require (-not $pnlBanner.Visible) 'x did not hide the banner'
+  for($ms=50400;$ms -le 80000;$ms+=100){Step-LagWarning -Lag 16 -NowMs $ms}
+  Require (-not $pnlBanner.Visible) 'shown again within 5 minutes of x'
+  # An offer banner is never overwritten by the lag warning; x on it is not a dismissal.
+  Show-Banner -Mode offer -Text 'offer' -Action 'final' -ButtonText 'Oo' -AltText 'Hindi'
+  Require ($btnBannerAlt.Visible -and $btnBannerAlt.Text -ceq 'Hindi' -and $btnBannerAction.Text -ceq 'Oo') 'offer buttons'
+  Step-LagWarning -Lag 40 -NowMs 80100
+  Require ($lblBanner.Text -ceq 'offer' -and $script:bannerMode -eq 'offer') "offer overwritten [$($lblBanner.Text)]"
+  Close-Banner
+  Require (-not $pnlBanner.Visible) 'x did not close the offer'
+  $null=Stop-LiveEngine -DrainMs 2000
+  $csv=Read-SharedLines (Join-Path $dir 'live-metrics.csv')
+  Require (@($csv|Where-Object{$_.EndsWith(',warning shown; lag 16 s')}).Count -eq 2) ('shown notes: '+($csv -join ' | '))
+  Require (@($csv|Where-Object{$_.EndsWith(',warning hidden')}).Count -eq 1) ('hidden notes: '+($csv -join ' | '))
+  Require (@($csv|Where-Object{$_.EndsWith(',warning dismissed')}).Count -eq 1) ('dismissed notes: '+($csv -join ' | '))
+ }finally{$srv.Dispose();Reset-Banner}
+}
+Check 'lag pill shows only while recording and the feed drives the warning' {
+ $srv=New-Object FakeWhisperServer
+ try{
+  Use-FakePort $srv.Port
+  $script:ModelCatalog=@($catSmall)
+  $null=Start-LiveEngine -Model $catSmall -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  $pillLag.Visible=$false
+  Reset-LagWarning
+  Require ($pillLag.Visible -and $pillLag.Caption -ceq ('Live '+$dot+' 0.0 s') -and $pillLag.Tone -eq 'ok') "after start: [$($pillLag.Caption)] [$($pillLag.Tone)] $($pillLag.Visible)"
+  Require ($script:lagClock -is [Diagnostics.Stopwatch] -and $script:lagWarning -is [AudioEngine.LagWarning]) 'no clock or warning'
+  $script:recordingSessionActive=$true
+  $real=$script:liveTranscriber
+  $script:liveTranscriber=[pscustomobject]@{LagSeconds=7.25;DelaySeconds=1.0;LanguageLabel=''}
+  Update-LiveFeed -Force
+  Require ($pillLag.Caption -ceq ('Live '+$dot+' 7.3 s') -or $pillLag.Caption -ceq ('Live '+$dot+' 7.2 s')) "feed caption [$($pillLag.Caption)]"
+  Require ($pillLag.Tone -eq 'busy') "feed tone [$($pillLag.Tone)]"
+  Require ($source.Contains('Update-LiveFeed') -and $source -match 'Step-LagWarning -Lag \$lag -NowMs \$script:lagClock\.ElapsedMilliseconds') 'Update-LiveFeed does not step the warning on the lag clock'
+  Stop-LagWarning
+  Require (-not $pillLag.Visible) 'pill still visible after Stop'
+ }finally{$script:recordingSessionActive=$false;if($null -ne $real){$script:liveTranscriber=$real};$srv.Dispose();Reset-Banner}
+}
+Check 'record and stop wire the lag warning' {
+ $start=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$start)
+ $startPart=$source.Substring($start,$stop-$start)
+ Require ($startPart.IndexOf('Reset-LagWarning') -gt $startPart.IndexOf('StartRecording(')) 'Reset-LagWarning not called after capture starts'
+ $sr=$source.IndexOf('[AudioEngine.CoreAudio]::StopRecording()',$stop);$sl=$source.IndexOf('Stop-LagWarning',$stop)
+ Require ($sl -gt $sr -and $sl -lt $source.IndexOf('Stop-LiveEngine -DrainMs 10000',$stop)) 'Stop-LagWarning not called right after capture stops'
+ Require ($source -notmatch 'function Get-LiveDelayColor') 'Get-LiveDelayColor still exists'
+ Require ($source -match '\$btnBannerClose\.Add_Click\(\{\s*try \{ Close-Banner \} catch \{ \}\s*\}\)') 'x is not wired to Close-Banner'
+ Require ($source -match '\$btnBannerAction\.Add_Click\(\{\s*try \{ Invoke-BannerAction \} catch \{ \}\s*\}\)') 'the action button is not wired'
 }
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}

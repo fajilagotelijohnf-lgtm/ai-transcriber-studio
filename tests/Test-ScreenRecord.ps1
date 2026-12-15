@@ -120,7 +120,7 @@ Check 'source: settings, checkbox, stop order and closing are wired' {
     Require ($rq -gt $stop -and $rq -lt $sr) 'q must be sent before the audio stop and the live drain'
     $closing = $source.Substring($source.IndexOf('$form.Add_FormClosing('))
     Require ($closing.IndexOf('Stop-ScreenRecording -Closing') -gt 0 -and $closing.IndexOf('Stop-ScreenRecording -Closing') -lt $closing.IndexOf('Stop-Children')) 'FormClosing must stop screen ffmpeg before Stop-Children'
-    Require ($source.Contains('Update-ScreenSlowHint $delay')) 'the delay hint is not fed from the live feed'
+    Require ($source.Contains('Update-ScreenSlowHint $lag')) 'the slow hint is not fed the lag from the live feed'
 }
 
 Check 'encoder table is the global-constraint order' {

@@ -90,7 +90,8 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $vuSys.Level = 0.55; $vuSys.Peak = 0.7
                 $progressBar.Value = 0.6
                 $pillLive.Tone = 'rec'; $pillLive.Pulse = 0.5
-                foreach ($control in @($header,$cardSrc,$btnTabLive,$vuSys,$progressBar,$pillLive)) {
+                $pillLag.Tone = 'busy'; $pillLag.Caption = 'Live 7.3 s'
+                foreach ($control in @($header,$cardSrc,$btnTabLive,$vuSys,$progressBar,$pillLive,$pillLag)) {
                     # Render only our own isolated control into a memory bitmap.
                     # This never reads the desktop or another application's UI.
                     $bitmap = [Drawing.Bitmap]::new($control.Width,$control.Height)
@@ -114,7 +115,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $share = $btnRecord.Width / [double]($btnCopyAudio.Right - $btnRecord.Left)
                 Require-Layout ([Math]::Abs($share - 0.40) -lt 0.02) ('Record share is ' + [Math]::Round($share, 3))
             }
-            foreach ($size in @(@($form.ClientSize.Width,$form.ClientSize.Height),@(960,600),@(1280,900))) {
+            foreach ($size in @(@($form.ClientSize.Width,$form.ClientSize.Height),@(960,600),@(1280,900),@(640,480))) {
                 $form.ClientSize = New-Object Drawing.Size($size[0],$size[1])
                 Update-AppLayout -WorkingArea $area
                 $sizeLabel = $label + (' / client {0}x{1}' -f $form.ClientSize.Width,$form.ClientSize.Height)
@@ -147,6 +148,39 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($cmbSnapTarget.Width -ge [Math]::Floor(240 * $scale)) ('Snapshot target too narrow: ' + $cmbSnapTarget.Width)
                     Require-Layout ($cardRec.Top -ge $cardSrc.Bottom) 'Recognition card overlaps Audio Sources'
                     Require-Layout ($cardFeed.Top -ge $cardRec.Bottom) 'Feed card overlaps Recognition'
+                }
+                Check-Layout ($sizeLabel + ' lag pill and banner fit the feed card') {
+                    $gap = [Math]::Floor(8 * $scale)
+                    Require-Layout ($pillLag.Parent -eq $cardFeed -and $lblStreamInfo.Parent -eq $cardFeed) 'Lag pill or stream info is not in the feed card'
+                    Require-Layout ($pillLag.Left -ge $pillLive.Right + $gap) ('Lag pill overlaps the state pill: ' + $pillLag.Bounds + ' vs ' + $pillLive.Bounds)
+                    Require-Layout ($lblStreamInfo.Left -ge $pillLag.Right + $gap) ('Stream info sits under the lag pill: ' + $lblStreamInfo.Bounds + ' vs ' + $pillLag.Bounds)
+                    Require-Layout ($lblStreamInfo.Right -le $lblDuration.Left) ('Stream info overlaps the timer: ' + $lblStreamInfo.Bounds + ' vs ' + $lblDuration.Bounds)
+                    Require-Layout ($pillLag.Top -eq $pillLive.Top -and $pillLag.Height -eq $pillLive.Height) 'Lag pill is not aligned with the state pill'
+                    $oldTop = $txtLiveFeed.Top; $oldBottom = $txtLiveFeed.Bottom
+                    $btnBannerAction.Text = 'Lumipat sa Small ngayon'; $btnBannerAlt.Text = 'Hindi'
+                    Set-FeedBanner $true
+                    try {
+                        Require-Layout ($pnlBanner.Parent -eq $cardFeed) 'Banner is not in the feed card'
+                        Require-Layout ($pnlBanner.Left -ge 0 -and $pnlBanner.Right -le $cardFeed.ClientSize.Width -and $pnlBanner.Bottom -le $cardFeed.ClientSize.Height) ('Banner is outside the feed card: ' + $pnlBanner.Bounds)
+                        Require-Layout ($pnlBanner.Top -ge $pillLive.Bottom -and $pnlBanner.Top -ge $lblDuration.Bottom) 'Banner overlaps the header row'
+                        Require-Layout ($pnlBanner.Bottom -le $txtLiveFeed.Top) ('Banner overlaps the transcript: ' + $pnlBanner.Bounds + ' vs ' + $txtLiveFeed.Bounds)
+                        Require-Layout ($txtLiveFeed.Top -ge $oldTop + $pnlBanner.Height) 'Transcript did not move down by the banner height'
+                        Require-Layout ($txtLiveFeed.Bottom -eq $oldBottom) 'Transcript bottom moved with the banner'
+                        $inner = @($lblBanner,$btnBannerAlt,$btnBannerAction,$btnBannerClose)
+                        foreach ($c in $inner) {
+                            Require-Layout ($c.Parent -eq $pnlBanner) 'Banner control is not in the banner'
+                            Require-Layout ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $pnlBanner.ClientSize.Width -and $c.Bottom -le $pnlBanner.ClientSize.Height) ('Banner control is clipped: ' + $c.Text + ' ' + $c.Bounds + ' in ' + $pnlBanner.ClientSize)
+                        }
+                        for ($i = 0; $i -lt $inner.Count; $i++) { for ($j = $i + 1; $j -lt $inner.Count; $j++) {
+                            Require-Layout (-not $inner[$i].Bounds.IntersectsWith($inner[$j].Bounds)) ('Banner controls overlap: ' + $inner[$i].Text + ' / ' + $inner[$j].Text)
+                        } }
+                        foreach ($b in @($btnBannerAlt,$btnBannerAction)) {
+                            $tw = [Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width
+                            Require-Layout ($tw -le $b.Width - $gap) ('Banner button label does not fit: ' + $b.Text + ' ' + $tw + ' in ' + $b.Width)
+                        }
+                        Require-Layout ($lblBanner.Width -ge [Math]::Floor(240 * $scale)) ('Banner text area too narrow: ' + $lblBanner.Width)
+                    } finally { Set-FeedBanner $false }
+                    Require-Layout ($txtLiveFeed.Top -eq $oldTop -and $txtLiveFeed.Bottom -eq $oldBottom) ('Transcript did not move back: ' + $txtLiveFeed.Bounds)
                 }
                 Check-Layout ($sizeLabel + ' file status remains reachable') { Assert-LayoutBody $pnlFile $cardFileRun $txtStatus $btnStart $scale }
                 Check-Layout ($sizeLabel + ' resizing fills header width') { Require-Layout ($header.Width -eq $form.ClientSize.Width) 'Header width failed after resize' }

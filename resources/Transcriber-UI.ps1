@@ -1830,6 +1830,63 @@ namespace AudioEngine
         }
     }
 
+    // Spec 5.2 delay warning, driven by the UI with the lag and a millisecond clock. Shows after lag > 15 s
+    // for 20 s without a break; hides after lag < 5 s for 10 s without a break. Dismiss hides it at once and
+    // keeps it hidden for 5 minutes, unless lag reaches the lag at dismiss + 15 s (then it shows at once).
+    // When the 5 minutes end, the 20 s rule applies again, counted from the start of the unbroken run.
+    // UI thread only.
+    public sealed class LagWarning
+    {
+        const double HighSec = 15.0, LowSec = 5.0, WorseBySec = 15.0;
+        const long ShowAfterMs = 20000, HideAfterMs = 10000, SuppressMs = 300000;
+        bool _visible;
+        bool _inHigh, _inLow;
+        long _highSince, _lowSince;
+        bool _suppressed;
+        long _suppressUntil;
+        double _dismissLag;
+
+        public bool Visible { get { return _visible; } }
+
+        // Returns "show" or "hide" when the banner should change, else "".
+        public string Update(double lagSec, long nowMs)
+        {
+            if (lagSec > HighSec) { if (!_inHigh) { _inHigh = true; _highSince = nowMs; } }
+            else _inHigh = false;
+            if (lagSec < LowSec) { if (!_inLow) { _inLow = true; _lowSince = nowMs; } }
+            else _inLow = false;
+            if (_visible)
+            {
+                if (_inLow && nowMs - _lowSince >= HideAfterMs) { _visible = false; return "hide"; }
+                return "";
+            }
+            if (_suppressed)
+            {
+                if (lagSec >= _dismissLag + WorseBySec) { _suppressed = false; _visible = true; return "show"; }
+                if (nowMs < _suppressUntil) return "";
+                _suppressed = false;
+            }
+            if (_inHigh && nowMs - _highSince >= ShowAfterMs) { _visible = true; return "show"; }
+            return "";
+        }
+
+        public void Dismiss(double lagSec, long nowMs)
+        {
+            _visible = false;
+            _suppressed = true;
+            _suppressUntil = nowMs + SuppressMs;
+            _dismissLag = lagSec;
+        }
+
+        // Pill colour: "ok" below 5 s, "busy" from 5 to 15 s inclusive, "error" above 15 s.
+        public static string Tone(double lagSec)
+        {
+            if (lagSec < LowSec) return "ok";
+            if (lagSec <= HighSec) return "busy";
+            return "error";
+        }
+    }
+
     public static class LiveFormat
     {
         static readonly CultureInfo En = new CultureInfo("en-US");
@@ -4366,9 +4423,15 @@ $pnlLive.Controls.Add($cardFeed)
 $pillLive = New-StatusPill -X 20 -Y 18 -W 180 -H 28
 $cardFeed.Controls.Add($pillLive)
 
+# Spec 5.2 lag pill ("Live 1.8 s"), shown only while recording. $pillLive stays the state pill.
+$pillLag = New-StatusPill -X 208 -Y 18 -W 160 -H 28
+$pillLag.Caption = ''
+$pillLag.Visible = $false
+$cardFeed.Controls.Add($pillLag)
+
 $lblStreamInfo = New-Object System.Windows.Forms.Label
-$lblStreamInfo.Location = [System.Drawing.Point]::new(212, 24)
-$lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 430, 18)
+$lblStreamInfo.Location = [System.Drawing.Point]::new(376, 24)
+$lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 376 - 218, 18)
 $lblStreamInfo.Anchor = 'Top,Left,Right'
 $lblStreamInfo.Font = $FontBrandSub
 $lblStreamInfo.AutoEllipsis = $true
@@ -4403,6 +4466,74 @@ $txtLiveFeed.ForeColor = $Theme.Ink
 $txtLiveFeed.Font = $FontMono
 $txtLiveFeed.BorderStyle = 'FixedSingle'
 $cardFeed.Controls.Add($txtLiveFeed)
+
+# Spec 5.2 banner above the transcript, hidden until needed. Lag mode: text, one optional action
+# button and x. Offer mode (Task 14) adds the second button ($btnBannerAlt). A button with no text
+# is hidden. Update-FeedLayout places it and moves the transcript down while it shows.
+$pnlBanner = New-Object System.Windows.Forms.Panel
+$pnlBanner.Location = [System.Drawing.Point]::new(20, 56)
+$pnlBanner.Size = [System.Drawing.Size]::new($CardW - 45, 40)
+$pnlBanner.Anchor = 'Top,Left,Right'
+$pnlBanner.BackColor = $Theme.AmberSoft
+$pnlBanner.Visible = $false
+$cardFeed.Controls.Add($pnlBanner)
+$lblBanner = New-Object System.Windows.Forms.Label
+$lblBanner.Location = [System.Drawing.Point]::new(12, 0)
+$lblBanner.Size = [System.Drawing.Size]::new($CardW - 45 - 340, 40)
+$lblBanner.Anchor = 'Top,Left,Right'
+$lblBanner.TextAlign = 'MiddleLeft'
+$lblBanner.AutoEllipsis = $true
+$lblBanner.Font = $FontUI
+$lblBanner.ForeColor = C 146 64 14
+$lblBanner.BackColor = $Theme.AmberSoft
+$pnlBanner.Controls.Add($lblBanner)
+$btnBannerAlt = New-AppButton -Text '' -X ($CardW - 45 - 320) -Y 6 -W 80 -H 28 -Kind 'Subtle'
+$btnBannerAlt.Anchor = 'Top,Right'
+$btnBannerAlt.Visible = $false
+$pnlBanner.Controls.Add($btnBannerAlt)
+$btnBannerAction = New-AppButton -Text '' -X ($CardW - 45 - 232) -Y 6 -W 184 -H 28 -Kind 'Subtle'
+$btnBannerAction.Anchor = 'Top,Right'
+$btnBannerAction.Visible = $false
+$pnlBanner.Controls.Add($btnBannerAction)
+$btnBannerClose = New-AppButton -Text ([string][char]0xD7) -X ($CardW - 45 - 40) -Y 6 -W 28 -H 28 -Kind 'Ghost'
+$btnBannerClose.Anchor = 'Top,Right'
+$pnlBanner.Controls.Add($btnBannerClose)
+$script:feedBannerOn = $false
+
+# Places the banner and the transcript (called from Update-AppLayout and whenever the banner
+# shows or hides). The transcript keeps its bottom edge; its top moves below a showing banner.
+function Update-FeedLayout {
+    if ($null -eq $pnlBanner -or $null -eq $txtLiveFeed) { return }
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $bottom = $txtLiveFeed.Bottom
+    $top = [int][Math]::Round(56 * $s)
+    $bannerH = [int][Math]::Round(40 * $s)
+    $pnlBanner.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, $bannerH)
+    if ($script:feedBannerOn) { $top += $bannerH + [int][Math]::Round(8 * $s) }
+    $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $bottom - $top))
+    $pad = [int][Math]::Round(8 * $s)
+    $bh = [int][Math]::Round(28 * $s)
+    $by = [int][Math]::Floor(($bannerH - $bh) / 2)
+    $x = $pnlBanner.ClientSize.Width - $pad
+    $btnBannerClose.Bounds = [System.Drawing.Rectangle]::new($x - $bh, $by, $bh, $bh)
+    $x = $btnBannerClose.Left - $pad
+    foreach ($b in @($btnBannerAction, $btnBannerAlt)) {
+        $b.Visible = [bool]$b.Text
+        if (-not $b.Text) { continue }
+        $w = [Math]::Max([int][Math]::Round(72 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width + [int][Math]::Round(24 * $s))
+        $b.Bounds = [System.Drawing.Rectangle]::new($x - $w, $by, $w, $bh)
+        $x = $b.Left - $pad
+    }
+    $left = [int][Math]::Round(12 * $s)
+    $lblBanner.Bounds = [System.Drawing.Rectangle]::new($left, 0, [Math]::Max(1, $x - $left), $bannerH)
+}
+
+function Set-FeedBanner {
+    param([bool]$Visible)
+    $script:feedBannerOn = $Visible
+    $pnlBanner.Visible = $Visible
+    Update-FeedLayout
+}
 
 # Bottom row: Record stretches; the three copy buttons keep their width and hug the right edge.
 $rowW = $CardW - 45
@@ -4569,6 +4700,7 @@ function Update-AppLayout {
             $contentViewport.PerformLayout()
         }
         $contentViewport.AutoScrollPosition=[Drawing.Point]::new([Math]::Abs($scroll.X),[Math]::Abs($scroll.Y))
+        Update-FeedLayout
         $form.Invalidate($true)
     } finally { $script:layoutUpdating=$false }
 }
@@ -4607,6 +4739,10 @@ $script:liveSessionDir      = ''
 $script:liveServerRestarts  = 0
 $script:liveLockedLanguage  = $null
 $script:liveLatestSnapshot  = ''
+$script:lagWarning          = $null   # AudioEngine.LagWarning for the current recording (spec 5.2)
+$script:lagClock            = $null   # Stopwatch the warning is stepped on; $null when not recording
+$script:bannerMode          = ''      # '' (hidden), 'lag' or 'offer'
+$script:bannerAction        = ''      # lag mode: 'small', 'settings' or ''
 $script:snapTargets         = @()     # parallel to $cmbSnapTarget.Items: Kind, Index, Exe, Title, Hwnd, Key, Label
 $script:snapSavedKey        = ''      # the user's pick (settings.json SnapshotTarget); a Main monitor fallback never replaces it
 $script:snapActive          = $false
@@ -4988,11 +5124,128 @@ function Get-LiveLagSeconds {
     return 0.0
 }
 
-function Get-LiveDelayColor {
-    param([double]$Seconds)
-    if ($Seconds -gt 15) { return $Theme.Danger }
-    if ($Seconds -gt 5) { return $Theme.Amber }
-    return $Theme.InkMuted
+# Spec 5.2 pill text: 'Live 1.8 s', 'Cloud 0.9 s', or with a cost 'Cloud 0.9 s ~$0.03' (separated by a middle dot).
+function Get-LagPillText {
+    param([ValidateSet('local', 'cloud')][string]$Engine, [double]$Lag, [double]$CostUsd)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $dot = ' ' + [char]0xB7 + ' '
+    $name = if ($Engine -eq 'cloud') { 'Cloud' } else { 'Live' }
+    $text = $name + $dot + $Lag.ToString('0.0', $inv) + ' s'
+    if ($PSBoundParameters.ContainsKey('CostUsd')) { $text += $dot + '~$' + $CostUsd.ToString('0.00', $inv) }
+    return $text
+}
+
+# Spec 5.2 banner text and its fix. Action 'small' offers the switch to Small, 'settings' opens
+# Settings (Task 17), '' has no button. While Cloud runs, the realtime model and the Cloud
+# suggestion do not apply.
+function Get-LagBannerText {
+    param([double]$Lag, [int]$ModelRank, [bool]$SmallInstalled, [bool]$CloudKeyPresent,
+          [ValidateSet('local', 'cloud')][string]$Engine = 'local')
+    $x = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0}', $Lag)
+    if ($Engine -eq 'cloud') {
+        return @{ Text = "Bumabagal ang Cloud ($x s). Mabagal ang koneksyon sa Soniox; lilipat sa Local kapag naputol."; Action = ''; ButtonText = '' }
+    }
+    $head = "Bumabagal ang live ($x s). "
+    if ($ModelRank -gt 2) {
+        $text = $head + 'Masyadong mabigat ang model para sa PC na ito.'
+        if ($SmallInstalled) { return @{ Text = $text; Action = 'small'; ButtonText = 'Lumipat sa Small ngayon' } }
+        return @{ Text = $text + ' I-download ang Small sa Models pagkatapos ng recording.'; Action = ''; ButtonText = '' }
+    }
+    if ($CloudKeyPresent) {
+        return @{ Text = $head + 'Puwedeng gamitin ang Cloud (may bayad) sa susunod na recording.'; Action = 'settings'; ButtonText = 'Buksan ang Settings' }
+    }
+    return @{ Text = $head + 'Isara ang ibang mabibigat na app, o bawasan ang Live threads.'; Action = ''; ButtonText = '' }
+}
+
+function Update-LagPill {
+    param([double]$Lag)
+    if ($null -eq $pillLag) { return }
+    $engine = if ($script:liveEngine -eq 'cloud') { 'cloud' } else { 'local' }
+    $caption = Get-LagPillText -Engine $engine -Lag $Lag
+    $tone = [AudioEngine.LagWarning]::Tone($Lag)
+    if ($pillLag.Caption -ne $caption -or $pillLag.Tone -ne $tone) { Set-Pill $pillLag $caption $tone }
+}
+
+# The banner: mode 'lag' (spec 5.2) or 'offer' (a yes/no offer, Task 14). A button with no text is hidden.
+function Show-Banner {
+    param([ValidateSet('lag', 'offer')][string]$Mode, [string]$Text, [string]$Action = '', [string]$ButtonText = '', [string]$AltText = '')
+    $script:bannerMode = $Mode
+    $script:bannerAction = $Action
+    $lblBanner.Text = $Text
+    $btnBannerAction.Text = if ($Mode -eq 'offer' -or $Action) { $ButtonText } else { '' }
+    $btnBannerAlt.Text = if ($Mode -eq 'offer') { $AltText } else { '' }
+    foreach ($b in @($btnBannerAction, $btnBannerAlt)) { $b.Visible = [bool]$b.Text; $b.Invalidate() }
+    Set-FeedBanner $true
+}
+
+function Hide-Banner {
+    $script:bannerMode = ''
+    $script:bannerAction = ''
+    Set-FeedBanner $false
+}
+
+# x: a lag banner is dismissed (hidden for 5 minutes unless lag gets 15 s worse); an offer just closes.
+function Close-Banner {
+    param([double]$Lag = (Get-LiveLagSeconds),
+          [long]$NowMs = $(if ($null -ne $script:lagClock) { $script:lagClock.ElapsedMilliseconds } else { 0 }))
+    if ($script:bannerMode -eq 'lag') {
+        if ($null -ne $script:lagWarning) { $script:lagWarning.Dismiss($Lag, $NowMs) }
+        $t = $script:liveTranscriber
+        if ($null -ne $t) { try { $t.NoteMetric('warning dismissed') } catch { } }
+    }
+    Hide-Banner
+}
+
+# The banner's action button. 'settings' does nothing until Task 17 wires Show-SettingsPanel.
+function Invoke-BannerAction {
+    if ($script:bannerMode -ne 'lag') { return }
+    if ($script:bannerAction -eq 'small') {
+        $lag = Get-LiveLagSeconds
+        if (Switch-LiveModelNow) {
+            # The new server first catches up on the backlog; give it the 5 minutes x gives.
+            if ($null -ne $script:lagWarning -and $null -ne $script:lagClock) { $script:lagWarning.Dismiss($lag, $script:lagClock.ElapsedMilliseconds) }
+            Hide-Banner
+        }
+    }
+}
+
+# One step of the spec 5.2 warning (from Update-LiveFeed, on $script:lagClock). Never overwrites an offer.
+function Step-LagWarning {
+    param([double]$Lag, [long]$NowMs)
+    if ($null -eq $script:lagWarning) { $script:lagWarning = New-Object AudioEngine.LagWarning }
+    $r = $script:lagWarning.Update($Lag, $NowMs)
+    if (-not $r -or $script:bannerMode -eq 'offer') { return }
+    $t = $script:liveTranscriber
+    if ($r -eq 'show') {
+        $smallInstalled = @(@($script:ModelCatalog) | Where-Object { $null -ne $_ -and $_.File -eq 'ggml-small.bin' }).Count -gt 0
+        $rank = if ($null -ne $script:liveModel) { [int]$script:liveModel.Rank } else { 0 }
+        $engine = if ($script:liveEngine -eq 'cloud') { 'cloud' } else { 'local' }
+        # Task 24 replaces $false with (Get-CloudKeyPresent).
+        $b = Get-LagBannerText -Lag $Lag -ModelRank $rank -SmallInstalled $smallInstalled -CloudKeyPresent $false -Engine $engine
+        Show-Banner -Mode 'lag' -Text $b.Text -Action $b.Action -ButtonText $b.ButtonText
+        if ($null -ne $t) { try { $t.NoteMetric([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'warning shown; lag {0:0} s', $Lag)) } catch { } }
+    } elseif ($r -eq 'hide') {
+        if ($script:bannerMode -eq 'lag') { Hide-Banner }
+        if ($null -ne $t) { try { $t.NoteMetric('warning hidden') } catch { } }
+    }
+}
+
+# Record start: a fresh warning and clock, the lag pill on, and any banner (an offer too) cleared.
+function Reset-LagWarning {
+    $script:lagWarning = New-Object AudioEngine.LagWarning
+    $script:lagClock = [Diagnostics.Stopwatch]::StartNew()
+    if ($script:bannerMode) { Hide-Banner }
+    if ($null -ne $pillLag) {
+        Set-Pill $pillLag (Get-LagPillText -Engine 'local' -Lag 0) 'ok'
+        $pillLag.Visible = $true
+    }
+}
+
+# Capture stopped: the lag pill and a lag banner go away.
+function Stop-LagWarning {
+    $script:lagClock = $null
+    if ($script:bannerMode -eq 'lag') { Hide-Banner }
+    if ($null -ne $pillLag) { $pillLag.Visible = $false }
 }
 
 # Spec 5.3 step 5: written when the drain did not finish before the server was killed.
@@ -5190,6 +5443,32 @@ function Step-LiveEngine {
     if ($null -ne $t -and $t.ConsecutiveFailures -ge 3) {
         Switch-LiveFallback ('The live engine failed 3 times in a row: ' + [string]$t.LastError)
     }
+}
+
+# Spec 5.2 "Lumipat sa Small ngayon": a deliberate restart of whisper-server with Small through the
+# v1 restart path. It never uses up the one automatic restart ($script:liveServerRestarts). Capture,
+# the master WAV, the ring buffer and the transcriber keep running; requests wait at the gate, so an
+# utterance in flight on the killed server and the backlog are transcribed by the new one.
+function Switch-LiveModelNow {
+    if ($script:liveEngine -ne 'server' -or $script:liveEngineState -ne 'ready') { return $false }
+    $catalog = @($script:ModelCatalog); $catIndex = -1
+    for ($i = 0; $i -lt $catalog.Count; $i++) { if ($null -ne $catalog[$i] -and $catalog[$i].File -eq 'ggml-small.bin') { $catIndex = $i; break } }
+    if ($catIndex -lt 0) { return $false }
+    $small = $catalog[$catIndex]
+    if ($null -ne $script:liveModel -and $script:liveModel.File -eq $small.File) { return $false }
+    $script:liveModel = $small
+    if ($null -ne $script:liveGate) { $script:liveGate.SetInner($null) }
+    $script:liveServerAttemptsLeft = 2
+    Start-LiveServerAttempt
+    if ($null -ne $script:liveStore) { try { $script:liveStore.Info.Model = Get-LiveModelName $small } catch { } }
+    Set-Pill $pillLive 'LOADING MODEL' 'busy'
+    if ($null -ne $cmbLiveModel) {
+        $pos = if ($cmbLiveModel.Tag -is [int[]]) { [Array]::IndexOf($cmbLiveModel.Tag, $catIndex) } else { $catIndex }
+        if ($pos -ge 0 -and $pos -lt $cmbLiveModel.Items.Count) { $cmbLiveModel.SelectedIndex = $pos }
+    }
+    $t = $script:liveTranscriber
+    if ($null -ne $t) { try { $t.NoteMetric('switched to small') } catch { } }
+    return $true
 }
 
 # Runs LiveTranscriber.Stop on a pool thread (a C# delegate, not a scriptblock)
@@ -5959,6 +6238,7 @@ function Stop-ScreenRecording {
 }
 
 # Spec 5.8: a slow live engine while the screen is recorded gets one hint per recording.
+# Fed the spec 5.2 lag (not v1 delay), so a long healthy sentence never triggers it.
 function Update-ScreenSlowHint {
     param([double]$Delay)
     if ($Delay -le 15 -or $script:screenSlowHintShown) { return }
@@ -6278,7 +6558,11 @@ function Update-LiveFeed {
     }
     $delay = Get-LiveDelaySeconds
     $lag = Get-LiveLagSeconds
-    Update-ScreenSlowHint $delay
+    Update-ScreenSlowHint $lag
+    if ($script:recordingSessionActive) {
+        Update-LagPill $lag
+        if ($null -ne $script:lagClock) { Step-LagWarning -Lag $lag -NowMs $script:lagClock.ElapsedMilliseconds }
+    }
     if ($Force -or $null -eq $script:feedStatusClock -or $script:feedStatusClock.ElapsedMilliseconds -ge 1000) {
         $script:feedStatusClock = [Diagnostics.Stopwatch]::StartNew()
         $recording = [bool]($script:recordingSessionActive -and [AudioEngine.CoreAudio]::IsRecording)
@@ -6316,11 +6600,12 @@ function Update-LiveFeed {
 
     if ($null -eq $lblStreamInfo) { return }
     $snapText = if ($script:snapActive) { ' ' + [char]0xB7 + ' capturing ' + (Get-SnapLabel) } else { '' }
-    if ($script:liveEngine -eq 'fallback') { $text = 'Live engine: basic (mas mabagal)' + $snapText; $color = $Theme.InkMuted }
+    # The lag pill and the banner own the delay now (spec 5.2); the label shows engine and language only.
+    $color = $Theme.InkMuted
+    if ($script:liveEngine -eq 'fallback') { $text = 'Live engine: basic (mas mabagal)' + $snapText }
     elseif ($script:liveEngine -eq 'server') {
-        $text = '{0} {1} {2} lang: {3} {2} delay ~{4} s' -f [char]0x25CF, $script:liveEngine, [char]0xB7, $store.Info.LanguageLabel, [int][Math]::Round($delay)
+        $text = '{0} {1} {2} lang: {3}' -f [char]0x25CF, $script:liveEngine, [char]0xB7, $store.Info.LanguageLabel
         $text += $snapText
-        $color = Get-LiveDelayColor $delay
     } else { return }
     if ($lblStreamInfo.Text -ne $text) { $lblStreamInfo.Text = $text }
     if ($lblStreamInfo.ForeColor -ne $color) { $lblStreamInfo.ForeColor = $color }
@@ -6837,10 +7122,15 @@ $liveEngineTimer.Add_Tick({
     try { Step-LiveEngine } catch { try { Switch-LiveFallback ('Live engine error: ' + $_.Exception.Message) } catch { } }
 })
 
-# Live feed: committed lines, the gray ongoing line, delay and language.
+# Live feed: committed lines, the gray ongoing line, language, the lag pill and the delay warning.
 $feedTimer = New-Object System.Windows.Forms.Timer
 $feedTimer.Interval = 150
 $feedTimer.Add_Tick({ try { Update-LiveFeed } catch { } })
+
+# Spec 5.2 banner buttons (UI-thread Click handlers).
+$btnBannerAction.Add_Click({ try { Invoke-BannerAction } catch { } })
+$btnBannerAlt.Add_Click({ try { Hide-Banner } catch { } })   # offer mode only; Task 14 records the decline
+$btnBannerClose.Add_Click({ try { Close-Banner } catch { } })
 $snapTimer = New-Object System.Windows.Forms.Timer
 $snapTimer.Interval = 5000
 $snapTimer.Add_Tick({ try { Invoke-SnapshotTick } catch { } })
@@ -6980,6 +7270,7 @@ $btnRecord.Add_Click({
         $btnTabFile.Enabled = $false
         $txtLiveFeed.Clear()
         Reset-LiveFeed
+        Reset-LagWarning
         Add-Line $txtLiveFeed ('Session started {0}' -f (Get-Date -Format 'dddd, MMMM d yyyy  h:mm tt'))
         Add-Line $txtLiveFeed ('Audio: ' + [AudioEngine.CoreAudio]::StreamInfo)
         Add-Line $txtLiveFeed ('-' * 70)
@@ -7022,6 +7313,7 @@ $btnRecord.Add_Click({
     Add-Line $txtLiveFeed 'Stopping Capture and Writing Master Audio'
     try { [AudioEngine.CoreAudio]::StopRecording(); $script:recordingSessionActive = $false }
     catch { Add-Line $txtLiveFeed "[error] $($_.Exception.Message)"; $btnRecord.Enabled = $true; return }
+    try { Stop-LagWarning } catch { }
     try { Update-LiveFeed -Force } catch { }   # status.json: recording false (MCP and Copy for AI say so)
     [System.Windows.Forms.Application]::DoEvents()
 

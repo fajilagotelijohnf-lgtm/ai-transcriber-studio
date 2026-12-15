@@ -767,6 +767,43 @@ Check 'lag rule vectors' {
  $v=[AudioEngine.LiveLag]::Seconds(160000,152000,144000);if($v -ne 0.5){throw "text to 152000: $v"}
  $v=[AudioEngine.LiveLag]::Seconds(100,500,0);if($v -ne 0){throw "text past now: $v"}
 }
+Check 'lag warning state machine' {
+ # Feeds one lag value every 100 ms from $from to $to (inclusive) and returns the non-empty results as "ms:result,...".
+ function Step-Lag($w,[double]$lag,[long]$from,[long]$to){$out=@();for($t=$from;$t -le $to;$t+=100){$r=$w.Update($lag,$t);if($r){$out+=("{0}:{1}" -f $t,$r)}};$out -join ','}
+ # 16 s of lag for 19900 ms: no show; the step at 20000 shows.
+ $w=New-Object AudioEngine.LagWarning
+ $r=Step-Lag $w 16 0 19900;if($r){throw "shown early: $r"}
+ if($w.Visible){throw 'visible before 20 s'}
+ $r=$w.Update(16,20000);if($r -ne 'show'){throw "at 20000 [$r]"}
+ if(-not $w.Visible){throw 'not visible after show'}
+ # A 1 s dip below 15 breaks the run: 10 s at 16, 1 s at 4, 19 s at 16 gives no show.
+ $w=New-Object AudioEngine.LagWarning
+ $r=(Step-Lag $w 16 0 9900)+(Step-Lag $w 4 10000 10900)+(Step-Lag $w 16 11000 29900)
+ if($r){throw "broken run still showed: $r"}
+ # Shown, then lag 4.9 for 9900 ms: still visible; at 10000 ms it hides.
+ $w=New-Object AudioEngine.LagWarning
+ $r=Step-Lag $w 16 0 20000;if($r -ne '20000:show'){throw "setup [$r]"}
+ $r=Step-Lag $w 4.9 20100 30000;if($r){throw "hid early: $r"}
+ if(-not $w.Visible){throw 'hidden before 10 s below 5'}
+ $r=$w.Update(4.9,30100);if($r -ne 'hide'){throw "at +10000 [$r]"}
+ if($w.Visible){throw 'visible after hide'}
+ # Dismiss(20,t), then lag 30 for 240 s: still hidden; then lag 35 (20+15) shows at once.
+ $w=New-Object AudioEngine.LagWarning
+ $null=Step-Lag $w 20 0 20000;$t=[long]20000
+ $w.Dismiss(20,$t);if($w.Visible){throw 'visible after Dismiss'}
+ $r=Step-Lag $w 30 ($t+100) ($t+240000);if($r -or $w.Visible){throw "shown while suppressed: $r"}
+ $r=$w.Update(35,$t+240100);if($r -ne 'show'){throw "worse by 15 [$r]"}
+ # Dismiss(20,t), then lag 20 sustained: shows at t+300000 (the run started before the dismiss), not before.
+ $w=New-Object AudioEngine.LagWarning
+ $null=Step-Lag $w 20 0 20000;$t=[long]20000
+ $w.Dismiss(20,$t)
+ $r=Step-Lag $w 20 ($t+100) ($t+299900);if($r -or $w.Visible){throw "shown during suppression: $r"}
+ $r=$w.Update(20,$t+300000);if($r -ne 'show'){throw "at t+300000 [$r]"}
+ # Tone thresholds.
+ foreach($v in @(@(0,'ok'),@(4.99,'ok'),@(5,'busy'),@(15,'busy'),@(15.01,'error'),@(40,'error'))){
+  $got=[AudioEngine.LagWarning]::Tone($v[0]);if($got -ne $v[1]){throw "Tone($($v[0])) [$got], want $($v[1])"}
+ }
+}
 Check 'lag is zero in silence after speech' {
  $x=New-Live 'lt-lag-silence' (New-Speech 1 2.0 20.0) 4
  try{
