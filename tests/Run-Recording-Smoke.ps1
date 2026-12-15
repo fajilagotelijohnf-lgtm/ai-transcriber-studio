@@ -2,7 +2,7 @@ param(
     [string]$RuntimeDir,
     [string]$SourceScript,
     [string]$SetupExe,
-    [ValidateSet('All','ZeroModels','SingleModel','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization')][string[]]$Cases=@('All'),
+    [ValidateSet('All','ZeroModels','SingleModel','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization','CloseWithFinalPass')][string[]]$Cases=@('All'),
     [int]$TimeoutSeconds=300,
     [switch]$SkipPackageIntegrity
 )
@@ -11,7 +11,7 @@ $root=Split-Path -Parent $PSScriptRoot
 if (-not $RuntimeDir) { $RuntimeDir=Join-Path $root ('test-results\actual install '+[string][char]0x65e5+[char]0x672c+[char]0x8a9e) }
 if (-not $SourceScript) { $SourceScript=Join-Path $root 'resources\Transcriber-UI.ps1' }
 if (-not $SetupExe) { $SetupExe=Join-Path $root 'build\AI-Transcriber-Setup.exe' }
-if ($Cases -contains 'All') { $Cases=@('SingleModel','ZeroModels','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization') }
+if ($Cases -contains 'All') { $Cases=@('SingleModel','ZeroModels','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization','CloseWithFinalPass') }
 $results=Join-Path $root ('test-results\recording-smoke-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($results)
 $tokens=$null;$parseErrors=$null

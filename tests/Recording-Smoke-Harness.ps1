@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$InstallDir,
     [Parameter(Mandatory=$true)][string]$ResultDir,
-    [ValidateSet('ZeroModels','SingleModel','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization')][string]$Case='SingleModel',
+    [ValidateSet('ZeroModels','SingleModel','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization','CloseWithFinalPass')][string]$Case='SingleModel',
     [switch]$CheckDesktopIdentity
 )
 $ErrorActionPreference='Stop'
@@ -98,10 +98,66 @@ function Assert-RecordingSmoke([bool]$Condition,[string]$Message) { if (-not $Co
                 $script:recordingSmokeCloseDeferred=(-not $form.IsDisposed -and $script:cancelRequested -and $script:closeAfterCancel)
             })
         }
+        if ($Case -eq 'CloseWithFinalPass') {
+            # Added after the app's own FormClosing handler, so it sees the final decision.
+            $script:recordingSmokeLastClose=''
+            $form.Add_FormClosing({
+                param($sender,$event)
+                $script:recordingSmokeLastClose=if ($event.Cancel) {'cancelled'} else {'accepted'}
+            })
+        }
         $clock=[Diagnostics.Stopwatch]::StartNew()
         $btnRecord.PerformClick()
         $script:recordingSmokeResult.ElapsedSeconds=[Math]::Round($clock.Elapsed.TotalSeconds,2)
         $script:recordingSmokeResult.Feed=$txtLiveFeed.Text
+        if ($Case -ne 'CloseDuringFinalization') {
+            # Live v2 5.7: Stop queues the final pass as a background job and returns at once.
+            Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Start Recording') 'Record was not usable right after Stop'
+        }
+        if ($Case -eq 'CloseWithFinalPass') {
+            $pump=[Diagnostics.Stopwatch]::StartNew()
+            while (@(Get-ActiveFinalPassJobs | Where-Object { $_.State -eq 'transcribing' }).Count -eq 0) {
+                if (@(Get-ActiveFinalPassJobs).Count -eq 0) { throw ('The final pass ended before the close. '+$txtLiveFeed.Text) }
+                if ($pump.Elapsed.TotalSeconds -gt 240) { throw 'The final pass did not reach whisper-cli within 240 s' }
+                [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
+            }
+            $job=@(Get-ActiveFinalPassJobs)[0]
+            $runnerId=$job.Runner.Id
+            Assert-RecordingSmoke ($runnerId -gt 0) 'The transcribing job has no whisper-cli process'
+            $form.Close()   # close-jobs answer 1: Huwag isara
+            Assert-RecordingSmoke (-not $form.IsDisposed -and $script:recordingSmokeLastClose -eq 'cancelled') 'Huwag isara did not keep the app open'
+            Assert-RecordingSmoke (@(Get-ActiveFinalPassJobs).Count -eq 1 -and $job.State -eq 'transcribing') 'Huwag isara changed the final pass'
+            $form.Close()   # close-jobs answer 2: Isara
+            # A modal form is disposed only after ShowDialog returns, which is after this
+            # Idle callback; the accepted close shows in FormClosing and DialogResult now.
+            Assert-RecordingSmoke ($script:recordingSmokeLastClose -eq 'accepted' -and $form.DialogResult -ne [Windows.Forms.DialogResult]::None) 'Isara did not close the app'
+            Assert-RecordingSmoke ($job.State -eq 'cancelled') ('Close left the final pass '+$job.State)
+            $gone=$false
+            $exitClock=[Diagnostics.Stopwatch]::StartNew()
+            while (-not $gone -and $exitClock.Elapsed.TotalSeconds -lt 2) {
+                try { $p=[Diagnostics.Process]::GetProcessById($runnerId); $exited=$p.HasExited; $p.Dispose(); if ($exited) { $gone=$true } else { Start-Sleep -Milliseconds 50 } }
+                catch { $gone=$true }
+            }
+            Assert-RecordingSmoke $gone 'whisper-cli was still running 2 s after the close'
+            Assert-RecordingSmoke (-not (Test-Path -LiteralPath $transcript)) 'A cancelled final pass wrote a transcript'
+            Assert-RecordingSmoke (@(Get-ChildItem -LiteralPath $ResultDir -Filter '*.ats-job.lock').Count -eq 0) 'Close left output reservations behind'
+            if (Test-Path -LiteralPath $script:tempDir) {
+                Assert-RecordingSmoke (@(Get-ChildItem -LiteralPath $script:tempDir -Filter 'ats_final_*').Count -eq 0) 'Close left temporary final-pass audio behind'
+            }
+            Assert-RecordingSmoke (@($script:PromptLog | Where-Object { $_ -eq 'close-jobs' }).Count -eq 2) ('close-jobs prompts: '+(@($script:PromptLog) -join ','))
+            $script:recordingSmokeResult.CloseWithFinalPass=$true
+            $script:recordingSmokeResult.Success=$true
+            $script:recordingSmokeResult.Message='Huwag isara kept the final pass; Isara cancelled it, ended whisper-cli and left no transcript'
+            return
+        }
+        if ($Case -ne 'CloseDuringFinalization') {
+            $pump=[Diagnostics.Stopwatch]::StartNew()
+            while (@(Get-ActiveFinalPassJobs).Count -gt 0) {
+                if ($pump.Elapsed.TotalSeconds -gt 240) { throw ('The final pass job did not finish within 240 s. '+$txtLiveFeed.Text) }
+                [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
+            }
+            $script:recordingSmokeResult.Feed=$txtLiveFeed.Text
+        }
         Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Start Recording') 'Stop did not restore the recording controls'
         Assert-RecordingSmoke (-not [AudioEngine.CoreAudio]::IsRecording -and -not [AudioEngine.CoreAudio]::IsMonitoring) 'Stop test unexpectedly activated audio hardware'
         Assert-RecordingSmoke ((Get-FileHash -LiteralPath $master -Algorithm SHA256).Hash -eq $masterHash) 'Stop changed or removed the master recording'
@@ -172,6 +228,8 @@ function Assert-RecordingSmoke([bool]$Condition,[string]$Message) { if (-not $Co
         finally { if (-not $form.IsDisposed) { $form.Close() } }
     }
 })
+# Prompt answers are preset before the app loads (its STATE keeps a preset table).
+if ($Case -eq 'CloseWithFinalPass') { $script:PromptAnswers=@{'close-jobs'=@('Huwag isara','Isara')} }
 try { . (Join-Path $InstallDir 'Transcriber-UI.ps1') }
 catch { $script:recordingSmokeResult.Message=$_.Exception.Message;$script:recordingSmokeResult | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resultFile -Encoding UTF8;exit 1 }
 if (-not $script:recordingSmokeResult.Success) { exit 1 }

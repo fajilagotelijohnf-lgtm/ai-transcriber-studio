@@ -83,7 +83,10 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
  'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Write-WavStream','Show-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
  'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
- 'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote')
+ 'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
+ 'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
+ 'Test-FinalPassShown','Start-FinalPassRunner','Start-FinalPassWhisper','Receive-FinalPassRunner','Set-FinalPassFailed','Close-FinalPassJob','Close-FinalPassStore',
+ 'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -448,22 +451,260 @@ Check 'record handler wires the engine in spec 5.3 order' {
  $startPart=$src.Substring($start,$stop-$start)
  Require ($startPart.IndexOf('StartRecording(') -lt $startPart.IndexOf('Start-LiveEngine ')) 'engine not started after capture'
  Require ($startPart.Contains('_live')) 'session folder name missing'
- $order=@('[AudioEngine.CoreAudio]::StopRecording()','Stop-LiveEngine -DrainMs 10000','Get-LiveEndNote','Running final pass','.Finish($finalTranscriptPath')
+ $order=@('[AudioEngine.CoreAudio]::StopRecording()','Stop-LiveEngine -DrainMs 10000','Get-LiveEndNote','New-FinalPassJob','Add-FinalPassJob')
  $last=$stop
  foreach($o in $order){$i=$src.IndexOf($o,$last);Require ($i -gt $last) "out of order or missing: $o";$last=$i}
+ $step=$functions|Where-Object Name -eq 'Step-FinalPassJobs'|Select-Object -First 1
+ Require ($null -ne $step) 'Step-FinalPassJobs not found'
+ $body=$step.Extent.Text;$run=$body.IndexOf('Running final pass');$fin=$body.IndexOf('.Finish($job.FinalTranscript')
+ Require ($run -gt 0 -and $fin -gt $run) 'Step-FinalPassJobs does not announce the final pass before finishing the store'
  $closing=$src.Substring($src.IndexOf('$form.Add_FormClosing('))
  Require ($closing.IndexOf('Stop-LiveEngine') -gt 0 -and $closing.IndexOf('Stop-LiveEngine') -lt $closing.IndexOf('Stop-Children')) 'FormClosing does not stop the live engine before Stop-Children'
 }
 
 Check 'stop handler reads the live language after the drain, and says not recording at once' {
  $stop=$source.IndexOf('# ---------------- stop ----------------');Require ($stop -gt 0) 'stop marker'
- $drain=$source.IndexOf('Stop-LiveEngine -DrainMs 10000',$stop);$final=$source.IndexOf('Running final pass',$stop)
- Require ($drain -gt $stop -and $final -gt $drain) 'drain or final pass not found'
+ $drain=$source.IndexOf('Stop-LiveEngine -DrainMs 10000',$stop);$final=$source.IndexOf('New-FinalPassJob',$stop)
+ Require ($drain -gt $stop -and $final -gt $drain) 'drain or final pass job not found'
  $before=$source.Substring($stop,$drain-$stop);$after=$source.Substring($drain,$final-$drain)
  Require (-not $before.Contains('.LockedLanguage') -and -not $before.Contains('.LanguageLabel')) 'language read before the drain (commits drained at Stop can still lock it)'
  Require ($after.Contains('.LockedLanguage') -and $after.Contains('.LanguageLabel')) 'language not read after the drain'
  $sr=$before.IndexOf('[AudioEngine.CoreAudio]::StopRecording()');$uf=$before.IndexOf('Update-LiveFeed -Force')
  Require ($sr -gt 0 -and $uf -gt $sr) 'status.json not told recording=false right after capture stops'
+}
+
+# Final pass jobs (spec 5.7). The stand-ins the jobs read, and a Start-Child whose
+# runners exit on the Nth poll (0 = never) and whose whisper writes -ojf JSON.
+$script:tempDir=Join-Path $fixture 'app-temp';[void][IO.Directory]::CreateDirectory($script:tempDir)
+$script:FfmpegPath=Join-Path $WhisperDir 'ffmpeg.exe';[IO.File]::WriteAllText($script:FfmpegPath,'stub')
+$WhisperExe=Join-Path $WhisperDir 'whisper-cli.exe';[IO.File]::WriteAllText($WhisperExe,'stub')
+$script:screenJobs=New-Object Collections.ArrayList
+$finalPassTimer=$null
+$script:jobJson='{"result":{"language":"tl"},"transcription":[{"timestamps":{"from":"00:00:01,000","to":"00:00:03,000"},"text":" kumusta po"},{"timestamps":{"from":"00:00:04,000","to":"00:00:06,000"},"text":" salamat"}]}'
+$script:jobStart=[datetime]'2026-12-15T09:30:00'
+function New-PollRunner([int]$ExitAfter,[string]$Err=''){
+ $r=[pscustomobject]@{Polls=0;ExitAfter=$ExitAfter;Killed=$false;Disposed=$false;ExitCode=0;Err=$Err;Id=-1}
+ $r|Add-Member ScriptProperty HasExited {if($this.Killed){return $true};if($this.ExitAfter -le 0){return $false};$this.Polls++;return ($this.Polls -ge $this.ExitAfter)}
+ $r|Add-Member ScriptMethod Kill {$this.Killed=$true}
+ $r|Add-Member ScriptMethod WaitForExit {param($ms)}
+ $r|Add-Member ScriptMethod Dispose {$this.Disposed=$true}
+ $r|Add-Member ScriptMethod DrainError {$e=$this.Err;$this.Err='';return $e}
+ $r|Add-Member ScriptMethod DrainOutput {return ''}
+ return $r
+}
+$script:jobStubs={
+ function Start-Child{
+  param([string]$FilePath,[string]$Arguments,[switch]$Redirect)
+  [void]$script:jobStarts.Add([pscustomobject]@{File=$FilePath;Args=$Arguments})
+  $err=''
+  if($FilePath -eq $script:FfmpegPath){
+   if($Arguments -match '(?:"([^"]+)"|(\S+))\s*$'){$out=if($matches[1]){$matches[1]}else{$matches[2]};[IO.File]::WriteAllBytes($out,[byte[]](1..64))}
+  }elseif($Arguments -match '-of (?:"([^"]+)"|(\S+))'){
+   $base=if($matches[1]){$matches[1]}else{$matches[2]};[IO.File]::WriteAllText($base+'.json',$script:jobJson);$err='whisper_print_progress_callback: progress =  50%'
+  }
+  $r=New-PollRunner $(if($FilePath -eq $script:FfmpegPath){$script:jobExitAfter}else{$script:jobWhisperExitAfter}) $err
+  [void]$script:runners.Add($r);[void]$script:childProcs.Add($r)
+  return $r
+ }
+ function Wait-ForProcess{throw 'must not wait'}
+}
+function Reset-FinalJobs{
+ $script:finalJobs=New-Object Collections.ArrayList;$script:finalPassActive=$false;$script:currentJobId=0;$script:finalPassHold=$false
+ $script:recordingSessionActive=$false;$script:finalizing=$false;$script:jobExitAfter=2;$script:jobWhisperExitAfter=2
+ $script:jobStarts=New-Object Collections.ArrayList;$txtLiveFeed.Clear();$pillLive.Caption=''
+}
+function New-JobMaster([string]$Name,[switch]$Missing){
+ $d=Join-Path $fixture ('jobs-'+[guid]::NewGuid().ToString('N').Substring(0,8));[void][IO.Directory]::CreateDirectory($d)
+ $m=Join-Path $d ('Recording_'+$Name+'.wav');if(-not $Missing){[IO.File]::WriteAllBytes($m,[byte[]](1..64))}
+ return $m
+}
+function Get-JobSessionDir([string]$Master){Join-Path ([IO.Path]::GetDirectoryName($Master)) ([IO.Path]::GetFileNameWithoutExtension($Master)+'_live')}
+function New-JobStore([string]$Master){
+ $info=New-Object AudioEngine.LiveSessionInfo
+ $info.StartLocal=$script:jobStart;$info.Model='Small';$info.LanguageLabel='Taglish';$info.Engine='server';$info.MasterWav=$Master;$info.FinalTranscript=''
+ return (New-Object AudioEngine.LiveStore((Get-JobSessionDir $Master),$info,[string]$script:LivePointerPath))
+}
+function New-TestJob($Store,[string]$Master,$Model,[string]$Duration='00:00:11',[string]$Vocabulary=''){
+ return (New-FinalPassJob -Store $Store -MasterWav $Master -SessionDir (Get-JobSessionDir $Master) -Model $Model -Language 'taglish' -LiveLabel 'Taglish' `
+  -Vocabulary $Vocabulary -Duration $Duration -StartLocal $script:jobStart -Note '')
+}
+function Read-JobStatus([string]$Master){Get-Content -LiteralPath (Join-Path (Get-JobSessionDir $Master) 'status.json') -Raw -Encoding UTF8|ConvertFrom-Json}
+function Test-StoreDisposed($Store){[bool]$Store.GetType().GetField('_disposed',[Reflection.BindingFlags]'NonPublic,Instance').GetValue($Store)}
+function Reset-Prompts{$script:PromptLog=New-Object Collections.ArrayList;$script:PromptAnswers=@{}}
+function Step-JobUntil($Job,[string[]]$States,[int]$Max=40){for($i=0;$i -lt $Max -and $States -notcontains $Job.State;$i++){Step-FinalPassJobs}}
+
+Check 'gain rule and conversion args match v1' {
+ Require ((Get-GainDb -Stderr '[Parsed_volumedetect_1] max_volume: -20.0 dB') -eq 17) 'peak -20 dB'
+ Require ((Get-GainDb -Stderr 'max_volume: -12.0 dB') -eq 0) 'peak -12 dB boosted'
+ Require ((Get-GainDb -Stderr 'max_volume: -40.5 dB') -eq 20) 'boost not capped at 20'
+ Require ((Get-GainDb -Stderr 'no volume line') -eq 0) 'no peak boosted'
+ $c=Get-ConvertArgs -InputPath 'C:\a b\in.wav' -OutputPath 'C:\t\out.wav'
+ Require ($c -ceq '-hide_banner -nostdin -y -protocol_whitelist file,pipe -i "C:\a b\in.wav" -vn -af highpass=f=80,volumedetect -ar 16000 -ac 1 -c:a pcm_s16le C:\t\out.wav') "convert [$c]"
+ $g=Get-GainArgs -InputPath 'C:\t\out.wav' -OutputPath 'C:\t\out.wav.gain.wav' -Db 9.5
+ Require ($g -ceq '-hide_banner -nostdin -y -protocol_whitelist file,pipe -i C:\t\out.wav -af volume=9.5dB -ar 16000 -ac 1 -c:a pcm_s16le C:\t\out.wav.gain.wav') "gain [$g]"
+}
+
+Check 'final pass runs as a polled job and Record is usable right after Stop' {
+ . $script:jobStubs;Reset-FinalJobs
+ $master=New-JobMaster 'poll';$store=New-JobStore $master
+ try{
+  $job=New-TestJob $store $master $model
+  Require ($job -is [hashtable] -and $job.State -eq 'queued' -and $job.CloudSeconds -eq 0) 'job shape'
+  Require ($job.TempWav -eq (Join-Path $script:tempDir ('ats_final_'+$PID+'_'+$job.Id+'.wav'))) "temp [$($job.TempWav)]"
+  Add-FinalPassJob $job
+  Require ($script:finalPassActive -and $script:currentJobId -eq $job.Id) 'not queued as the current active job'
+  $states=New-Object Collections.ArrayList;$pills=New-Object Collections.ArrayList;$slow=@()
+  for($i=0;$i -lt 40 -and $job.State -ne 'done';$i++){
+   $before=$job.State;$sw=[Diagnostics.Stopwatch]::StartNew();Step-FinalPassJobs;$ms=$sw.ElapsedMilliseconds
+   if($before -ne 'formatting' -and $ms -ge 300){$slow+=("{0}->{1} {2} ms" -f $before,$job.State,$ms)}
+   if($states.Count -eq 0 -or $states[$states.Count-1] -ne $job.State){[void]$states.Add($job.State)}
+   [void]$pills.Add($pillLive.Caption)
+  }
+  Require (($states -join ',') -eq 'converting,transcribing,formatting,done') ('states '+($states -join ','))
+  Require ($slow.Count -eq 0) ('slow ticks: '+($slow -join '; '))
+  Require ($script:jobStarts.Count -eq 2 -and $script:jobStarts[0].File -eq $script:FfmpegPath -and $script:jobStarts[1].File -eq $WhisperExe) 'not ffmpeg then whisper-cli'
+  Require ($script:jobStarts[1].Args.Contains('-f '+$job.TempWav)) ('whisper did not read the converted wav: '+$script:jobStarts[1].Args)
+  Require ($job.Progress -eq 50 -and $pills -contains 'FINALIZING 50%') ('progress '+$job.Progress+' pills '+($pills -join ','))
+  Require ($pillLive.Caption -eq 'COMPLETE') "pill [$($pillLive.Caption)]"
+  $txt=[IO.Path]::ChangeExtension($master,$null).TrimEnd('.')+'_Transcript.txt'
+  Require (Test-Path -LiteralPath $txt) 'no transcript'
+  Require ($job.FinalTranscript -eq $txt) "job transcript [$($job.FinalTranscript)]"
+  $text=[IO.File]::ReadAllText($txt)
+  Require ($text.Contains('kumusta po') -and $text.Contains('LIVE SESSION TRANSCRIPT') -and $text.Contains('Language      : tl (live: Taglish)')) 'transcript body or header'
+  Require ($text.Contains('Recorded      : '+$script:jobStart.ToString('MMMM d, yyyy  h:mm tt'))) 'Recorded is not the session start'
+  $st=Read-JobStatus $master
+  Require ($st.finished -eq $true -and $st.finalTranscript -eq $txt) "status finished=$($st.finished) final=$($st.finalTranscript)"
+  Require (Test-StoreDisposed $store) 'store not disposed'
+  Require (-not (Test-Path -LiteralPath $job.TempWav) -and @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($master)) -Filter '*.ats-job.lock').Count -eq 0) 'temp wav or output lock left'
+  Require ($txtLiveFeed.Text.Contains('Running final pass with Small (Multilingual).') -and $txtLiveFeed.Text.Contains("Transcript saved: $txt")) 'feed lines'
+  Require ($script:childProcs.Count -eq 0) 'finished runners left in childProcs'
+  Step-FinalPassJobs
+  Require (-not $script:finalPassActive -and @(Get-ActiveFinalPassJobs).Count -eq 0) 'job still active'
+ }finally{$store.Dispose()}
+}
+
+Check 'job snapshots its inputs at Stop' {
+ . $script:jobStubs;Reset-FinalJobs
+ $other=[pscustomobject]@{File='ggml-medium.bin';Path=(Join-Path $WhisperDir 'ggml-medium.bin');IsEnglishOnly=$false;Rank=3;Display='Medium (Multilingual)'}
+ [IO.File]::WriteAllText($other.Path,'stub')
+ $script:ModelCatalog=@($model,$other)
+ $cmbFinalModel=New-Object Windows.Forms.ComboBox;[void]$cmbFinalModel.Items.AddRange(@('small','medium'));$cmbFinalModel.SelectedIndex=0
+ $txtLiveKeywords=New-Object Windows.Forms.TextBox;$txtLiveKeywords.Text='kumusta'
+ $lblDuration=New-Object Windows.Forms.Label;$lblDuration.Text='00:00:11'
+ $master=New-JobMaster 'snap';$script:masterWav=$master;$store=New-JobStore $master
+ try{
+  $job=New-TestJob $store $script:masterWav (Get-SelectedModel $cmbFinalModel) $lblDuration.Text $txtLiveKeywords.Text
+  $exe=$WhisperExe
+  $cmbFinalModel.SelectedIndex=1;$txtLiveKeywords.Text='changed';$lblDuration.Text='09:09:09'
+  $script:masterWav=Join-Path $fixture 'next\Recording_next.wav';$WhisperExe=Join-Path $fixture 'moved\whisper-cli.exe'
+  Add-FinalPassJob $job
+  Step-JobUntil $job @('done','failed')
+  Require ($job.State -eq 'done') "state $($job.State) $($job.Error)"
+  $w=@($script:jobStarts|Where-Object{$_.File -eq $exe})
+  Require ($w.Count -eq 1) ('whisper starts: '+(($script:jobStarts|ForEach-Object{$_.File}) -join ','))
+  Require ($w[0].Args.Contains('-m '+$model.Path) -and $w[0].Args.Contains('--prompt kumusta')) ('args '+$w[0].Args)
+  $text=[IO.File]::ReadAllText($job.FinalTranscript)
+  Require ($text.Contains("Master audio  : $master") -and $text.Contains('Duration      : 00:00:11') -and $text.Contains('Model         : Small (Multilingual)')) 'header did not keep the Stop-time values'
+ }finally{$store.Dispose();$script:masterWav=Join-Path $fixture 'Recording_test.wav'}
+}
+
+Check 'closing with a running job asks and cancels on Isara' {
+ . $script:jobStubs;Reset-FinalJobs;$script:jobWhisperExitAfter=0
+ $master=New-JobMaster 'close';$store=New-JobStore $master
+ try{
+  $job=New-TestJob $store $master $model;Add-FinalPassJob $job
+  Step-JobUntil $job @('transcribing')
+  Require ($job.State -eq 'transcribing') "state $($job.State)"
+  $runner=$job.Runner;Require ($null -ne $runner) 'no runner'
+  Require (Test-Path -LiteralPath $job.TempWav) 'converted wav missing before close'
+  Reset-Prompts;$script:PromptAnswers=@{'close-jobs'='Isara'}
+  Require (Confirm-CloseWithJobs) 'Isara did not allow the close'
+  Require (-not $runner.Killed -and $job.State -eq 'transcribing') 'asking stopped the job'
+  Stop-FinalPassJobs -Closing
+  Require ($script:PromptLog -contains 'close-jobs') ('prompts '+($script:PromptLog -join ','))
+  Require ($runner.Killed) 'runner not killed'
+  Require ($job.State -eq 'cancelled') "state $($job.State)"
+  Require (-not (Test-Path -LiteralPath $job.TempWav)) 'temp wav left'
+  Require (@(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($master)) -Filter '*.ats-job.lock').Count -eq 0) 'output lock left'
+  $md=[IO.File]::ReadAllText((Join-Path (Get-JobSessionDir $master) 'transcript.md'))
+  Require ($md.Contains('Hindi natapos ang final transcript dahil isinara ang app.')) 'close note missing'
+  $st=Read-JobStatus $master
+  Require ($st.finished -eq $true -and $st.finalTranscript -eq '') "status finished=$($st.finished) final=[$($st.finalTranscript)]"
+  Require (Test-StoreDisposed $store) 'store not disposed'
+  Require (-not $script:finalPassActive) 'still active'
+ }finally{Reset-Prompts;$store.Dispose()}
+}
+
+Check 'Huwag isara keeps the app and the job' {
+ . $script:jobStubs;Reset-FinalJobs;$script:jobWhisperExitAfter=0
+ $master=New-JobMaster 'keep';$store=New-JobStore $master
+ try{
+  $job=New-TestJob $store $master $model;Add-FinalPassJob $job
+  Step-JobUntil $job @('transcribing')
+  $runner=$job.Runner
+  Reset-Prompts;$script:PromptAnswers=@{'close-jobs'='Huwag isara'}
+  Require (-not (Confirm-CloseWithJobs)) 'Huwag isara allowed the close'
+  Require ($job.State -eq 'transcribing' -and -not $runner.Killed -and $script:PromptLog.Count -eq 1) "state $($job.State)"
+  Require (-not (Test-StoreDisposed $store)) 'store disposed'
+ }finally{Reset-Prompts;Stop-FinalPassJobs;$store.Dispose()}
+}
+
+Check 'no jobs closes without asking' {
+ Reset-FinalJobs;Reset-Prompts
+ try{
+  Require (Confirm-CloseWithJobs) 'close refused with no jobs'
+  Require ($script:PromptLog.Count -eq 0) ('prompted: '+($script:PromptLog -join ','))
+ }finally{Reset-Prompts}
+}
+
+Check 'failed jobs keep the v1 messages and log' {
+ . $script:jobStubs;Reset-FinalJobs
+ $gone=[pscustomobject]@{File='ggml-gone.bin';Path=(Join-Path $WhisperDir 'ggml-gone.bin');IsEnglishOnly=$false;Rank=2;Display='Gone'}
+ $missingExe=Join-Path $fixture 'old\whisper-cli.exe'
+ $cases=@(
+  @{Name='nomodel';Model=$null;Expect='[error] No model selected for the final pass. Select or install a model.'},
+  @{Name='noexe';Model=$model;Exe=$missingExe;Expect=('[error] whisper-cli.exe not found at '+$missingExe+'. Run setup to repair the app.')},
+  @{Name='nowav';Model=$model;Missing=$true;Expect='[error] No master audio file was written.'},
+  @{Name='gone';Model=$gone;Expect='[error] Wala na ang model: ggml-gone.bin'}
+ )
+ $stores=@();$last=-1
+ try{
+  foreach($c in $cases){
+   $master=New-JobMaster $c.Name -Missing:([bool]$c.Missing);$store=New-JobStore $master;$stores+=$store
+   if($c.Name -eq 'gone'){[IO.File]::WriteAllText($gone.Path,'stub');Remove-Item -LiteralPath $gone.Path -Force}
+   $job=& {if($c.Exe){$WhisperExe=$c.Exe};New-TestJob $store $master $c.Model}
+   Add-FinalPassJob $job
+   Step-JobUntil $job @('done','failed','cancelled')
+   Require ($job.State -eq 'failed') "$($c.Name): state $($job.State)"
+   $at=$txtLiveFeed.Text.IndexOf($c.Expect)
+   Require ($at -gt $last) "$($c.Name): feed lacks [$($c.Expect)] in turn"
+   $last=$at
+   Require ($txtLiveFeed.Text.IndexOf('Diagnostic log: '+$master+'.transcription.log',$at) -gt $at) "$($c.Name): no diagnostic log line"
+   $log=$master+'.transcription.log'
+   Require (Test-Path -LiteralPath $log) "$($c.Name): no log"
+   $bytes=[IO.File]::ReadAllBytes($log)
+   Require ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) "$($c.Name): log has no BOM"
+   $lt=[IO.File]::ReadAllText($log)
+   Require ($lt.Contains("`r`n"+$c.Expect.Substring(8)+"`r`nAudio: "+$master)) "$($c.Name): log [$lt]"
+   Require (Test-StoreDisposed $store) "$($c.Name): store not disposed"
+   Require ((Read-JobStatus $master).finished -eq $true) "$($c.Name): status not finished"
+   Require ($pillLive.Caption -eq 'TRANSCRIPT FAILED') "$($c.Name): pill [$($pillLive.Caption)]"
+  }
+  Require ($script:jobStarts.Count -eq 0) ('a failed check still started: '+(($script:jobStarts|ForEach-Object{$_.File}) -join ','))
+ }finally{foreach($s in $stores){$s.Dispose()}}
+}
+
+Check 'the FormClosing order' {
+ $c=$source.Substring($source.IndexOf('$form.Add_FormClosing('))
+ $fin=$c.IndexOf('$script:finalizing');$conf=$c.IndexOf('Confirm-CloseWithJobs');$rec=$c.IndexOf("'A recording is still running.")
+ Require ($fin -gt 0 -and $conf -gt $fin -and $rec -gt $conf) "finalizing $fin, confirm $conf, recording prompt $rec"
+ Require ($c -match 'if \(-not \(Confirm-CloseWithJobs\)\) \{ \$e\.Cancel = \$true; return \}') 'Huwag isara does not cancel the close'
+ $drain=$c.IndexOf('Stop-LiveEngine -DrainMs 0');$jobs=$c.IndexOf('Stop-FinalPassJobs -Closing');$fs=$c.IndexOf('$script:liveStore.Finish($null, $null)')
+ Require ($drain -gt 0 -and $jobs -gt $drain -and $fs -gt $jobs) "drain $drain, jobs $jobs, store finish $fs"
+ $file=$source.Substring($source.IndexOf('$btnStart.Add_Click('));$file=$file.Substring(0,$file.IndexOf('$btnCancel.Add_Click('))
+ $sp=$file.IndexOf('Suspend-FinalPassJobs');$fy=$file.LastIndexOf('finally');$rs=$file.IndexOf('Resume-FinalPassJobs')
+ Require ($sp -gt 0 -and $fy -gt $sp -and $rs -gt $fy) 'File tab does not hold final pass launches for its run'
+ Require ($source -match 'modelRefreshPending -and [^\r\n]*-not \$script:finalPassActive') 'model refresh does not wait for final pass jobs'
 }
 $form.Dispose()
 Check 'language selector offers Taglish, Tagalog, English, Auto with Taglish default' {
@@ -549,7 +790,6 @@ $liveSuffix=' (inirerekomenda para sa live)';$slowSuffix=' (mabagal para sa live
 function New-ModelCombos{
  $script:t3Live=New-Object Windows.Forms.ComboBox;$script:t3Final=New-Object Windows.Forms.ComboBox;$script:t3File=New-Object Windows.Forms.ComboBox
 }
-function Reset-Prompts{$script:PromptLog=New-Object Collections.ArrayList;$script:PromptAnswers=@{}}
 
 Check 'live server thread cap follows the setting' {
  Require ((Get-LiveServerThreads 9 0) -eq 9) ('9 0 -> '+(Get-LiveServerThreads 9 0))

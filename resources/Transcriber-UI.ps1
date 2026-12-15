@@ -4868,6 +4868,13 @@ $script:fileBusy       = $false
 $script:recordingSessionActive = $false
 $script:finalizing = $false
 $script:childProcs     = New-Object System.Collections.ArrayList
+# Final pass jobs (spec 5.7): one per stopped recording, oldest first; $finalPassTimer runs them.
+$script:finalJobs         = New-Object System.Collections.ArrayList
+$script:finalPassActive   = $false   # a job is not yet done, failed or cancelled
+$script:currentJobId      = 0        # the job the feed and the pill follow (the newest Stop)
+$script:finalJobSeq       = 0
+$script:finalPassHold     = $false   # set while a File tab run (Task 10: a recording) holds launches
+$script:finalPassStepping = $false
 $script:pulse          = 0.0
 
 # Live engine (resident whisper-server + C# LiveTranscriber). Only the UI thread
@@ -6940,6 +6947,39 @@ function Close-OutputJob($Job) {
 # Measured: highpass alone beat both the raw capture and a loudnorm chain.
 # loudnorm lifts the noise floor during silence and makes Whisper hallucinate,
 # so gain is applied only when the source is genuinely quiet, as a flat boost.
+# The argument builders and the gain rule are shared by Convert-ForWhisper (File
+# tab, pumped) and the final pass jobs (polled).
+function Get-ConvertArgs {
+    param([string]$InputPath, [string]$OutputPath)
+    return (@(
+        '-hide_banner', '-nostdin', '-y', '-protocol_whitelist', 'file,pipe',
+        '-i', (ConvertTo-CmdArg $InputPath),
+        '-vn', '-af', 'highpass=f=80,volumedetect',
+        '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le',
+        (ConvertTo-CmdArg $OutputPath)
+    ) -join ' ')
+}
+
+function Get-GainArgs {
+    param([string]$InputPath, [string]$OutputPath, [double]$Db)
+    return (@(
+        '-hide_banner', '-nostdin', '-y', '-protocol_whitelist', 'file,pipe', '-i', (ConvertTo-CmdArg $InputPath),
+        '-af', "volume=$($Db)dB", '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le',
+        (ConvertTo-CmdArg $OutputPath)
+    ) -join ' ')
+}
+
+# The boost for a quiet source, from the conversion's volumedetect output: a peak
+# below -12 dB is lifted to about -3 dB, at most +20 dB. 0 means no boost.
+function Get-GainDb {
+    param([string]$Stderr)
+    if ($Stderr -match 'max_volume:\s*(-?\d+(\.\d+)?)\s*dB') {
+        $maxVol = [double]$matches[1]
+        if ($maxVol -lt -12.0) { return [Math]::Min(20.0, [Math]::Round(-3.0 - $maxVol, 1)) }
+    }
+    return 0.0
+}
+
 function Convert-ForWhisper {
     param([string]$InputPath, [string]$OutputPath, $StatusBox)
     $result = [pscustomobject]@{ Ok = $false; DurationSeconds = 0; Log = '' }
@@ -6956,13 +6996,7 @@ function Convert-ForWhisper {
         return $result
     }
 
-    $args = @(
-        '-hide_banner', '-nostdin', '-y', '-protocol_whitelist', 'file,pipe',
-        '-i', (ConvertTo-CmdArg $InputPath),
-        '-vn', '-af', 'highpass=f=80,volumedetect',
-        '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le',
-        (ConvertTo-CmdArg $OutputPath)
-    ) -join ' '
+    $args = Get-ConvertArgs -InputPath $InputPath -OutputPath $OutputPath
 
     $sb = New-Object System.Text.StringBuilder
     $runner = Start-Child -FilePath $script:FfmpegPath -Arguments $args -Redirect
@@ -6981,22 +7015,16 @@ function Convert-ForWhisper {
     if (-not (Test-Path -LiteralPath $OutputPath)) { return $result }
 
     # Flat make-up gain only for quiet sources.
-    if ($log -match 'max_volume:\s*(-?\d+(\.\d+)?)\s*dB') {
-        $maxVol = [double]$matches[1]
-        if ($maxVol -lt -12.0) {
-            $gain = [Math]::Min(20.0, [Math]::Round(-3.0 - $maxVol, 1))
-            Add-Line $StatusBox ("   quiet source ({0} dB peak) - applying +{1} dB" -f $maxVol, $gain)
-            $tmp = $OutputPath + '.gain.wav'
-            $ga = @(
-                '-hide_banner', '-nostdin', '-y', '-protocol_whitelist', 'file,pipe', '-i', (ConvertTo-CmdArg $OutputPath),
-                '-af', "volume=$($gain)dB", '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le',
-                (ConvertTo-CmdArg $tmp)
-            ) -join ' '
-            $gp = Start-Child -FilePath $script:FfmpegPath -Arguments $ga -Redirect
-            $null = Wait-ForProcess -Runner $gp -Cancellable
-            if (Test-Path -LiteralPath $tmp) {
-                Move-Item -LiteralPath $tmp -Destination $OutputPath -Force
-            }
+    $gain = Get-GainDb -Stderr $log
+    if ($gain -gt 0) {
+        $maxVol = if ($log -match 'max_volume:\s*(-?\d+(\.\d+)?)\s*dB') { [double]$matches[1] } else { 0 }
+        Add-Line $StatusBox ("   quiet source ({0} dB peak) - applying +{1} dB" -f $maxVol, $gain)
+        $tmp = $OutputPath + '.gain.wav'
+        $ga = Get-GainArgs -InputPath $OutputPath -OutputPath $tmp -Db $gain
+        $gp = Start-Child -FilePath $script:FfmpegPath -Arguments $ga -Redirect
+        $null = Wait-ForProcess -Runner $gp -Cancellable
+        if (Test-Path -LiteralPath $tmp) {
+            Move-Item -LiteralPath $tmp -Destination $OutputPath -Force
         }
     }
     $result.Ok = $true
@@ -7144,7 +7172,7 @@ $modelManagerTimer.Add_Tick({
         $script:modelManagerProcess.Dispose(); $script:modelManagerProcess = $null
         $btnManageModels.Enabled = $true; $script:modelRefreshPending = $true
     }
-    if ($script:modelRefreshPending -and -not $script:fileBusy -and -not $script:uiBusy -and -not $script:recordingSessionActive -and -not $script:finalizing) {
+    if ($script:modelRefreshPending -and -not $script:fileBusy -and -not $script:uiBusy -and -not $script:recordingSessionActive -and -not $script:finalizing -and -not $script:finalPassActive) {
         Refresh-InstalledModels; $script:modelRefreshPending = $false
         Add-Line $txtStatus 'Model list refreshed. Newly downloaded models are available.'
     }
@@ -7301,6 +7329,12 @@ $snapJobTimer.Add_Tick({ try { if (-not (Receive-SnapFallback)) { $snapJobTimer.
 $screenTimer = New-Object System.Windows.Forms.Timer
 $screenTimer.Interval = 250
 $screenTimer.Add_Tick({ try { Step-ScreenJobs } catch { } })
+# Final pass jobs (spec 5.7). Like $screenTimer it is not gated on uiBusy: a tick
+# only polls and launches, and launching already waits while a recording, its
+# Stop or a File tab run is under way. Add-FinalPassJob starts it; it stops itself.
+$finalPassTimer = New-Object System.Windows.Forms.Timer
+$finalPassTimer.Interval = 250
+$finalPassTimer.Add_Tick({ try { Step-FinalPassJobs } catch { } })
 
 # ==============================================================================
 #  COPY FOR AI / COPY AUDIO / CTRL+ALT+C
@@ -7352,6 +7386,285 @@ $script:hotkeyWindow = $null
 $hotkeyTimer = New-Object System.Windows.Forms.Timer
 $hotkeyTimer.Interval = 150
 $hotkeyTimer.Add_Tick({ try { Invoke-HotkeyTick } catch { } })
+
+# ==============================================================================
+#  FINAL PASS JOBS
+# ==============================================================================
+# Spec 5.7: Stop never waits for the final pass. Each stopped recording becomes a
+# job that carries its own copy of everything v1 read from globals (master WAV,
+# store, model, language, vocabulary, duration, start time, whisper-cli, ffmpeg,
+# threads, the formatter). $finalPassTimer runs the queue head one step per tick:
+# it polls the child and launches the next step, and never waits. Steps are v1's:
+# ffmpeg conversion, a gain pass for a quiet source, whisper-cli, formatting.
+
+# A new job, queued. Reads $WhisperExe and Format-Transcript through the caller's
+# scope, so it must be called from the Stop part (the smoke harness overrides both).
+function New-FinalPassJob {
+    param($Store, [string]$MasterWav, [string]$SessionDir, $Model, [string]$Language, [string]$LiveLabel,
+          [string]$Vocabulary, [string]$Duration, [datetime]$StartLocal, [string]$Note, [double]$CloudSeconds = 0)
+    $script:finalJobSeq = [int]$script:finalJobSeq + 1
+    $id = [int]$script:finalJobSeq
+    $screen = $null
+    foreach ($sj in @($script:screenJobs)) { if ($null -ne $sj -and [string]$sj.Wav -eq $MasterWav) { $screen = $sj } }
+    return @{
+        Id = $id; Store = $Store; MasterWav = $MasterWav; SessionDir = $SessionDir; Model = $Model
+        Language = $Language; LiveLabel = $LiveLabel; Vocabulary = $Vocabulary; Duration = $Duration
+        StartLocal = $StartLocal; Note = $Note; CloudSeconds = $CloudSeconds
+        WhisperExe = $WhisperExe; FfmpegPath = $script:FfmpegPath; Threads = $script:Threads
+        Formatter = ${function:Format-Transcript}
+        TempWav = Join-Path $script:tempDir ('ats_final_' + $PID + '_' + $id + '.wav')
+        ScreenJob = $screen
+        State = 'queued'; Paused = $false; Progress = 0; Runner = $null; OutputJob = $null
+        FinalTranscript = $null; Error = $null; Cancel = $false
+        Audio = $MasterWav; Lang = ''; Log = (New-Object System.Text.StringBuilder)
+        ErrTail = (New-Object System.Text.StringBuilder); StoreClosed = $false
+    }
+}
+
+function Add-FinalPassJob {
+    param($Job)
+    [void]$script:finalJobs.Add($Job)
+    $script:currentJobId = $Job.Id
+    $script:finalPassActive = $true
+    if ($null -ne $finalPassTimer) { $finalPassTimer.Start() }
+}
+
+function Get-ActiveFinalPassJobs {
+    foreach ($j in @($script:finalJobs)) {
+        if ($null -ne $j -and @('done', 'failed', 'cancelled') -notcontains $j.State) { $j }
+    }
+}
+
+# The feed and the pill follow only the newest Stop's job, and never while recording.
+function Test-FinalPassShown {
+    param($Job)
+    return [bool]($Job.Id -eq $script:currentJobId -and -not $script:recordingSessionActive)
+}
+
+function Start-FinalPassRunner {
+    param($Job, [string]$FilePath, [string]$Arguments, [string]$State)
+    $Job.Log = New-Object System.Text.StringBuilder
+    $Job.ErrTail = New-Object System.Text.StringBuilder
+    $Job.Runner = Start-Child -FilePath $FilePath -Arguments $Arguments -Redirect
+    $Job.State = $State
+}
+
+function Start-FinalPassWhisper {
+    param($Job)
+    $Job.OutputJob = New-OutputJob -Directory ([IO.Path]::GetDirectoryName($Job.MasterWav)) -BaseName ([IO.Path]::GetFileNameWithoutExtension($Job.MasterWav))
+    $requested = if ([string]::IsNullOrWhiteSpace($Job.Language)) { 'auto' } else { $Job.Language }
+    $Job.Lang = Resolve-Language -Model $Job.Model -Requested $requested
+    $wargs = Build-WhisperArgs -ModelPath $Job.Model.Path -AudioPath $Job.Audio -OutBase $Job.OutputJob.OutBase `
+                               -Lang $Job.Lang -Prompt $Job.Vocabulary -Threads $Job.Threads -ShowProgress
+    Start-FinalPassRunner $Job $Job.WhisperExe $wargs 'transcribing'
+}
+
+# One poll of the job's child, without waiting: drains its output (whisper-cli's
+# "progress = N" moves the pill) and returns $true once it has exited. A non-zero
+# exit throws with the stderr tail, as Wait-ForProcess did in v1.
+function Receive-FinalPassRunner {
+    param($Job)
+    $runner = $Job.Runner
+    $exited = [bool]$runner.HasExited
+    $out = [string]$runner.DrainOutput()
+    $err = [string]$runner.DrainError()
+    if ($out) { [void]$Job.Log.Append($out) }
+    if ($err) {
+        [void]$Job.Log.Append($err)
+        [void]$Job.ErrTail.Append($err)
+        if ($Job.ErrTail.Length -gt 32768) { [void]$Job.ErrTail.Remove(0, $Job.ErrTail.Length - 32768) }
+        $m = [regex]::Matches($err, 'progress\s*=\s*(\d+)')
+        if ($Job.State -eq 'transcribing' -and $m.Count -gt 0) {
+            $Job.Progress = [int]$m[$m.Count - 1].Groups[1].Value
+            if (Test-FinalPassShown $Job) { Set-Pill $pillLive ('FINALIZING ' + $Job.Progress + '%') 'busy' }
+        }
+    }
+    if ($Job.Log.Length -gt 1048576) { [void]$Job.Log.Remove(0, $Job.Log.Length - 1048576) }
+    if (-not $exited) { return $false }
+    $code = [int]$runner.ExitCode
+    $Job.Runner = $null
+    Clear-FinishedChildren
+    if ($code -ne 0) { throw ('Child process failed (exit {0}). {1}' -f $code, $Job.ErrTail.ToString()) }
+    return $true
+}
+
+# Releases what an ended job holds: its child (killed if it still runs; a suspended
+# child can be killed), the output reservation and the temp WAVs. The store is
+# left to the caller, which finishes it first.
+function Close-FinalPassJob {
+    param($Job)
+    if ($null -ne $Job.Runner) { try { $Job.Runner.Kill(); $Job.Runner.WaitForExit(2000) } catch { } }
+    try { Close-OutputJob $Job.OutputJob } catch { }
+    $Job.OutputJob = $null
+    foreach ($p in @($Job.TempWav, ($Job.TempWav + '.gain.wav'))) {
+        try { if ($p -and [IO.File]::Exists($p)) { [IO.File]::Delete($p) } } catch { }
+    }
+    Clear-FinishedChildren
+}
+
+function Close-FinalPassStore {
+    param($Job)
+    if ($null -eq $Job.Store -or $Job.StoreClosed) { return }
+    try { $Job.Store.Dispose() } catch { }
+    $Job.StoreClosed = $true
+}
+
+# v1's failure path: the error and the diagnostic log beside the master WAV.
+function Set-FinalPassFailed {
+    param($Job, [string]$Message)
+    $Job.Error = $Message
+    $shown = Test-FinalPassShown $Job
+    if ($shown) { Add-Line $txtLiveFeed "[error] $Message" }
+    $log = $Job.MasterWav + '.transcription.log'
+    try {
+        [IO.File]::WriteAllText($log, ((Get-Date -Format s) + "`r`n" + $Message + "`r`nAudio: " + $Job.MasterWav), (New-Object Text.UTF8Encoding($true)))
+        if ($shown) { Add-Line $txtLiveFeed "Diagnostic log: $log" }
+    } catch { }
+    Close-FinalPassJob $Job
+    if ($null -ne $Job.Store -and -not $Job.StoreClosed) { try { $Job.Store.Finish($null, $null) } catch { } }
+    Close-FinalPassStore $Job
+    $Job.State = 'failed'
+    if ($shown) {
+        Set-Pill $pillLive 'TRANSCRIPT FAILED' 'error'
+        if ($null -ne $lblStreamInfo) { $lblStreamInfo.Text = 'Audio kept. ' + $Message }
+    }
+}
+
+# $finalPassTimer tick. Only the queue head runs, and nothing new starts while a
+# recording or its Stop runs, or while launches are held (File tab, Task 10).
+function Step-FinalPassJobs {
+    if ($script:finalPassStepping) { return }
+    $script:finalPassStepping = $true
+    try {
+        $active = @(Get-ActiveFinalPassJobs)
+        if ($active.Count -eq 0) {
+            if ($null -ne $finalPassTimer) { $finalPassTimer.Stop() }
+            return
+        }
+        $job = $active[0]
+        $hold = [bool]($script:recordingSessionActive -or $script:finalizing -or $script:finalPassHold)
+        try {
+            if ($job.Cancel) {
+                Close-FinalPassJob $job
+                if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $null) } catch { } }
+                Close-FinalPassStore $job
+                $job.State = 'cancelled'
+                if (Test-FinalPassShown $job) { Set-Pill $pillLive 'CANCELLED' 'error' }
+                return
+            }
+            if ($null -ne $job.Runner -and -not (Receive-FinalPassRunner $job)) { return }
+            if ($hold) { return }
+            $shown = Test-FinalPassShown $job
+            switch ($job.State) {
+                'queued' {
+                    # v1's checks and messages (the Recording smoke cases match them).
+                    if ([string]::IsNullOrEmpty($job.MasterWav) -or -not [IO.File]::Exists($job.MasterWav)) { throw 'No master audio file was written.' }
+                    if ($null -eq $job.Model) { throw 'No model selected for the final pass. Select or install a model.' }
+                    if (-not (Test-Path -LiteralPath $job.WhisperExe)) { throw "whisper-cli.exe not found at $($job.WhisperExe). Run setup to repair the app." }
+                    if (-not (Test-Path -LiteralPath $job.Model.Path)) { throw "Wala na ang model: $($job.Model.File)" }
+                    if ($shown) {
+                        $sizeMb = [Math]::Round((Get-Item -LiteralPath $job.MasterWav).Length / 1MB, 2)
+                        Add-Line $txtLiveFeed "Master audio saved ($sizeMb MB): $($job.MasterWav)"
+                        Add-Line $txtLiveFeed "Running final pass with $($job.Model.Display)."
+                        Set-Pill $pillLive 'FINALIZING' 'busy'
+                    }
+                    if ($job.FfmpegPath) {
+                        Start-FinalPassRunner $job $job.FfmpegPath (Get-ConvertArgs -InputPath $job.MasterWav -OutputPath $job.TempWav) 'converting'
+                    } else { Start-FinalPassWhisper $job }
+                }
+                'converting' {
+                    # The conversion exited 0. As v1: a missing output falls back to the master.
+                    $gain = 0
+                    if ([IO.File]::Exists($job.TempWav)) {
+                        $job.Audio = $job.TempWav
+                        $gain = Get-GainDb -Stderr $job.Log.ToString()
+                    }
+                    if ($gain -gt 0) {
+                        if ($shown) { Add-Line $txtLiveFeed ("   quiet source - applying +{0} dB" -f $gain) }
+                        Start-FinalPassRunner $job $job.FfmpegPath (Get-GainArgs -InputPath $job.TempWav -OutputPath ($job.TempWav + '.gain.wav') -Db $gain) 'gain'
+                    } else { Start-FinalPassWhisper $job }
+                }
+                'gain' {
+                    $gained = $job.TempWav + '.gain.wav'
+                    if ([IO.File]::Exists($gained)) { Move-Item -LiteralPath $gained -Destination $job.TempWav -Force }
+                    Start-FinalPassWhisper $job
+                }
+                'transcribing' {
+                    # whisper-cli exited 0; formatting runs on the next tick.
+                    $job.State = 'formatting'
+                }
+                'formatting' {
+                    $jsonPath = $job.OutputJob.OutBase + '.json'
+                    if (-not (Test-Path -LiteralPath $jsonPath)) { throw 'Whisper did not produce a JSON result.' }
+                    $vocab = @()
+                    if (-not [string]::IsNullOrWhiteSpace($job.Vocabulary)) {
+                        $vocab = @($job.Vocabulary -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                    }
+                    # "Recorded" is the session's start, not the time the job ran.
+                    $header = @(
+                        ('=' * 78), 'LIVE SESSION TRANSCRIPT', ('=' * 78),
+                        "Master audio  : $($job.MasterWav)",
+                        "Recorded      : $($job.StartLocal.ToString('MMMM d, yyyy  h:mm tt'))",
+                        "Duration      : $($job.Duration)",
+                        "Model         : $($job.Model.Display)",
+                        "Language      : $($job.Lang)"
+                    )
+                    $res = & $job.Formatter -JsonPath $jsonPath -Vocabulary $vocab -Header $header
+                    if ($job.LiveLabel) {
+                        $shownLang = if ($res.Language) { $res.Language } else { $job.Lang }
+                        $res.Header = @($res.Header | ForEach-Object { if ($_ -like 'Language      :*') { "Language      : $shownLang (live: $($job.LiveLabel))" } else { $_ } })
+                    }
+                    $txtPath = $job.OutputJob.OutBase + '_Transcript.txt'
+                    Save-Transcript -Result $res -Path $txtPath
+                    $job.FinalTranscript = $txtPath
+                    if ($shown) {
+                        Add-Line $txtLiveFeed ''
+                        Add-Line $txtLiveFeed "Transcript saved: $txtPath"
+                        Add-Line $txtLiveFeed ("   {0} segments, average confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
+                    }
+                    if ($null -ne $job.Store) { try { $job.Store.Finish($job.FinalTranscript, $null) } catch { } }
+                    $job.State = 'done'
+                    Close-FinalPassJob $job
+                    Close-FinalPassStore $job
+                    if ($shown) { Set-Pill $pillLive 'COMPLETE' 'ok' }
+                }
+            }
+        } catch {
+            Set-FinalPassFailed $job $_.Exception.Message
+        }
+    } finally {
+        $script:finalPassActive = (@(Get-ActiveFinalPassJobs).Count -gt 0)
+        $script:finalPassStepping = $false
+    }
+}
+
+# Asks before closing over unfinished jobs; stops nothing itself.
+function Confirm-CloseWithJobs {
+    $n = @(Get-ActiveFinalPassJobs).Count
+    if ($n -eq 0) { return $true }
+    $text = 'May final transcript pang ginagawa ({0}). Isara pa rin? Ang audio at live notes ay naka-save na; ang final transcript ay hindi matatapos.' -f $n
+    return ((Show-AppPrompt -Id 'close-jobs' -Text $text -Buttons @('Isara', 'Huwag isara')) -eq 'Isara')
+}
+
+# Cancels every unfinished job: kills its child, frees its files, and finishes its
+# store with a note, so status.json and MCP say there is no final transcript.
+function Stop-FinalPassJobs {
+    param([switch]$Closing)
+    $note = if ($Closing) { 'Hindi natapos ang final transcript dahil isinara ang app.' } else { $null }
+    foreach ($job in @(Get-ActiveFinalPassJobs)) {
+        $job.Cancel = $true
+        Close-FinalPassJob $job
+        if ($null -ne $job.Store -and -not $job.StoreClosed) { try { $job.Store.Finish($null, $note) } catch { } }
+        Close-FinalPassStore $job
+        $job.State = 'cancelled'
+    }
+    Clear-FinishedChildren
+    $script:finalPassActive = $false
+}
+
+# Launch hold for a File tab run. Task 10 adds the real suspend and resume.
+function Suspend-FinalPassJobs { $script:finalPassHold = $true }
+function Resume-FinalPassJobs { $script:finalPassHold = $false }
 
 # ==============================================================================
 #  RECORD BUTTON
@@ -7512,6 +7825,7 @@ $btnRecord.Add_Click({
     Clear-FinishedChildren
 
     # Whatever the drain did not reach is covered by the final pass; say so in transcript.md.
+    $note = ''
     if ($null -ne $script:liveStore -and -not $liveDrained) {
         try {
             $note = Get-LiveEndNote $script:liveStore
@@ -7522,106 +7836,35 @@ $btnRecord.Add_Click({
 
     try { [AudioEngine.CoreAudio]::StopRecording() } catch { }
 
-    $ok = $false
-    $finalTranscriptPath = $null
-    $finalJob = $null
-    $prepared = $null
-    $preparedTemp = $null
-    $failureMessage = 'The final transcription did not finish.'
-    $diagnosticLog = $script:masterWav + '.transcription.log'
-    try {
-        if($script:cancelRequested){throw 'Cancelled by user.'}
-        if (Test-Path -LiteralPath $script:masterWav) {
-            $sizeMb = [Math]::Round((Get-Item -LiteralPath $script:masterWav).Length / 1MB, 2)
-            Add-Line $txtLiveFeed "Master audio saved ($sizeMb MB): $script:masterWav"
-
-            $model = Get-SelectedModel $cmbFinalModel
-            if ($null -eq $model) { throw 'No model selected for the final pass. Select or install a model.' }
-            elseif (-not (Test-Path -LiteralPath $WhisperExe)) { throw "whisper-cli.exe not found at $WhisperExe. Run setup to repair the app." }
-            else {
-                Add-Line $txtLiveFeed "Running final pass with $($model.Display)."
-                [System.Windows.Forms.Application]::DoEvents()
-
-                $prepared = $script:masterWav
-                if ($script:FfmpegPath) {
-                    $tmpWav = Join-Path $script:tempDir ('ats_final_' + $PID + '.wav')
-                    $preparedTemp = $tmpWav
-                    $conv = Convert-ForWhisper -InputPath $script:masterWav -OutputPath $tmpWav -StatusBox $txtLiveFeed
-                    if ($conv.Ok) { $prepared = $tmpWav }
-                }
-
-                if($script:cancelRequested){throw 'Cancelled by user.'}
-                $finalJob = New-OutputJob -Directory ([IO.Path]::GetDirectoryName($script:masterWav)) -BaseName ([IO.Path]::GetFileNameWithoutExtension($script:masterWav))
-                $outBase = $finalJob.OutBase
-                $lang = Get-FinalPassLanguage -Model $model -Locked $finalLocked -Selected (Get-LangCode $cmbLang)
-                $args = Build-WhisperArgs -ModelPath $model.Path -AudioPath $prepared -OutBase $outBase `
-                                          -Lang $lang -Prompt $txtLiveKeywords.Text -Threads $script:Threads -ShowProgress
-
-                $runner = Start-Child -FilePath $WhisperExe -Arguments $args -Redirect
-                $finished = Wait-ForProcess -Runner $runner -Cancellable -OnOutput {
-                    param($o, $e)
-                    if ($e -and $e -match 'progress\s*=\s*(\d+)') {
-                        Set-Pill $pillLive "FINALIZING $($matches[1])%" 'busy'
-                    }
-                }
-                if (-not $finished) { throw 'Cancelled by user.' }
-
-                $jsonPath = $outBase + '.json'
-                if (Test-Path -LiteralPath $jsonPath) {
-                    $vocab = @()
-                    if (-not [string]::IsNullOrWhiteSpace($txtLiveKeywords.Text)) {
-                        $vocab = @($txtLiveKeywords.Text -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-                    }
-                    $header = @(
-                        ('=' * 78), 'LIVE SESSION TRANSCRIPT', ('=' * 78),
-                        "Master audio  : $script:masterWav",
-                        "Recorded      : $(Get-Date -Format 'MMMM d, yyyy  h:mm tt')",
-                        "Duration      : $($lblDuration.Text)",
-                        "Model         : $($model.Display)",
-                        "Language      : $lang"
-                    )
-                    $res = Format-Transcript -JsonPath $jsonPath -Vocabulary $vocab -Header $header
-                    if ($liveLabel) {
-                        $shown = if ($res.Language) { $res.Language } else { $lang }
-                        $res.Header = @($res.Header | ForEach-Object { if ($_ -like 'Language      :*') { "Language      : $shown (live: $liveLabel)" } else { $_ } })
-                    }
-                    $txtPath = $outBase + '_Transcript.txt'
-                    Save-Transcript -Result $res -Path $txtPath
-                    $finalTranscriptPath = $txtPath
-                    Add-Line $txtLiveFeed ''
-                    Add-Line $txtLiveFeed "Transcript saved: $txtPath"
-                    Add-Line $txtLiveFeed ("   {0} segments, average confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
-                    $ok = $true
-                } else {
-                    throw 'Whisper did not produce a JSON result.'
-                }
-                if ($prepared -ne $script:masterWav) { Remove-Item -LiteralPath $prepared -Force -ErrorAction SilentlyContinue }
-            }
-        } else {
-            throw 'No master audio file was written.'
-        }
-    } catch {
-        $failureMessage=$_.Exception.Message
+    if ($script:cancelRequested) {
+        # The app is closing (FormClosing deferred it during this Stop): no final pass, as in v1.
+        $failureMessage = 'Cancelled by user.'
+        $diagnosticLog = $script:masterWav + '.transcription.log'
         Add-Line $txtLiveFeed "[error] $failureMessage"
         try { [IO.File]::WriteAllText($diagnosticLog, ((Get-Date -Format s)+"`r`n"+$failureMessage+"`r`nAudio: "+$script:masterWav), (New-Object Text.UTF8Encoding($true))); Add-Line $txtLiveFeed "Diagnostic log: $diagnosticLog" } catch { }
-    } finally {
-        Close-OutputJob $finalJob; Clear-FinishedChildren
-        if($prepared -and $prepared -ne $script:masterWav){Remove-Item -LiteralPath $prepared -Force -ErrorAction SilentlyContinue;Remove-Item -LiteralPath ($prepared+'.gain.wav') -Force -ErrorAction SilentlyContinue}
-        if($preparedTemp){Remove-Item -LiteralPath $preparedTemp -Force -ErrorAction SilentlyContinue;Remove-Item -LiteralPath ($preparedTemp+'.gain.wav') -Force -ErrorAction SilentlyContinue}
-    }
-
-    # The live session is over: transcript.md points at the final transcript and
-    # current-session.json says finished (also when the final pass failed).
-    $feedTimer.Stop()
-    if ($null -ne $script:liveStore) {
-        try { Update-LiveFeed -Force } catch { }   # delay 0, not recording: Finish writes this status
-        try { $script:liveStore.Finish($finalTranscriptPath, $null) } catch { }
+        $feedTimer.Stop()
+        if ($null -ne $script:liveStore) {
+            try { Update-LiveFeed -Force } catch { }
+            try { $script:liveStore.Finish($null, $(if ($note) { $null } else { Get-LiveEndNote $script:liveStore })) } catch { }
+            try { Update-LiveFeed -Force } catch { }
+            try { $script:liveStore.Dispose() } catch { }
+        }
+        Set-Pill $pillLive 'CANCELLED' 'error'
+        $lblStreamInfo.Text = 'Audio kept. ' + $failureMessage
+    } else {
+        # Spec 5.7: the final pass is a background job with its own copy of what it
+        # needs, read now; $finalPassTimer runs it, so Record is usable once this returns.
+        $finalModel = Get-SelectedModel $cmbFinalModel
+        $startLocal = $script:liveStart
+        if ($null -ne $script:liveStore) { try { $startLocal = $script:liveStore.Info.StartLocal } catch { } }
+        $job = New-FinalPassJob -Store $script:liveStore -MasterWav $script:masterWav -SessionDir $script:liveSessionDir -Model $finalModel `
+                                -Language (Get-FinalPassLanguage -Model $finalModel -Locked $finalLocked -Selected (Get-LangCode $cmbLang)) `
+                                -LiveLabel $liveLabel -Vocabulary $txtLiveKeywords.Text -Duration $lblDuration.Text -StartLocal $startLocal -Note $note
+        Add-FinalPassJob $job
         try { Update-LiveFeed -Force } catch { }
-        try { $script:liveStore.Dispose() } catch { }
+        $feedTimer.Stop()
     }
 
-    Set-Pill $pillLive $(if ($ok) { 'COMPLETE' } elseif($script:cancelRequested){'CANCELLED'} else { 'TRANSCRIPT FAILED' }) $(if ($ok) { 'ok' } else { 'error' })
-    if(-not $ok){$lblStreamInfo.Text='Audio kept. '+$failureMessage}
     $btnRecord.Text = 'Start Recording'
     $btnRecord.Kind = 'Danger'
     $btnRecord.Enabled = $true
@@ -7653,6 +7896,8 @@ $btnStart.Add_Click({
 
     $script:fileBusy = $true
     $script:cancelRequested = $false
+    # A queued final pass waits for this run (Task 10 also suspends one that is running).
+    Suspend-FinalPassJobs
     $btnStart.Enabled = $false; $btnCancel.Enabled = $true; $btnTabLive.Enabled = $false
     $txtStatus.Clear()
     Set-Pill $pillFile 'PREPARING' 'busy'
@@ -7761,6 +8006,7 @@ $btnStart.Add_Click({
             Add-Line $txtStatus "[error] $($_.Exception.Message)"
         }
     } finally {
+        try { Resume-FinalPassJobs } catch { }
         Close-OutputJob $outputJob
         Clear-FinishedChildren
         Remove-Item -LiteralPath $tempWav -Force -ErrorAction SilentlyContinue
@@ -7898,6 +8144,8 @@ $form.Add_Shown({
 $form.Add_FormClosing({
     param($s, $e)
     if ($script:fileBusy -or $script:uiBusy -or $script:finalizing) { $script:cancelRequested = $true; $script:closeAfterCancel = $true; $e.Cancel = $true; return }
+    # Spec 5.7: unfinished final passes are asked about first; nothing stops until every prompt said yes.
+    if (-not (Confirm-CloseWithJobs)) { $e.Cancel = $true; return }
     if ($script:recordingSessionActive -or [AudioEngine.CoreAudio]::IsRecording) {
         $r = [System.Windows.Forms.MessageBox]::Show(
             'A recording is still running. Stop it and close?', 'Recording in progress', 'YesNo', 'Warning')
@@ -7906,7 +8154,7 @@ $form.Add_FormClosing({
         catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[warning] ' + $_.Exception.Message); return }
     }
     if ($script:fileBusy) { $script:cancelRequested = $true }
-    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop(); Stop-Snapshots; $snapJobTimer.Stop() } catch { }
+    try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop(); $finalPassTimer.Stop(); Stop-Snapshots; $snapJobTimer.Stop() } catch { }
     try { if ($null -ne $script:hotkeyWindow) { $script:hotkeyWindow.Dispose(); $script:hotkeyWindow = $null } } catch { }
     if ($null -ne $script:modelManagerProcess) { $script:modelManagerProcess.Dispose() }
     try { [AudioEngine.CoreAudio]::StopMonitor() } catch { }
@@ -7916,6 +8164,10 @@ $form.Add_FormClosing({
     # Never leave whisper-server.exe running after the app closes. No drain: the
     # user chose to close, and the master WAV already holds the whole recording.
     try { $null = Stop-LiveEngine -DrainMs 0 } catch { }
+    # Unfinished final passes end here: child killed (also a suspended one), store
+    # finished with the close note. A job's store can be $script:liveStore, so this
+    # runs first and the block below then finds it finished.
+    try { Stop-FinalPassJobs -Closing } catch { }
     try {
         if ($null -ne $script:liveStore) {
             if (-not $script:liveStore.Info.Finished) { $script:liveStore.Finish($null, $null) }
