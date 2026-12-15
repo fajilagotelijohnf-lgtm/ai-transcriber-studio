@@ -128,6 +128,13 @@ Check 'segmenter: long speech is force-cut at the quietest frame' {
  if([Math]::Abs($c[0].ToSample-224000) -gt 480){throw "to $($c[0].ToSample)"}
  $st=@($ev|?{$_.Kind -eq 'Start'});if($st.Count -lt 2 -or $st[1].FromSample -ne $c[0].ToSample){throw 'next start mismatch'}
 }
+Check 'segmenter force-cuts at 8 s' {
+ $a=[SegAudio]::Tone(12,0.3);[SegAudio]::Dip($a,6.97,7.03,0.02)
+ $ev=Feed-All (New-Object AudioEngine.UtteranceSegmenter(600,8000)) $a 0 1;$c=@($ev|?{$_.Kind -eq 'Commit'})
+ if($c.Count -lt 1){throw 'no commit'}
+ if(-not $c[0].Forced){throw 'not forced'}
+ if([Math]::Abs($c[0].ToSample-112000) -gt 480){throw "to $($c[0].ToSample)"}
+}
 Check 'segmenter: commits never overlap and cover all speech' {
  $parts=@();for($i=0;$i -lt 10;$i++){$parts+=,[SegAudio]::Tone(1.5,0.3);$parts+=,[SegAudio]::Silence(0.8)}
  $a=[SegAudio]::Concat([int16[][]]$parts);$s=New-Seg
@@ -337,6 +344,11 @@ Check 'json escaping' {
  $j=[AudioEngine.LiveFormat]::Json("a`"b\c`n`r`t"+[char]1+[char]0x00f1)
  if($j -ne ('"a\"b\\c\n\r\t\u0001'+[char]0x00f1+'"')){throw $j}
 }
+Check 'stable prefix is word aligned' {
+ $cases=@(@('','hello',''),@($null,'x',''),@('a b c','a b c','a b c'),@('ang bud','ang budget','ang '),
+  @('ang budget natin','ang budget natin ay','ang budget natin'),@('ang budget natin ay','ang budget natin','ang budget natin'))
+ foreach($k in $cases){$got=[AudioEngine.LiveFormat]::StablePrefix($k[0],$k[1]);if($got -cne $k[2]){throw "StablePrefix('$($k[0])','$($k[1])') = '$got', want '$($k[2])'"}}
+}
 function New-Store($name){
  $d=Join-Path $fixture $name;$ptr=Join-Path $fixture "$name-pointer\current-session.json"
  $s=New-Object AudioEngine.LiveStore($d,(New-LiveInfo),$ptr);,@($s,$d,$ptr)
@@ -519,7 +531,7 @@ namespace LiveFakes
     }
     public sealed class FakeReply { public string Text; public string Lang; public int DelayMs = -1; public bool Fail; }
     public sealed class FakeCall { public string Language; public string Prompt; public int AudioCtx; public bool Vad; public int Count; public double Rms; public double Peak;
-        public bool Partial; public string ResponseFormat; public float TemperatureInc; public bool NoTimestamps; }
+        public bool Partial; public string ResponseFormat; public float TemperatureInc; public bool NoTimestamps; public int QueuedAtCall; }
     // Replies are scripted per call index; past the script it answers Prefix + block number, where the
     // block number is encoded in the clip's tone amplitude (0.1 + 0.05 * N).
     public sealed class FakeBackend : AudioEngine.IWhisperBackend
@@ -529,6 +541,8 @@ namespace LiveFakes
         public readonly List<FakeReply> Script = new List<FakeReply>();
         public int DelayMs; public string Lang = "english"; public string Prefix = "line ";
         public AudioEngine.LiveTranscriber SwitchTarget; public int SwitchAtCall = -1; public string SwitchTo;
+        // ProbeTarget: each call records how many commits were waiting. CommitDelayMs >= 0 replaces DelayMs for commit calls.
+        public AudioEngine.LiveTranscriber ProbeTarget; public int CommitDelayMs = -1;
         public int CallCount { get { lock (_lock) return _calls.Count; } }
         public FakeCall Call(int i) { lock (_lock) return _calls[i]; }
         public void Reply(string text) { FakeReply r = new FakeReply(); r.Text = text; Script.Add(r); }
@@ -540,13 +554,14 @@ namespace LiveFakes
             FakeCall c = new FakeCall();
             c.Language = o.Language; c.Prompt = o.Prompt; c.AudioCtx = o.AudioCtx; c.Vad = o.Vad; c.Count = count;
             c.Partial = o.Partial; c.ResponseFormat = o.ResponseFormat; c.TemperatureInc = o.TemperatureInc; c.NoTimestamps = o.NoTimestamps;
+            c.QueuedAtCall = ProbeTarget != null ? ProbeTarget.QueuedCommits : -1;
             double sum = 0, peak = 0;
             for (int i = 0; i < count; i++) { double v = pcm[i] / 32768.0; sum += v * v; if (Math.Abs(v) > peak) peak = Math.Abs(v); }
             c.Rms = count > 0 ? Math.Sqrt(sum / count) : 0; c.Peak = peak;
             int idx; FakeReply r = null;
             lock (_lock) { idx = _calls.Count; _calls.Add(c); if (idx < Script.Count) r = Script[idx]; }
             if (idx == SwitchAtCall && SwitchTarget != null) SwitchTarget.SetLanguageMode(SwitchTo);
-            int delay = (r != null && r.DelayMs >= 0) ? r.DelayMs : DelayMs;
+            int delay = (r != null && r.DelayMs >= 0) ? r.DelayMs : ((!o.Partial && CommitDelayMs >= 0) ? CommitDelayMs : DelayMs);
             if (delay > 0) Thread.Sleep(delay);
             AudioEngine.InferenceResult res = new AudioEngine.InferenceResult();
             res.ElapsedMs = delay;
@@ -570,11 +585,13 @@ function New-Speech($count,$speechSec,$gapSec,$leadSec=0.5){
  $parts=@(,[SegAudio]::Silence($leadSec));for($i=1;$i -le $count;$i++){$parts+=,(Tone-Block $i $speechSec);$parts+=,[SegAudio]::Silence($gapSec)}
  [SegAudio]::Concat([int16[][]]$parts)
 }
+$metricsHeader='utteranceEndSample,commitDelayMs,firstTextDelayMs,engine,audioSec,serverMs,queueWaitMs,partialsSkipped,pauseToCommitMs,forced,note'
 function Wait-For([scriptblock]$cond,$ms,$what){$sw=[Diagnostics.Stopwatch]::StartNew();while(-not (& $cond)){if($sw.ElapsedMilliseconds -gt $ms){throw "timeout waiting for $what"};Start-Sleep -Milliseconds 20}}
-function New-Live($name,[int16[]]$pcm,$speed,$endAt=-1,$mode='auto',$partialMs=1000,$metrics=$null,[switch]$flaky){
+function New-Live($name,[int16[]]$pcm,$speed,$endAt=-1,$mode='auto',$partialMs=1000,$metrics=$null,[switch]$flaky,$maxUttMs=0,$engine=$null){
  Assert-Fakes
  $r=New-Store $name;$store=$r[0]
  $o=New-Object AudioEngine.LiveOptions;$o.LanguageMode=$mode;$o.Vocabulary='Marco, budget';$o.PartialIntervalMs=$partialMs;$o.MetricsCsvPath=$metrics;$o.StartLocal=$liveStart
+ if($maxUttMs -gt 0){$o.MaxUtteranceMs=$maxUttMs};if($engine){$o.EngineName=$engine}
  $be=New-Object LiveFakes.FakeBackend
  $audio=New-Object LiveFakes.FakeAudio($pcm,[double]$speed,[long]$endAt)
  if($flaky){$audio=New-Object LiveFakes.FlakyAudio($audio)}
@@ -609,9 +626,97 @@ Check 'committed lines in order with no lost speech' {
   $last=$x.Backend.Call($x.Backend.CallCount-1);if(-not $last.Prompt.Contains('line 4')){throw "prompt lacks committed text [$($last.Prompt)]"}
   $sec=$last.Count/16000.0;if($last.AudioCtx -ne [Math]::Min(1500,[Math]::Ceiling($sec*50)+64)){throw "audio_ctx $($last.AudioCtx) for $sec s"}
   $csv=[IO.File]::ReadAllLines($metrics)
-  if($csv[0] -ne 'utteranceEndSample,commitDelayMs,firstTextDelayMs' -or $csv.Count -ne 6){throw "metrics $($csv -join ';')"}
-  foreach($row in $csv[1..5]){$f=$row.Split(',');if($f.Count -ne 3 -or [long]$f[0] -le 0 -or [int]$f[1] -lt 0 -or [int]$f[2] -lt 0){throw "row $row"}}
+  if($csv[0] -ne $metricsHeader -or $csv.Count -ne 6){throw "metrics $($csv -join ';')"}
+  foreach($row in $csv[1..5]){$f=$row.Split(',');if($f.Count -ne 11 -or [long]$f[0] -le 0 -or [int]$f[1] -lt 0 -or [int]$f[2] -lt 0){throw "row $row"}}
  }finally{Close-Live $x}
+}
+Check 'metrics rows carry the v2 columns' {
+ $metrics=Join-Path $fixture 'metrics-v2.csv'
+ $x=New-Live 'lt-metrics' (New-Speech 3 1.5 1.0) 10 -metrics $metrics
+ try{
+  $x.Backend.DelayMs=50;$x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 3 -and $x.Audio.Ended} 20000 '3 lines'
+  if(-not $x.Live.Stop(10000)){throw 'Stop returned false'}
+  $csv=[IO.File]::ReadAllLines($metrics)
+  if($csv[0] -cne $metricsHeader){throw "header $($csv[0])"}
+  if($csv.Count -ne 4){throw "rows $($csv -join ';')"}
+  foreach($row in $csv[1..3]){
+   $f=$row.Split(',');if($f.Count -ne 11){throw "fields $($f.Count) in $row"}
+   if($f[3] -cne 'local'){throw "engine in $row"}
+   if([double]::Parse($f[4],[Globalization.CultureInfo]::InvariantCulture) -le 0 -or $f[4] -notmatch '^\d+\.\d\d$'){throw "audioSec in $row"}
+   if([int]$f[5] -lt 50){throw "serverMs in $row"}
+   if([int]$f[6] -lt 0){throw "queueWaitMs in $row"}
+   if([int]$f[7] -lt 0){throw "partialsSkipped in $row"}
+   if([int]$f[8] -lt 0){throw "pauseToCommitMs in $row"}
+   if($f[9] -ne '0'){throw "forced in $row"}
+   if($f[10] -ne ''){throw "note in $row"}
+  }
+ }finally{Close-Live $x}
+}
+Check 'live options default to 8 s and 600 ms' {
+ $o=New-Object AudioEngine.LiveOptions
+ if(-not ($o.MaxUtteranceMs -eq 8000 -and $o.PauseMs -eq 600)){throw "defaults $($o.MaxUtteranceMs) $($o.PauseMs)"}
+ $x=New-Live 'lt-8s' ([SegAudio]::Tone(12,0.3)) 4 -partialMs 0
+ try{
+  $x.Live.Start()
+  Wait-For {$x.Backend.CallCount -ge 1} 20000 'first commit call'
+  $n=$x.Backend.Call(0).Count;if($n -gt 128480){throw "first commit has $n samples"}
+ }finally{Close-Live $x}
+}
+Check 'forced cuts are marked in the metrics' {
+ $metrics=Join-Path $fixture 'metrics-forced.csv'
+ $x=New-Live 'lt-forced' ([SegAudio]::Tone(12,0.3)) 4 -partialMs 0 -metrics $metrics
+ try{
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 1} 20000 'first line'
+  if(-not $x.Live.Stop(10000)){throw 'Stop returned false'}
+  $csv=[IO.File]::ReadAllLines($metrics)
+  $f=$csv[1].Split(',');if($f.Count -ne 11){throw "row $($csv[1])"}
+  if($f[9] -ne '1'){throw "forced not marked in $($csv[1])"}
+  if([int]$f[8] -lt 0){throw "pauseToCommitMs in $($csv[1])"}
+ }finally{Close-Live $x}
+}
+Check 'commits go before partials and due partials are counted as skipped' {
+ $x=New-Live 'lt-skip' (New-Speech 4 1.5 0.8) 1 -partialMs 500
+ try{
+  $x.Backend.ProbeTarget=$x.Live;$x.Backend.CommitDelayMs=1500
+  $x.Live.Start()
+  Wait-For {$x.Store.Lines().Count -ge 4} 30000 '4 lines'
+  $calls=@(0..($x.Backend.CallCount-1)|%{$x.Backend.Call($_)});$p=@($calls|?{$_.Partial})
+  if($p.Count -lt 1){throw 'no partial'}
+  foreach($k in $p){if($k.QueuedAtCall -ne 0){throw "partial sent with $($k.QueuedAtCall) commits waiting"}}
+  if($x.Live.PartialsSkippedTotal -le 0){throw "skipped $($x.Live.PartialsSkippedTotal)"}
+ }finally{Close-Live $x}
+}
+Check 'metric notes go through the worker as their own rows' {
+ $metrics=Join-Path $fixture 'metrics-notes.csv'
+ $x=New-Live 'lt-notes' (New-Speech 2 1.0 1.0) 10 -metrics $metrics
+ try{
+  $x.Live.Start()
+  $x.Live.NoteMetric('warning shown, lag 16.2')
+  Wait-For {$x.Store.Lines().Count -ge 2 -and $x.Audio.Ended} 20000 '2 lines'
+  if(-not $x.Live.Stop(10000)){throw 'Stop returned false'}
+  $csv=[IO.File]::ReadAllLines($metrics)
+  if($csv[0] -cne $metricsHeader){throw "header $($csv[0])"}
+  $notes=@($csv|?{$_.EndsWith(',warning shown; lag 16.2')});if($notes.Count -ne 1){throw "note rows $($notes.Count): $($csv -join ' | ')"}
+  if($notes[0] -cne ',,,local,,,,,,,warning shown; lag 16.2'){throw "note row $($notes[0])"}
+  foreach($row in $csv){if($row.Split(',').Count -ne 11){throw "fields in $row"}}
+ }finally{Close-Live $x}
+ # never started: Stop is the only writer
+ $metrics=Join-Path $fixture 'metrics-notes-stop.csv'
+ $x=New-Live 'lt-notes-stop' (New-Speech 1 1.0 1.0) 10 -metrics $metrics
+ try{
+  $x.Live.NoteMetric("line`r`nbreak, here")
+  [void]$x.Live.Stop(1000)
+  $csv=[IO.File]::ReadAllLines($metrics)
+  if($csv.Count -ne 2 -or $csv[0] -cne $metricsHeader -or $csv[1] -cne ',,,local,,,,,,,line  break; here'){throw "rows $($csv -join ' | ')"}
+ }finally{Close-Live $x}
+}
+Check 'engine name comes from the options' {
+ $x=New-Live 'lt-engine' (New-Speech 1 1.0 1.0) 10
+ try{if($x.Live.EngineName -ne 'local'){throw "engine $($x.Live.EngineName)"}}finally{Close-Live $x}
+ $x=New-Live 'lt-engine2' (New-Speech 1 1.0 1.0) 10 -engine 'cloud'
+ try{if($x.Live.EngineName -ne 'cloud'){throw "engine $($x.Live.EngineName)"}}finally{Close-Live $x}
 }
 Check 'partials shown while speaking then replaced' {
  $pcm=[SegAudio]::Concat([SegAudio]::Silence(0.5),(Tone-Block 1 6),[SegAudio]::Silence(1.5))

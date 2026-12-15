@@ -1466,7 +1466,7 @@ namespace AudioEngine
     {
         const int FrameSize = 480;
         const int PreRoll = 3200;
-        const int Tail = 3200;
+        public const int Tail = 3200;   // a pause commit ends Tail samples after the speech (LiveTranscriber metrics use it)
         const int MinSpeechFrames = 3;
         const int CutWindow = 32000;
         readonly int _pauseFrames;
@@ -1820,6 +1820,22 @@ namespace AudioEngine
     {
         static readonly CultureInfo En = new CultureInfo("en-US");
 
+        // The word-aligned prefix two consecutive partials agree on (null counts as ""). The common prefix is
+        // kept whole when it is all of current or ends at a word boundary in both strings; otherwise it is cut
+        // back to just after its last whitespace, or to "" when it has none.
+        public static string StablePrefix(string previous, string current)
+        {
+            string a = previous ?? "", b = current ?? "";
+            int n = Math.Min(a.Length, b.Length), c = 0;
+            while (c < n && a[c] == b[c]) c++;
+            if (c == b.Length) return b;
+            bool aBoundary = c >= a.Length || char.IsWhiteSpace(a[c]);
+            if (aBoundary && char.IsWhiteSpace(b[c])) return b.Substring(0, c);
+            int k = c - 1;
+            while (k >= 0 && !char.IsWhiteSpace(b[k])) k--;
+            return k < 0 ? "" : b.Substring(0, k + 1);
+        }
+
         // Returns the quoted, RFC 8259-escaped JSON string (null becomes "").
         public static string Json(string s)
         {
@@ -2129,6 +2145,9 @@ namespace AudioEngine
         public string LanguageMode;            // "auto", "taglish", or a code
         public string Vocabulary;
         public int PartialIntervalMs = 1000;   // <= 0 disables partials
+        public int MaxUtteranceMs = 8000;      // forced cut; also the longest partial clip
+        public int PauseMs = 600;              // silence that commits an utterance
+        public string EngineName = "local";    // live-metrics.csv "engine" column
         public string MetricsCsvPath;
         public DateTime StartLocal;            // recording start (local); LiveLine.WallClock = StartLocal + StartSample/16000 s
     }
@@ -2144,7 +2163,7 @@ namespace AudioEngine
         public const string TaglishPrompt = "Okay, so yung meeting natin today is about the budget, tapos i-review natin yung timeline.";
         public const string FailedText = "[hindi ma-transcribe ang bahaging ito]";
         const int Rate = 16000;
-        const int MaxPartialSamples = 15 * Rate;
+        readonly int MaxPartialSamples;       // LiveOptions.MaxUtteranceMs in samples
         const int MaxCommitSamples = 60 * Rate;
         const int MinOpenForPartial = Rate;
         const int IdleMs = 20;
@@ -2153,14 +2172,15 @@ namespace AudioEngine
         static readonly string[] Hallucinations = { "thank you for watching", "thanks for watching", "salamat sa panonood", "subscribe", "[music]", "(music)" };
         static readonly char[] WordPunct = ".,!?;:\"'()[]…".ToCharArray();
 
-        sealed class Pending { public long From; public long To; public long EmittedMs; }
+        sealed class Pending { public long From; public long To; public long EmittedMs; public bool Forced; }
         sealed class Timing { public long StartMs; public long FirstTextMs = -1; }
 
         readonly ILiveAudio _audio;
         readonly IWhisperBackend _backend;
         readonly LiveStore _store;
         readonly LiveOptions _o;
-        readonly UtteranceSegmenter _seg = new UtteranceSegmenter(600, 15000);
+        readonly UtteranceSegmenter _seg;
+        readonly string _engineName;
         readonly Stopwatch _clock = Stopwatch.StartNew();
         readonly AutoResetEvent _wake = new AutoResetEvent(false);
         readonly object _stopGate = new object();   // serializes Start/Stop
@@ -2176,6 +2196,13 @@ namespace AudioEngine
         long _lastPartialMs; bool _anyPartial;
         string _committedTail = "";
         readonly Dictionary<long, Timing> _timing = new Dictionary<long, Timing>();
+        int _skippedSinceRow;         // partials skipped since the previous metrics row
+        long _lastSkipCountMs; bool _anySkip;
+        long _afterCommitMs = -1;     // when the last commit request ended, until the next Step has checked it
+
+        // metrics notes: queued by any thread, written by the worker only (or by Stop once the worker has ended)
+        readonly object _noteLock = new object();
+        readonly Queue<string> _notes = new Queue<string>();
 
         // language (under _langLock)
         string _mode;
@@ -2188,6 +2215,7 @@ namespace AudioEngine
         // published to other threads
         long _oldest = -1;            // Interlocked; oldest uncovered absolute sample, -1 = nothing pending
         int _failures;                // Interlocked
+        int _partialsSkippedTotal;    // Interlocked; since Start
         volatile string _lastError;
         volatile bool _stopRequested;
         long _deadlineMs;             // Interlocked; set before _stopRequested
@@ -2204,6 +2232,21 @@ namespace AudioEngine
             if (o == null) throw new ArgumentNullException("o");
             _audio = audio; _backend = backend; _store = store; _o = o;
             _mode = NormalizeMode(o.LanguageMode);
+            _seg = new UtteranceSegmenter(o.PauseMs, o.MaxUtteranceMs);
+            MaxPartialSamples = o.MaxUtteranceMs * 16;
+            _engineName = o.EngineName;
+        }
+
+        public string EngineName { get { return _engineName; } }
+        public int PartialsSkippedTotal { get { return Interlocked.CompareExchange(ref _partialsSkippedTotal, 0, 0); } }
+        // Commits waiting, including the one being transcribed (it leaves the queue when it is done).
+        public int QueuedCommits { get { lock (_commitLock) return _queue.Count; } }
+
+        // Adds a note row to live-metrics.csv. Any thread may call it; the worker thread writes it.
+        public void NoteMetric(string note)
+        {
+            if (string.IsNullOrEmpty(_o.MetricsCsvPath)) return;
+            lock (_noteLock) _notes.Enqueue(note ?? "");
         }
 
         public string LockedLanguage { get { lock (_langLock) return LockedLocked(); } }
@@ -2267,6 +2310,8 @@ namespace AudioEngine
                         complete = _flushedForStop && !_stopShort && _queue.Count == 0;
                     }
                 }
+                // The worker is the only writer while it runs; once it has ended, Stop writes the notes it left.
+                if (t == null || !t.IsAlive) WriteNotes();
                 _stopResult = complete; _stopDone = true;
                 return complete;
             }
@@ -2305,11 +2350,13 @@ namespace AudioEngine
                 }
             }
             try { PublishOldest(false); } catch (Exception) { }
+            WriteNotes();   // a note queued after the last Step (Stop may already have returned on a drain timeout)
         }
 
         // One pass of the loop. Returns false when the thread should exit (only after Stop).
         bool Step()
         {
+            WriteNotes();
             if (_stopRequested)
             {
                 bool flushed;
@@ -2331,6 +2378,7 @@ namespace AudioEngine
 
             bool ended = _audio.Ended;          // read before Available: when ended, Available is final
             long avail = _audio.Available;
+            long readMs = _clock.ElapsedMilliseconds;
             ReadAudio(avail);
             if (ended && _cursor >= avail)
             {
@@ -2338,8 +2386,24 @@ namespace AudioEngine
                 if (f != null) Enqueue(f);
             }
 
+            // Order: read audio, then commit, then partial. Partials are never queued (spec 5.1.6): a partial is
+            // skipped, and counted, when it is due while a commit waits, or when it became due while a commit
+            // request was running. A request never overlaps another one here, because this one worker thread
+            // makes one synchronous request at a time; the second case is found on the first Step after it.
+            if (_afterCommitMs >= 0)
+            {
+                long commitEndMs = _afterCommitMs;
+                _afterCommitMs = -1;
+                if (PartialDueDuringCommit(commitEndMs, readMs)) CountSkippedPartial();
+            }
             Pending p = PeekQueue();
-            if (p != null) { ProcessCommit(p); return true; }
+            if (p != null)
+            {
+                if (PartialDue()) CountSkippedPartial();
+                ProcessCommit(p);
+                _afterCommitMs = _clock.ElapsedMilliseconds;
+                return true;
+            }
             if (PartialDue()) { SendPartial(); return true; }
 
             PublishOldest(false);
@@ -2377,7 +2441,7 @@ namespace AudioEngine
         {
             if (e.ToSample <= e.FromSample) { _timing.Remove(e.FromSample); return; }
             Pending p = new Pending();
-            p.From = e.FromSample; p.To = e.ToSample; p.EmittedMs = _clock.ElapsedMilliseconds;
+            p.From = e.FromSample; p.To = e.ToSample; p.EmittedMs = _clock.ElapsedMilliseconds; p.Forced = e.Forced;
             lock (_commitLock) _queue.Enqueue(p);
         }
 
@@ -2395,6 +2459,38 @@ namespace AudioEngine
             if (_anyPartial && _clock.ElapsedMilliseconds - _lastPartialMs < _o.PartialIntervalMs) return false;
             if (_partialFrom == open && _partialTo >= Math.Min(_cursor, open + MaxPartialSamples)) return false;
             return true;
+        }
+
+        // Called on the first Step after a commit request, once the audio that arrived during it has been read
+        // (read from readMs on). True when a partial became due while the request ran: the partial interval had
+        // passed by the time it ended, and an utterance long enough for a partial, and not already covered by
+        // one, was open during it (still open now, or closed by the audio just read).
+        bool PartialDueDuringCommit(long commitEndMs, long readMs)
+        {
+            if (_o.PartialIntervalMs <= 0) return false;
+            if (_anyPartial && commitEndMs - _lastPartialMs < _o.PartialIntervalMs) return false;
+            if (PartialDue()) return true;
+            lock (_commitLock)
+            {
+                foreach (Pending q in _queue)
+                {
+                    if (q.EmittedMs < readMs || q.To - q.From < MinOpenForPartial) continue;
+                    if (_partialFrom == q.From && _partialTo >= Math.Min(q.To, q.From + MaxPartialSamples)) continue;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Counts one skipped partial, at most once per PartialIntervalMs, so back-to-back commits (and the check
+        // after each one) count one skipped partial per interval.
+        void CountSkippedPartial()
+        {
+            long now = _clock.ElapsedMilliseconds;
+            if (_anySkip && now - _lastSkipCountMs < _o.PartialIntervalMs) return;
+            _anySkip = true; _lastSkipCountMs = now;
+            _skippedSinceRow++;
+            Interlocked.Increment(ref _partialsSkippedTotal);
         }
 
         void SendPartial()
@@ -2440,19 +2536,23 @@ namespace AudioEngine
                 }
                 string text = null, lang = null;
                 bool failed = false;
+                long firstSendMs = -1; int serverMs = 0;
                 if (got <= 0) { failed = true; _lastError = "audio for the utterance at sample " + p.From.ToString(CultureInfo.InvariantCulture) + " is unavailable"; }
                 else
                 {
                     int gen;
                     InferenceOptions opt = BuildOptions(got, false, out gen);
                     PublishOldest(true);
+                    firstSendMs = _clock.ElapsedMilliseconds;
                     InferenceResult r = Call(pcm, got, opt);
+                    serverMs += r.ElapsedMs;
                     if (!r.Ok)
                     {
                         NoteFailure(r.Error);
                         if (!IsAbandoned() && !PastDeadline())
                         {
                             r = Call(pcm, got, opt);   // retry once
+                            serverMs += r.ElapsedMs;
                             if (!r.Ok) NoteFailure(r.Error);
                         }
                     }
@@ -2471,11 +2571,16 @@ namespace AudioEngine
                 if (failed) line = MakeLine(p.From, FailedText, null);
                 else if (text != null) line = MakeLine(p.From, text, lang);
                 bool stored = false;
+                long storedAvail = -1;
                 lock (_commitLock)
                 {
                     if (!_abandoned)
                     {
-                        if (line != null) { _store.Commit(line); stored = true; }
+                        if (line != null)
+                        {
+                            _store.Commit(line); stored = true;
+                            try { storedAvail = _audio.Available; } catch (Exception) { storedAvail = -1; }
+                        }
                         else _store.SetPartial("");
                     }
                     if (_queue.Count > 0 && _queue.Peek() == p) _queue.Dequeue();
@@ -2486,7 +2591,7 @@ namespace AudioEngine
                     _committedTail = (_committedTail + " " + text).Trim();
                     if (_committedTail.Length > PromptTail) _committedTail = _committedTail.Substring(_committedTail.Length - PromptTail);
                 }
-                if (stored) WriteMetric(p);
+                if (stored) WriteMetric(p, got, serverMs, firstSendMs, storedAvail);
             }
             finally
             {
@@ -2716,21 +2821,66 @@ namespace AudioEngine
             return changed ? string.Join(" ", outw.ToArray()) : t;
         }
 
-        void WriteMetric(Pending p)
+        // ---------------- live-metrics.csv (written by the worker thread only) ----------------
+
+        public const string MetricsHeader = "utteranceEndSample,commitDelayMs,firstTextDelayMs,engine,audioSec,serverMs,queueWaitMs,partialsSkipped,pauseToCommitMs,forced,note";
+
+        // commitDelayMs runs from when the worker read the audio (EmittedMs), not from the pause;
+        // pauseToCommitMs is the audio-clock measure: from where the speech ended (or the forced cut) to the
+        // newest audio when the line was stored. queueWaitMs is empty when no request was sent.
+        void WriteMetric(Pending p, int got, int serverMs, long firstSendMs, long storedAvail)
         {
-            string path = _o.MetricsCsvPath;
-            if (string.IsNullOrEmpty(path)) return;
+            int skipped = _skippedSinceRow;
+            _skippedSinceRow = 0;
+            if (string.IsNullOrEmpty(_o.MetricsCsvPath)) return;
             try
             {
+                CultureInfo ic = CultureInfo.InvariantCulture;
                 long now = _clock.ElapsedMilliseconds;
                 Timing t;
                 long firstText = -1;
                 if (_timing.TryGetValue(p.From, out t)) firstText = (t.FirstTextMs >= 0 ? t.FirstTextMs : now) - t.StartMs;
-                bool header = !File.Exists(path) || new FileInfo(path).Length == 0;
-                string row = p.To.ToString(CultureInfo.InvariantCulture) + "," + (now - p.EmittedMs).ToString(CultureInfo.InvariantCulture) + "," + firstText.ToString(CultureInfo.InvariantCulture) + "\n";
-                File.AppendAllText(path, (header ? "utteranceEndSample,commitDelayMs,firstTextDelayMs\n" : "") + row, new UTF8Encoding(false));
+                long speechEnd = p.Forced ? p.To : Math.Max(p.From, p.To - UtteranceSegmenter.Tail);
+                long pauseToCommit = storedAvail < 0 ? -1 : (storedAvail - speechEnd) * 1000 / Rate;
+                StringBuilder sb = new StringBuilder(128);
+                sb.Append(p.To.ToString(ic)).Append(',');
+                sb.Append((now - p.EmittedMs).ToString(ic)).Append(',');
+                sb.Append(firstText.ToString(ic)).Append(',');
+                sb.Append(MetricField(_engineName)).Append(',');
+                sb.Append((Math.Max(got, 0) / (double)Rate).ToString("0.00", ic)).Append(',');
+                sb.Append(serverMs.ToString(ic)).Append(',');
+                if (firstSendMs >= 0) sb.Append((firstSendMs - p.EmittedMs).ToString(ic));
+                sb.Append(',');
+                sb.Append(skipped.ToString(ic)).Append(',');
+                sb.Append(pauseToCommit.ToString(ic)).Append(',');
+                sb.Append(p.Forced ? "1" : "0").Append(',');
+                AppendMetricRow(sb.ToString());
             }
             catch (Exception) { }
+        }
+
+        void WriteNotes()
+        {
+            while (true)
+            {
+                string note;
+                lock (_noteLock) { if (_notes.Count == 0) return; note = _notes.Dequeue(); }
+                try { AppendMetricRow(",,," + MetricField(_engineName) + ",,,,,,," + MetricField(note)); }
+                catch (Exception) { }
+            }
+        }
+
+        static string MetricField(string s)
+        {
+            return (s ?? "").Replace(',', ';').Replace('\r', ' ').Replace('\n', ' ');
+        }
+
+        void AppendMetricRow(string row)
+        {
+            string path = _o.MetricsCsvPath;
+            if (string.IsNullOrEmpty(path)) return;
+            bool header = !File.Exists(path) || new FileInfo(path).Length == 0;
+            File.AppendAllText(path, (header ? MetricsHeader + "\n" : "") + row + "\n", new UTF8Encoding(false));
         }
     }
 
