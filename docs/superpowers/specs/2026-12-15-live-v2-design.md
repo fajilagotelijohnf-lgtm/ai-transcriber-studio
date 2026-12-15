@@ -170,6 +170,7 @@ Research compared:
 
 - **Pill.** The status pill on the control bar always shows the engine and the current **lag**, e.g. "Live · 1.8 s" or "Cloud · 0.9 s".
   - **Lag** is how far the newest text trails the audio: now − the end sample of the most recent audio that has produced text, from a partial or a commit.
+    - Lag is 0 when no speech is pending: no open utterance and an empty commit queue. Silence never raises it.
   - Lag is not v1's `delaySeconds`. That is the age of the oldest uncommitted sample, which grows during any long sentence even when the engine is healthy.
   - status.json gains `lagSeconds`. `delaySeconds` keeps its v1 meaning for MCP compatibility.
   - The pill, the banner and the thresholds below all use lag.
@@ -203,7 +204,8 @@ Research compared:
   - While Cloud is selected, every press of Record first asks: "Gamitin ang Cloud para sa recording na ito? (may bayad, ~$0.12 kada oras; lalabas sa PC ang audio)". The choices are **[Oo, Cloud]**, **[Local na lang]** and **[Cancel]**.
     - **Local na lang** records with the local engine and leaves the setting on Cloud.
     - **Cancel** doesn't start the recording.
-  - Ctrl+Alt+C and every other path that starts a recording go through the same prompt; no path skips it.
+  - The Record button is the only path that starts a recording (Ctrl+Alt+C is Copy for AI). Any future start path must go through the same prompt.
+  - Test harnesses can answer the prompts (cloud, close, startup recovery, Small suggestion) through a test hook, so the hidden smoke runs never block on a modal.
 - **Key storage.**
   - DPAPI `ProtectedData.Protect(…, CurrentUser)` in `%LOCALAPPDATA%\AITranscriberStudio\cloud-key.bin`. ProtectedData is in System.Security.dll, so this code lives in the second Add-Type block or a small helper, not the AudioEngine block.
   - The key is never written to settings.json, logs, status.json, metrics, the MCP output, any command line or the clipboard.
@@ -219,7 +221,7 @@ Research compared:
     - The language each token reports feeds the language label.
   - At Stop: send finalize, wait up to 10 s for the last finals (the same drain limit as v1), then close.
   - The socket is never left open after Stop, app close or a crash. The kill-on-close job object doesn't cover sockets, so the process exit closes it, and a watchdog closes it if no audio was sent for 30 s.
-- **Connection loss (fallback).**
+- **Connection loss (fallback).** Cloud falls back to the local whisper-server engine, not v1's whisper-cli chunk fallback. The local engine starts at the first sample that is not yet final, so the segmenter and transcriber need a start-sample offset.
   - On a dropped connection or an error, reconnect with backoff (1 s, 2 s, 5 s), resuming from the first sample that is not yet final. The ring buffer is at least 120 s, and the master WAV covers anything older.
   - After 3 failed reconnects, or 20 s without a connection, switch to the local engine for the rest of the meeting, using the existing fallback path. Show "Cloud: nawalan ng koneksyon — lumipat sa Local".
   - Recording itself never depends on the network.
