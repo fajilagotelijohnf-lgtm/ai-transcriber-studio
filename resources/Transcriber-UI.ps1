@@ -2804,6 +2804,24 @@ namespace AudioEngine
 
     public interface ILiveAudio { long Available { get; } int Read(long from, short[] dst, int count); bool Ended { get; } }
 
+    // The surface the UI drives for either live engine (spec 5.3 engine abstraction): LiveTranscriber (local
+    // whisper-server) and CloudTranscriber (Soniox). Both write into the same LiveStore.
+    public interface ILiveEngine
+    {
+        void Start();
+        bool Stop(int drainMs);
+        void Dispose();
+        int ConsecutiveFailures { get; }
+        string LastError { get; }
+        double DelaySeconds { get; }
+        double LagSeconds { get; }
+        string LockedLanguage { get; }
+        string LanguageLabel { get; }
+        string EngineName { get; }
+        void NoteMetric(string note);
+        void SetLanguageMode(string mode);
+    }
+
     public sealed class CoreAudioLiveAudio : ILiveAudio
     {
         public long Available { get { return CoreAudio.RecordedSamples; } }
@@ -2829,7 +2847,7 @@ namespace AudioEngine
     /// filters hallucinations, and writes committed lines to the LiveStore.
     /// Members read by the UI thread are lock- or Interlocked-published.
     /// </summary>
-    public sealed class LiveTranscriber : IDisposable
+    public sealed class LiveTranscriber : ILiveEngine, IDisposable
     {
         public const string TaglishPrompt = "Okay, so yung meeting natin today is about the budget, tapos i-review natin yung timeline.";
         public const string FailedText = "[hindi ma-transcribe ang bahaging ito]";
@@ -3399,7 +3417,7 @@ namespace AudioEngine
             return LangName(_mode) + " (" + _mode + ")";
         }
 
-        static string LangName(string code)
+        internal static string LangName(string code)
         {
             switch (code)
             {
@@ -3563,7 +3581,7 @@ namespace AudioEngine
             }
         }
 
-        static string MetricField(string s)
+        internal static string MetricField(string s)
         {
             return (s ?? "").Replace(',', ';').Replace('\r', ' ').Replace('\n', ' ');
         }
@@ -3574,6 +3592,709 @@ namespace AudioEngine
             if (string.IsNullOrEmpty(path)) return;
             bool header = !File.Exists(path) || new FileInfo(path).Length == 0;
             File.AppendAllText(path, (header ? MetricsHeader + "\n" : "") + row + "\n", new UTF8Encoding(false));
+        }
+    }
+
+    public sealed class CloudOptions
+    {
+        // The script's only copy of the Soniox host: everything else reads this default.
+        public string Endpoint = "wss://stt-rt.soniox.com/transcribe-websocket";
+        public string Model = "stt-rt-v6";
+        public string[] LanguageHints = { "tl", "en" };
+        public int MaxEndpointDelayMs = 500;
+        public int FrameMs = 100;              // one binary frame per 100 ms of audio (3200 bytes)
+        public DateTime StartLocal;            // recording start (local); LiveLine.WallClock = StartLocal + StartSample * 625 ticks
+        public long StartSample;               // the first sample this engine streams
+        public string MetricsCsvPath;
+        public int[] BackoffMs = { 1000, 2000, 5000 };
+        public int GiveUpMs = 20000;
+        public int WatchdogMs = 30000;
+        public int ConnectTimeoutMs = 10000;
+    }
+
+    /// <summary>
+    /// Streams the recording to Soniox real-time STT over one ClientWebSocket (spec 5.3) and writes its tokens
+    /// into the LiveStore: the pending finals plus the non-final text as the partial, and the finals up to each
+    /// endpoint as one line. A sender thread reads ILiveAudio and sends 100 ms binary frames (one SendAsync in
+    /// flight at a time); a receiver thread parses the replies. Both catch every exception into LastError and
+    /// State. The API key is only ever in the Authorization header: every message this class keeps or writes
+    /// goes through Redact. TLS is left at the system default (no SecurityProtocol change in the UI process).
+    /// </summary>
+    public sealed class CloudTranscriber : ILiveEngine, IDisposable
+    {
+        const int Rate = 16000;
+        const int MaxFrameBytes = 2097144;     // Soniox limit per message
+        const int MaxDrainMs = 10000;
+        const int IdleMs = 20;
+
+        sealed class Tok { public string Text; public long Start; public long End; public string Lang; }
+        sealed class Conn
+        {
+            public System.Net.WebSockets.ClientWebSocket Ws;
+            public long Base;                  // absolute sample at which this connection's audio began
+            public Thread Receiver;
+            public volatile bool Finished;     // {"finished":true} arrived
+            public volatile bool Dead;         // the receiver has ended (error, close or finished)
+            public volatile bool SentEnd;      // the empty text frame went out
+        }
+
+        readonly ILiveAudio _audio;
+        readonly LiveStore _store;
+        readonly CloudOptions _o;
+        readonly string _key;
+        readonly int _frameSamples;
+        readonly UtteranceSegmenter _seg = new UtteranceSegmenter(600, 8000);   // only to know whether speech is pending
+        readonly object _stopGate = new object();    // serializes Start/Stop
+        readonly object _lock = new object();        // token state, language, store writes vs Stop
+        readonly object _metricsLock = new object();
+        readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        readonly ManualResetEvent _receiverEvent = new ManualResetEvent(false);   // finished arrived, or the receiver ended
+        Thread _sender;
+        volatile Conn _conn;
+
+        // sender thread only
+        long _sent;                  // next absolute sample to send
+        long _segFed;                // next absolute sample for the segmenter
+        readonly short[] _tmp;
+
+        // under _lock
+        readonly List<Tok> _finals = new List<Tok>();   // final tokens since the last endpoint
+        List<Tok> _nonFinals = new List<Tok>();
+        long _uttFirstAvail = -1, _uttFirstStart = -1;   // Available when the utterance's first token arrived, and its start
+        readonly Dictionary<string, int> _langCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        string _label;
+        bool _abandoned;             // Stop has finished: no more store writes
+
+        // published to other threads
+        long _sentSamples;           // Interlocked
+        long _lastTokenEnd;          // Interlocked; end sample of the newest token received
+        long _tokenPendingFrom = -1; // Interlocked; start of the first token not yet committed, -1 = none
+        long _segOpen = -1;          // Interlocked; absolute start of the segmenter's open utterance, -1 = none
+        long _firstUnfinal;          // Interlocked; end of the last final token
+        long _flushTarget;           // Interlocked; Available when Stop was called
+        int _failures;               // Interlocked
+        int _authCode;               // Interlocked
+        volatile string _lastError;
+        volatile string _state = "connecting";
+        volatile bool _gaveUp;
+        volatile bool _stopRequested;
+        volatile bool _stopped;
+        bool _stopDone, _stopResult; // under _stopGate
+
+        public CloudTranscriber(ILiveAudio audio, LiveStore store, CloudOptions o, string apiKey)
+        {
+            if (audio == null) throw new ArgumentNullException("audio");
+            if (store == null) throw new ArgumentNullException("store");
+            if (o == null) throw new ArgumentNullException("o");
+            if (string.IsNullOrEmpty(apiKey)) throw new ArgumentException("An API key is required.", "apiKey");
+            _audio = audio; _store = store; _o = o; _key = apiKey;
+            _frameSamples = Math.Min(Math.Max(1, o.FrameMs) * 16, MaxFrameBytes / 2);
+            _tmp = new short[_frameSamples];
+            _sent = o.StartSample; _segFed = o.StartSample;
+            _lastTokenEnd = o.StartSample; _firstUnfinal = o.StartSample;
+        }
+
+        public string EngineName { get { return "cloud"; } }
+        public double StreamedSeconds { get { return Interlocked.Read(ref _sentSamples) / (double)Rate; } }
+        // True once the engine has stopped trying (no reconnect yet: any connection failure).
+        public bool GaveUp { get { return _gaveUp; } }
+        // 401 or 402 when Soniox refused the key or the account; otherwise 0.
+        public int AuthErrorCode { get { return Interlocked.CompareExchange(ref _authCode, 0, 0); } }
+        // The end of the last final token: everything before it has final text.
+        public long FirstUnfinalSample { get { return Interlocked.Read(ref _firstUnfinal); } }
+        // connecting | streaming | reconnecting | failed | stopped
+        public string State { get { return _state; } }
+        public int ConsecutiveFailures { get { return Interlocked.CompareExchange(ref _failures, 0, 0); } }
+        public string LastError { get { return _lastError; } }
+        public string LockedLanguage { get { lock (_lock) return LockedLocked(); } }
+        public string LanguageLabel { get { lock (_lock) return LabelLocked(); } }
+
+        // Start of the oldest pending speech: the first uncommitted token, or the segmenter's open utterance.
+        long PendingFrom()
+        {
+            long a = Interlocked.Read(ref _tokenPendingFrom), b = Interlocked.Read(ref _segOpen);
+            if (a < 0) return b;
+            if (b < 0) return a;
+            return Math.Min(a, b);
+        }
+
+        // Spec 5.2 lag on the audio clock (LiveLag.Seconds), as for the local engine.
+        public double LagSeconds
+        {
+            get
+            {
+                long p = PendingFrom();
+                if (p < 0) return 0.0;
+                long avail = SafeAvailable();
+                if (avail < 0) return 0.0;
+                return LiveLag.Seconds(avail, Interlocked.Read(ref _lastTokenEnd), p);
+            }
+        }
+
+        public double DelaySeconds
+        {
+            get
+            {
+                if (PendingFrom() < 0) return 0.0;
+                long avail = SafeAvailable();
+                if (avail < 0) return 0.0;
+                double d = (avail - FirstUnfinalSample) / (double)Rate;
+                return d > 0 ? d : 0.0;
+            }
+        }
+
+        // Adds a note row to live-metrics.csv (any thread).
+        public void NoteMetric(string note)
+        {
+            if (string.IsNullOrEmpty(_o.MetricsCsvPath)) return;
+            AppendMetricRow(",,," + LiveTranscriber.MetricField(EngineName) + ",,,,,,," + LiveTranscriber.MetricField(Redact(note)));
+        }
+
+        // Soniox gets its language hints once, in the start message, so a running stream cannot change
+        // language; the label follows the languages the tokens report.
+        public void SetLanguageMode(string mode) { }
+
+        public void Start()
+        {
+            lock (_stopGate)
+            {
+                if (_sender != null || _stopDone) return;
+                string label;
+                lock (_lock) { _label = LabelLocked(); label = _label; }
+                _store.SetLanguageLabel(label);
+                Thread t = new Thread(Run);
+                t.IsBackground = true;
+                t.Name = "CloudTranscriber";
+                _sender = t;
+                t.Start();
+            }
+        }
+
+        // Sends the audio up to the Available at call time, then the empty text frame, and reads until
+        // {"finished":true} or min(drainMs, 10 s); commits finals left without an <end>; then closes the socket
+        // (Abort on timeout) and disposes it. True only when finished arrived. Safe to call twice, any thread.
+        public bool Stop(int drainMs)
+        {
+            lock (_stopGate)
+            {
+                if (_stopDone) return _stopResult;
+                if (drainMs < 0) drainMs = 0;
+                if (drainMs > MaxDrainMs) drainMs = MaxDrainMs;
+                Stopwatch sw = Stopwatch.StartNew();
+                bool finished = false;
+                Thread sender = _sender;
+                Conn c = null;
+                try
+                {
+                    Interlocked.Exchange(ref _flushTarget, SafeAvailable());
+                    _stopRequested = true;
+                    try { _wake.Set(); } catch (Exception) { }
+                    if (sender != null)
+                    {
+                        sender.Join(Remaining(sw, drainMs));
+                        c = _conn;
+                        if (c != null && c.SentEnd)
+                        {
+                            while (!c.Finished && !c.Dead)
+                            {
+                                int left = Remaining(sw, drainMs);
+                                if (left <= 0) break;
+                                _receiverEvent.WaitOne(Math.Min(left, 50));
+                            }
+                            finished = c.Finished;
+                            if (!finished && !c.Dead)
+                                _lastError = "Soniox did not confirm the end of the stream within " + drainMs.ToString(CultureInfo.InvariantCulture) + " ms.";
+                        }
+                    }
+                }
+                catch (Exception ex) { _lastError = Redact("Soniox stop: " + Describe(ex)); }
+                finally
+                {
+                    c = _conn;
+                    if (c != null) CloseConnection(c, finished, Remaining(sw, drainMs));
+                    if (sender != null) { try { sender.Join(250); } catch (Exception) { } }
+                    string row = null;
+                    try
+                    {
+                        lock (_lock)
+                        {
+                            if (!_abandoned)
+                            {
+                                row = CommitLocked(SafeAvailable());
+                                _nonFinals.Clear();
+                                _store.SetPartial("");
+                            }
+                            _abandoned = true;
+                            Interlocked.Exchange(ref _tokenPendingFrom, -1);
+                        }
+                    }
+                    catch (Exception ex) { _lastError = Redact("Soniox stop: " + Describe(ex)); }
+                    _stopped = true;
+                    Interlocked.Exchange(ref _segOpen, -1);
+                    AppendMetricRow(row);
+                    _state = "stopped";
+                    _stopResult = finished; _stopDone = true;
+                }
+                return _stopResult;
+            }
+        }
+
+        public void Dispose() { Stop(0); }
+
+        static int Remaining(Stopwatch sw, int ms)
+        {
+            long left = ms - sw.ElapsedMilliseconds;
+            return left > 0 ? (int)left : 0;
+        }
+
+        // CloseAsync after finished, else (or when the close handshake times out) Abort; always Dispose.
+        void CloseConnection(Conn c, bool finished, int leftMs)
+        {
+            System.Net.WebSockets.ClientWebSocket ws = c.Ws;
+            try
+            {
+                bool closed = false;
+                if (finished)
+                {
+                    if (c.Receiver != null) c.Receiver.Join(Math.Max(leftMs, 250));
+                    System.Net.WebSockets.WebSocketState st = ws.State;
+                    if (st == System.Net.WebSockets.WebSocketState.Open || st == System.Net.WebSockets.WebSocketState.CloseReceived)
+                    {
+                        try { closed = ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).Wait(Math.Min(2000, Math.Max(250, leftMs))); }
+                        catch (Exception) { closed = false; }
+                    }
+                    else closed = st == System.Net.WebSockets.WebSocketState.Closed;
+                }
+                if (!closed) { try { ws.Abort(); } catch (Exception) { } }
+                if (c.Receiver != null) c.Receiver.Join(250);
+            }
+            catch (Exception) { }
+            finally { try { ws.Dispose(); } catch (Exception) { } }
+        }
+
+        long SafeAvailable()
+        {
+            try { return _audio.Available; } catch (Exception) { return -1; }
+        }
+
+        string Redact(string s)
+        {
+            if (s == null) return null;
+            return s.Replace(_key, "[key]");
+        }
+
+        void Fail(string message)
+        {
+            if (_stopRequested) return;   // errors after Stop come from closing the socket on purpose
+            _lastError = Redact(message);
+            Interlocked.Increment(ref _failures);
+            _state = "failed";
+            _gaveUp = true;
+        }
+
+        static string Describe(Exception ex)
+        {
+            List<string> parts = new List<string>();
+            for (Exception e = ex; e != null && parts.Count < 3; e = e.InnerException)
+            {
+                if (e is AggregateException) continue;
+                string m = (e.Message ?? "").Trim();
+                if (m.Length > 0 && !parts.Contains(m)) parts.Add(m);
+            }
+            return parts.Count > 0 ? string.Join(": ", parts.ToArray()) : ex.GetType().Name;
+        }
+
+        // The HTTP status of a refused upgrade, from the exception chain; 0 when there is none.
+        static int HttpStatus(Exception ex)
+        {
+            for (Exception e = ex; e != null; e = e.InnerException)
+            {
+                System.Net.WebException we = e as System.Net.WebException;
+                if (we != null)
+                {
+                    System.Net.HttpWebResponse hr = we.Response as System.Net.HttpWebResponse;
+                    if (hr != null) return (int)hr.StatusCode;
+                }
+                System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(e.Message ?? "", @"\((\d{3})\)|status code '(\d{3})'");
+                if (m.Success) return int.Parse(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value, CultureInfo.InvariantCulture);
+            }
+            return 0;
+        }
+
+        static void Wait(System.Threading.Tasks.Task t, int ms, string what)
+        {
+            if (!t.Wait(ms)) throw new TimeoutException("Soniox " + what + " timed out after " + ms.ToString(CultureInfo.InvariantCulture) + " ms.");
+        }
+
+        // Checked 2026-12-15 against docs.soniox.com/stt/api-reference/websocket-api,
+        // docs.soniox.com/stt/rt/real-time-transcription and docs.soniox.com/stt/rt/endpoint-detection:
+        // - raw 16-bit little-endian PCM is audio_format "pcm_s16le", with sample_rate and num_channels (the
+        //   real-time page lists the pcm_* names; the API page's error text says "s16le", which is not one of them);
+        // - max_endpoint_delay_ms takes 500-3000; the key goes only in the Authorization: Bearer header (the
+        //   api_key field is deprecated);
+        // - replies carry tokens (text, start_ms, end_ms, is_final, language); an endpoint is one final "<end>"
+        //   token after the segment's finals; an error reply has error_code and error_message, then the server closes;
+        // - the stream ends with an empty text frame (an empty binary frame does not end it); the last reply has
+        //   "finished": true and the server then closes. A "finalize" message only flushes finals.
+        string StartMessage()
+        {
+            StringBuilder sb = new StringBuilder(256);
+            sb.Append("{\"model\":").Append(JsonLite.Quote(_o.Model));
+            sb.Append(",\"audio_format\":\"pcm_s16le\",\"sample_rate\":16000,\"num_channels\":1");
+            sb.Append(",\"language_hints\":[");
+            string[] hints = _o.LanguageHints ?? new string[0];
+            for (int i = 0; i < hints.Length; i++) { if (i > 0) sb.Append(','); sb.Append(JsonLite.Quote(hints[i])); }
+            sb.Append("],\"enable_language_identification\":true,\"enable_endpoint_detection\":true");
+            sb.Append(",\"max_endpoint_delay_ms\":").Append(_o.MaxEndpointDelayMs.ToString(CultureInfo.InvariantCulture));
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        // ---------------- sender thread ----------------
+
+        void Run()
+        {
+            try
+            {
+                Conn c = Connect(_sent);
+                if (c != null) SendLoop(c);
+            }
+            catch (Exception ex) { Fail("Soniox send failed: " + Describe(ex)); }
+        }
+
+        // Opens a connection whose audio starts at sample `from`, sends the start message and starts its
+        // receiver. Returns null (State failed, LastError set) when it cannot.
+        Conn Connect(long from)
+        {
+            if (!_stopRequested) _state = "connecting";
+            System.Net.WebSockets.ClientWebSocket ws = new System.Net.WebSockets.ClientWebSocket();
+            Conn c = new Conn();
+            c.Ws = ws; c.Base = from;
+            _conn = c;
+            try
+            {
+                ws.Options.SetRequestHeader("Authorization", "Bearer " + _key);
+                Wait(ws.ConnectAsync(new Uri(_o.Endpoint), CancellationToken.None), _o.ConnectTimeoutMs, "connect");
+                SendText(c, StartMessage());
+            }
+            catch (Exception ex)
+            {
+                int code = HttpStatus(ex);
+                if (code == 401 || code == 402) Interlocked.Exchange(ref _authCode, code);
+                Fail(code > 0 ? "Soniox refused the connection (HTTP " + code.ToString(CultureInfo.InvariantCulture) + "): " + Describe(ex)
+                              : "Soniox connection failed: " + Describe(ex));
+                try { ws.Abort(); } catch (Exception) { }
+                c.Dead = true;
+                _receiverEvent.Set();
+                return null;
+            }
+            Thread r = new Thread(delegate() { Receive(c); });
+            r.IsBackground = true;
+            r.Name = "CloudTranscriber receive";
+            c.Receiver = r;
+            r.Start();
+            if (!_stopRequested) _state = "streaming";
+            return c;
+        }
+
+        void SendLoop(Conn c)
+        {
+            short[] pcm = new short[_frameSamples];
+            byte[] bytes = new byte[_frameSamples * 2];
+            while (true)
+            {
+                if (_stopRequested)
+                {
+                    long target = Interlocked.Read(ref _flushTarget);
+                    while (_sent < target && !c.Dead) { if (!SendFrame(c, pcm, bytes, target)) break; }
+                    if (!c.Dead) { SendText(c, ""); c.SentEnd = true; }
+                    return;
+                }
+                if (c.Dead) return;
+                bool ended = _audio.Ended;   // read before Available: when ended, Available is final
+                long avail = _audio.Available;
+                bool any = false;
+                while (!_stopRequested && !c.Dead && avail - _sent >= _frameSamples) { if (!SendFrame(c, pcm, bytes, avail)) break; any = true; }
+                if (ended && !_stopRequested && !c.Dead && _sent < avail && avail - _sent < _frameSamples)
+                {
+                    if (SendFrame(c, pcm, bytes, avail)) any = true;
+                }
+                if (!any) _wake.WaitOne(IdleMs);
+            }
+        }
+
+        // Sends at most one frame of audio from _sent, not past `limit`. False when no audio could be read.
+        bool SendFrame(Conn c, short[] pcm, byte[] bytes, long limit)
+        {
+            int want = (int)Math.Min((long)_frameSamples, limit - _sent);
+            if (want <= 0) return false;
+            int got = 0;
+            while (got < want)
+            {
+                short[] dst = got == 0 ? pcm : _tmp;
+                int n = _audio.Read(_sent + got, dst, want - got);
+                if (n <= 0) break;
+                if (n > want - got) n = want - got;
+                if (got > 0) Array.Copy(_tmp, 0, pcm, got, n);
+                got += n;
+            }
+            if (got <= 0) return false;
+            FeedSegmenter(pcm, got, _sent);
+            Buffer.BlockCopy(pcm, 0, bytes, 0, got * 2);
+            Wait(c.Ws.SendAsync(new ArraySegment<byte>(bytes, 0, got * 2), System.Net.WebSockets.WebSocketMessageType.Binary, true, CancellationToken.None), _o.ConnectTimeoutMs, "send");
+            _sent += got;
+            Interlocked.Add(ref _sentSamples, got);
+            return true;
+        }
+
+        void SendText(Conn c, string text)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(text ?? "");
+            Wait(c.Ws.SendAsync(new ArraySegment<byte>(b), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None), _o.ConnectTimeoutMs, "send");
+        }
+
+        // Feeds audio at absolute sample `from` to the segmenter once (audio sent again is skipped).
+        void FeedSegmenter(short[] pcm, int count, long from)
+        {
+            long skip = _segFed - from;
+            if (skip >= count) return;
+            short[] buf = pcm;
+            int n = count;
+            if (skip > 0) { n = (int)(count - skip); buf = new short[n]; Array.Copy(pcm, (int)skip, buf, 0, n); }
+            _seg.Feed(buf, n);
+            _segFed = from + count;
+            long open = _seg.OpenFrom;
+            if (!_stopped) Interlocked.Exchange(ref _segOpen, open < 0 ? -1 : _o.StartSample + open);
+        }
+
+        // ---------------- receiver thread ----------------
+
+        void Receive(Conn c)
+        {
+            byte[] buf = new byte[16384];
+            MemoryStream ms = new MemoryStream();
+            try
+            {
+                while (true)
+                {
+                    ms.SetLength(0);
+                    System.Net.WebSockets.WebSocketReceiveResult r;
+                    do
+                    {
+                        r = c.Ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None).Result;
+                        if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) break;
+                        ms.Write(buf, 0, r.Count);
+                        if (ms.Length > 16L * 1024 * 1024) throw new InvalidDataException("Soniox sent a reply larger than 16 MB.");
+                    } while (!r.EndOfMessage);
+                    if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                    {
+                        if (!c.Finished) Fail("Soniox closed the connection" + (string.IsNullOrEmpty(r.CloseStatusDescription) ? "." : ": " + r.CloseStatusDescription));
+                        return;
+                    }
+                    if (r.MessageType != System.Net.WebSockets.WebSocketMessageType.Text) continue;
+                    if (!Handle(c, Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length))) return;
+                    if (c.Finished) return;
+                }
+            }
+            catch (Exception ex) { Fail("Soniox connection lost: " + Describe(ex)); }
+            finally
+            {
+                c.Dead = true;
+                try { _receiverEvent.Set(); _wake.Set(); } catch (Exception) { }
+            }
+        }
+
+        // One reply. Returns false when the connection is done with (an error reply).
+        bool Handle(Conn c, string json)
+        {
+            Dictionary<string, object> d = null;
+            try { d = JsonLite.Parse(json) as Dictionary<string, object>; }
+            catch (FormatException) { d = null; }
+            if (d == null) { if (!_stopRequested) _lastError = "Soniox sent a reply that is not a JSON object."; return true; }
+            object v;
+            if (d.TryGetValue("error_code", out v) && v != null)
+            {
+                int code = ToInt(v);
+                if (code == 401 || code == 402) Interlocked.Exchange(ref _authCode, code);
+                Fail("Soniox error " + code.ToString(CultureInfo.InvariantCulture) + ": " + Str(d, "error_message"));
+                return false;
+            }
+            string row = null;
+            if (d.TryGetValue("tokens", out v))
+            {
+                List<object> toks = v as List<object>;
+                if (toks != null && toks.Count > 0) row = OnTokens(c, toks);
+            }
+            Interlocked.Exchange(ref _failures, 0);
+            AppendMetricRow(row);
+            if (Bool(d, "finished")) { c.Finished = true; _receiverEvent.Set(); }
+            return true;
+        }
+
+        // Applies one reply's tokens: finals join the pending line, <end> commits it, non-finals replace the
+        // previous non-finals. Absolute samples are fixed here (base + ms * 16). Returns metrics rows, or null.
+        string OnTokens(Conn c, List<object> toks)
+        {
+            StringBuilder rows = null;
+            lock (_lock)
+            {
+                if (_abandoned) return null;
+                long avail = SafeAvailable();
+                List<Tok> nonFinals = new List<Tok>();
+                foreach (object o in toks)
+                {
+                    Dictionary<string, object> t = o as Dictionary<string, object>;
+                    if (t == null) continue;
+                    string text = Str(t, "text");
+                    bool fin = Bool(t, "is_final");
+                    if (text == "<end>")
+                    {
+                        if (!fin) continue;
+                        string row = CommitLocked(avail);
+                        if (row != null) { if (rows == null) rows = new StringBuilder(); else rows.Append('\n'); rows.Append(row); }
+                        continue;
+                    }
+                    if (text.Length == 0 || text == "<fin>") continue;
+                    Tok k = new Tok();
+                    k.Text = text;
+                    k.Start = c.Base + (long)Math.Round(Num(t, "start_ms") * 16.0);
+                    k.End = c.Base + (long)Math.Round(Num(t, "end_ms") * 16.0);
+                    if (k.End < k.Start) k.End = k.Start;
+                    string lang = Str(t, "language");
+                    k.Lang = lang.Length > 0 ? lang : null;
+                    if (_uttFirstAvail < 0) { _uttFirstAvail = avail; _uttFirstStart = k.Start; }
+                    if (k.End > Interlocked.Read(ref _lastTokenEnd)) Interlocked.Exchange(ref _lastTokenEnd, k.End);
+                    if (fin)
+                    {
+                        _finals.Add(k);
+                        if (k.Lang != null) { int n; _langCounts.TryGetValue(k.Lang, out n); _langCounts[k.Lang] = n + 1; }
+                        if (k.End > Interlocked.Read(ref _firstUnfinal)) Interlocked.Exchange(ref _firstUnfinal, k.End);
+                    }
+                    else nonFinals.Add(k);
+                }
+                _nonFinals = nonFinals;
+                PublishPendingLocked();
+                _store.SetPartial(PartialLocked());
+                string label = LabelLocked();
+                if (label != _label) { _label = label; _store.SetLanguageLabel(label); }
+            }
+            return rows == null ? null : rows.ToString();
+        }
+
+        // The finals since the last endpoint become one line (trimmed; an empty line is skipped).
+        // Returns its metrics row, or null.
+        string CommitLocked(long avail)
+        {
+            long firstAvail = _uttFirstAvail, firstStart = _uttFirstStart;
+            _uttFirstAvail = -1; _uttFirstStart = -1;
+            if (_finals.Count == 0) return null;
+            StringBuilder sb = new StringBuilder();
+            Dictionary<string, int> langs = new Dictionary<string, int>(StringComparer.Ordinal);
+            string lang = null; int best = 0;
+            foreach (Tok k in _finals)
+            {
+                sb.Append(k.Text);
+                if (k.Lang == null) continue;
+                int n; langs.TryGetValue(k.Lang, out n); langs[k.Lang] = ++n;
+                if (n > best) { best = n; lang = k.Lang; }
+            }
+            long start = _finals[0].Start, end = _finals[_finals.Count - 1].End;
+            _finals.Clear();
+            PublishPendingLocked();
+            string text = sb.ToString().Trim();
+            if (text.Length == 0) return null;
+            LiveLine line = new LiveLine();
+            line.StartSample = start;
+            line.EndSample = end;
+            line.WallClock = _o.StartLocal.AddTicks(start * 625);
+            line.Text = text;
+            line.Lang = lang;
+            _store.Commit(line);
+            return MetricRow(start, end, avail, firstAvail, firstStart);
+        }
+
+        string PartialLocked()
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (Tok k in _finals) sb.Append(k.Text);
+            foreach (Tok k in _nonFinals) sb.Append(k.Text);
+            return sb.ToString().Trim();
+        }
+
+        void PublishPendingLocked()
+        {
+            long p = -1;
+            if (_finals.Count > 0) p = _finals[0].Start;
+            if (_nonFinals.Count > 0 && (p < 0 || _nonFinals[0].Start < p)) p = _nonFinals[0].Start;
+            Interlocked.Exchange(ref _tokenPendingFrom, p);
+        }
+
+        // tl if any token was tl, else the most frequent language; null before any final token.
+        string LockedLocked()
+        {
+            if (_langCounts.ContainsKey("tl")) return "tl";
+            string code = null; int best = 0;
+            foreach (KeyValuePair<string, int> kv in _langCounts) if (kv.Value > best) { best = kv.Value; code = kv.Key; }
+            return code;
+        }
+
+        string LabelLocked()
+        {
+            if (_langCounts.ContainsKey("tl") && _langCounts.ContainsKey("en")) return "Taglish (tl)";
+            string code = LockedLocked();
+            if (code == null) return "auto-detecting";
+            return LiveTranscriber.LangName(code) + " (" + code + ")";
+        }
+
+        static string Str(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v is string ? (string)v : ""; }
+        static bool Bool(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v is bool && (bool)v; }
+        static double Num(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v is double ? (double)v : 0.0; }
+
+        static int ToInt(object v)
+        {
+            if (v is double) return (int)(double)v;
+            string s = v as string;
+            int n;
+            if (s != null && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) return n;
+            return 0;
+        }
+
+        // ---------------- live-metrics.csv ----------------
+
+        // The Task 2 columns: serverMs and queueWaitMs empty, partialsSkipped and forced 0;
+        // pauseToCommitMs = commitDelayMs = the newest audio at commit minus the line's end.
+        string MetricRow(long start, long end, long avail, long firstAvail, long firstStart)
+        {
+            if (string.IsNullOrEmpty(_o.MetricsCsvPath)) return null;
+            CultureInfo ic = CultureInfo.InvariantCulture;
+            long commitMs = avail < 0 ? -1 : (avail - end) * 1000 / Rate;
+            long firstMs = (firstAvail < 0 || firstStart < 0) ? -1 : (firstAvail - firstStart) * 1000 / Rate;
+            StringBuilder sb = new StringBuilder(96);
+            sb.Append(end.ToString(ic)).Append(',');
+            sb.Append(commitMs.ToString(ic)).Append(',');
+            sb.Append(firstMs.ToString(ic)).Append(',');
+            sb.Append(LiveTranscriber.MetricField(EngineName)).Append(',');
+            sb.Append(((end - start) / (double)Rate).ToString("0.00", ic)).Append(',');
+            sb.Append(",,");                     // serverMs, queueWaitMs
+            sb.Append("0,");                     // partialsSkipped
+            sb.Append(commitMs.ToString(ic)).Append(',');
+            sb.Append("0,");                     // forced; the note stays empty
+            return sb.ToString();
+        }
+
+        void AppendMetricRow(string rows)
+        {
+            string path = _o.MetricsCsvPath;
+            if (string.IsNullOrEmpty(path) || rows == null) return;
+            try
+            {
+                lock (_metricsLock)
+                {
+                    bool header = !File.Exists(path) || new FileInfo(path).Length == 0;
+                    File.AppendAllText(path, (header ? LiveTranscriber.MetricsHeader + "\n" : "") + rows + "\n", new UTF8Encoding(false));
+                }
+            }
+            catch (Exception) { }
         }
     }
 
