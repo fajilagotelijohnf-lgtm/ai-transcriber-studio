@@ -181,6 +181,37 @@ Check-Layout 'every ComboBox is made by New-AppCombo, which guards the wheel (Ru
         Require-Layout ($text -notmatch '\bComboBox\b') ('The installer has a ComboBox without the wheel guard: ' + $cs.Name)
     }
 }
+# Ruling 32 F2: the status lines the app writes to the live feed and the File tab output (Add-Line,
+# not transcript text) follow Ruling 28 alike: a status fragment is Title Case with no end period;
+# a real sentence (a warning, an error, an explanation) stays in sentence case. [Warning] and [Error]
+# lines are sentences; the other sentences are listed here, so a new one is a decision.
+Check-Layout 'feed and File tab status fragments are Title Case with no end period (Ruling 32 F2)' {
+    $sentences = @('Ready. Choose your sources and press Record.', 'Ready. Select a media file, or drag one onto this window.',
+                   'Model list refreshed. Newly downloaded models are available.', '   FFmpeg was not found. Install it with:  winget install Gyan.FFmpeg')
+    $seenSentences = @{}
+    $fragments = 0
+    $calls = @($sourceAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Add-Line' }, $true))
+    Require-Layout ($calls.Count -ge 60) ('Only ' + $calls.Count + ' Add-Line calls found')
+    foreach ($c in $calls) {
+        if ($c.CommandElements.Count -lt 3) { continue }
+        $str = $c.CommandElements[2].FindAll({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -or $n -is [Management.Automation.Language.ExpandableStringExpressionAst] }, $true) | Select-Object -First 1
+        if ($null -eq $str) { continue }
+        $v = [string]$str.Value
+        if ($str -is [Management.Automation.Language.ExpandableStringExpressionAst]) { $v = [regex]::Replace($v, '\$\((?:[^()]|\([^()]*\))*\)|\$\{?[\w:]+\}?', 'X1') }
+        $v = [regex]::Replace($v, '\{\d+(?::[^}]*)?\}', 'X1')
+        if ($v -notmatch '[A-Za-z]' -or $v.TrimStart().StartsWith('[')) { continue }
+        if ($sentences -ccontains $v) { $seenSentences[$v] = $true; continue }
+        $fragments++
+        $where = ' (line ' + $c.Extent.StartLineNumber + '): ' + $v
+        Require-Layout (-not $v.TrimEnd().EndsWith('.')) ('A status fragment ends with a period' + $where)
+        $bad = Get-TitleCaseError $v
+        Require-Layout ($bad -eq '') ('A status fragment is not Title Case at ''' + $bad + '''' + $where)
+    }
+    Require-Layout ($fragments -ge 20) ('Only ' + $fragments + ' status fragments found')
+    foreach ($s in $sentences) { Require-Layout ($seenSentences.ContainsKey($s)) ('A listed status sentence is gone: ' + $s) }
+    # The screen recorder's notes are prefixed like '[Warning] Screen Recording: ...' elsewhere.
+    Require-Layout ($source -cnotmatch "'Screen recording: ") 'A screen recording note still starts with ''Screen recording:'''
+}
 Check-Layout 'the wheel over a closed combo scrolls the panel and keeps the value (Ruling 32 F1)' {
     $wf = New-Object Windows.Forms.Form
     try {

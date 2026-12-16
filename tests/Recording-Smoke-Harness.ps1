@@ -283,7 +283,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             Assert-RecordingSmoke ($text -match 'country' -and $text -match 'LIVE SESSION TRANSCRIPT' -and $text -match '\[END OF TRANSCRIPT\]') 'Expected complete JFK recording transcript was missing'
             $parsed=Get-Content -LiteralPath $json -Raw -Encoding UTF8 | ConvertFrom-Json
             Assert-RecordingSmoke (@($parsed.transcription).Count -gt 0) 'Final JSON contains no transcription segments'
-            Assert-RecordingSmoke ($script:FfmpegPath -and $txtLiveFeed.Text -match 'Running final pass') 'Real FFmpeg/Whisper recording path was not used'
+            Assert-RecordingSmoke ($script:FfmpegPath -and $txtLiveFeed.Text -cmatch 'Running Final Pass') 'Real FFmpeg/Whisper recording path was not used'
             $script:recordingSmokeResult.Transcript=$transcript
             $script:recordingSmokeResult.Json=$json
             $script:recordingSmokeResult.Segments=@($parsed.transcription).Count

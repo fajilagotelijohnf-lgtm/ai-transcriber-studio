@@ -90,7 +90,7 @@ if($errors.Count){throw 'App parse errors'}
 $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveLoadingSeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
- 'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Hide-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
+ 'Get-LiveLanguageLabel','Get-LiveModelName','Get-ModelStatusText','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Hide-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
  'Switch-CloudToLocal',
  'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Open-AppLink','Get-SelectedModel','Export-AppSettings',
  'Get-LagPillText','Get-LagPillTip','Set-LagPillTip','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
@@ -701,7 +701,7 @@ Check 'record handler wires the engine in spec 5.3 order' {
  foreach($o in $order){$i=$src.IndexOf($o,$last);Require ($i -gt $last) "out of order or missing: $o";$last=$i}
  $step=$functions|Where-Object Name -eq 'Step-FinalPassJobs'|Select-Object -First 1
  Require ($null -ne $step) 'Step-FinalPassJobs not found'
- $body=$step.Extent.Text;$run=$body.IndexOf('Running final pass');$fin=$body.IndexOf('Complete-FinalPassStore $job $job.FinalTranscript')
+ $body=$step.Extent.Text;$run=$body.IndexOf('Running Final Pass');$fin=$body.IndexOf('Complete-FinalPassStore $job $job.FinalTranscript')
  Require ($run -gt 0 -and $fin -gt $run) 'Step-FinalPassJobs does not announce the final pass before finishing the store'
  $closing=$src.Substring($src.IndexOf('$form.Add_FormClosing('))
  Require ($closing.IndexOf('Stop-LiveEngine') -gt 0 -and $closing.IndexOf('Stop-LiveEngine') -lt $closing.IndexOf('Stop-Children')) 'FormClosing does not stop the live engine before Stop-Children'
@@ -827,7 +827,10 @@ Check 'final pass runs as a polled job and Record is usable right after Stop' {
   Require ($st.finished -eq $true -and $st.finalTranscript -eq $txt) "status finished=$($st.finished) final=$($st.finalTranscript)"
   Require (Test-StoreDisposed $store) 'store not disposed'
   Require (-not (Test-Path -LiteralPath $job.TempWav) -and @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($master)) -Filter '*.ats-job.lock').Count -eq 0) 'temp wav or output lock left'
-  Require ($txtLiveFeed.Text.Contains('Running final pass with Small (Multilingual).') -and $txtLiveFeed.Text.Contains("Transcript Saved: $txt")) 'feed lines'
+  # Ruling 32 F2: status fragments in Title Case with no end period, the model as ' - ' (one space each side).
+  $feedLines=@($txtLiveFeed.Text -split "\r?\n")
+  Require ($feedLines -ccontains 'Running Final Pass with Small (Multilingual)' -and $feedLines -ccontains "Transcript Saved: $txt") ('feed lines: '+($feedLines -join ' | '))
+  Require ((Get-ModelStatusText ([pscustomobject]@{Display='Medium (Multilingual)  -  1463 MB'})) -ceq 'Medium (Multilingual) - 1463 MB') 'model status text'
   Require ($script:childProcs.Count -eq 0) 'finished runners left in childProcs'
   Step-FinalPassJobs
   Require (-not $script:finalPassActive -and @(Get-ActiveFinalPassJobs).Count -eq 0) 'job still active'

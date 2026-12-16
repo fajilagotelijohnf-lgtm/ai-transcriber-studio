@@ -9238,6 +9238,14 @@ function Get-LiveModelName {
     return (([string]$Model.File) -replace '^ggml-', '' -replace '\.bin$', '')
 }
 
+# Ruling 32 F2: a model as the status lines show it, 'Medium (Multilingual) - 1463 MB' (the combo
+# items keep their wider '  -  ').
+function Get-ModelStatusText {
+    param($Model)
+    if ($null -eq $Model) { return '' }
+    return (([string]$Model.Display) -replace '\s+-\s+', ' - ')
+}
+
 # Live v2 5.1.4: whisper-server threads. A LiveThreads setting of 4-12 is used as
 # is (never more than the logical CPUs); anything else is auto.
 function Get-LiveServerThreads {
@@ -10998,14 +11006,14 @@ function Resolve-DdaOutput {
     param([int]$ScreenIndex)
     $screens = [System.Windows.Forms.Screen]::AllScreens
     if ($ScreenIndex -lt 0 -or $ScreenIndex -ge $screens.Count) {
-        return [pscustomobject]@{ Index = 0; Note = ('Screen recording: monitor {0} not found; using ddagrab output_idx=0.' -f $ScreenIndex) }
+        return [pscustomobject]@{ Index = 0; Note = ('Screen Recording: monitor {0} not found; using ddagrab output_idx=0.' -f $ScreenIndex) }
     }
     $name = [string]$screens[$ScreenIndex].DeviceName
     $adapter = -1; $idx = -1
     try { $idx = [ScreenTools.DxgiOutputs]::FindOutput($name, [ref]$adapter) } catch { $idx = -1 }
     if ($idx -ge 0 -and $adapter -eq 0) { return [pscustomobject]@{ Index = $idx; Note = '' } }
     $why = if ($idx -lt 0) { 'is not a DXGI output' } else { 'is on graphics adapter {0} (ddagrab uses adapter 0)' -f $adapter }
-    return [pscustomobject]@{ Index = 0; Note = ('Screen recording: {0} {1}; using ddagrab output_idx=0.' -f $name, $why) }
+    return [pscustomobject]@{ Index = 0; Note = ('Screen Recording: {0} {1}; using ddagrab output_idx=0.' -f $name, $why) }
 }
 
 function Get-ScreenRecordArgs {
@@ -12863,7 +12871,7 @@ function Step-FinalPassJobs {
                     if ($shown) {
                         $sizeMb = [Math]::Round((Get-Item -LiteralPath $job.MasterWav).Length / 1MB, 2)
                         Add-Line $txtLiveFeed "Master Audio Saved ($sizeMb MB): $($job.MasterWav)"
-                        Add-Line $txtLiveFeed "Running final pass with $($job.Model.Display)."
+                        Add-Line $txtLiveFeed "Running Final Pass with $(Get-ModelStatusText $job.Model)"
                         Set-Pill $pillLive 'Finalizing' 'busy'
                     }
                     if ($job.FfmpegPath) {
@@ -14416,7 +14424,7 @@ $btnStart.Add_Click({
     if (-not (Test-Path -LiteralPath $inputFile)) { Add-Line $txtStatus '[Error] Input file not found.'; return }
     if (-not (Test-Path -LiteralPath $outDir))    { Add-Line $txtStatus '[Error] Destination folder not found.'; return }
     if ($null -eq $model)                          { Add-Line $txtStatus '[Error] No model selected.'; return }
-    if (-not (Test-Path -LiteralPath $WhisperExe)) { Add-Line $txtStatus "[Error] whisper-cli.exe not found at $WhisperExe"; return }
+    if (-not (Test-Path -LiteralPath $WhisperExe)) { Add-Line $txtStatus "[Error] whisper-cli.exe was not found: $WhisperExe"; return }
 
     $script:fileBusy = $true
     $script:cancelRequested = $false
@@ -14436,8 +14444,8 @@ $btnStart.Add_Click({
     try {
         $outputJob = New-OutputJob -Directory $outDir -BaseName $info.BaseName
         $outBase = $outputJob.OutBase
-        Add-Line $txtStatus "Source : $($info.Name)  ($([Math]::Round($info.Length/1MB,1)) MB)"
-        Add-Line $txtStatus "Model  : $($model.Display)"
+        Add-Line $txtStatus "Source: $($info.Name) ($([Math]::Round($info.Length/1MB,1)) MB)"
+        Add-Line $txtStatus "Model: $(Get-ModelStatusText $model)"
         Add-Line $txtStatus ''
         Add-Line $txtStatus '1. Extracting and Conditioning Audio, Please Wait!'
         [System.Windows.Forms.Application]::DoEvents()
@@ -14518,14 +14526,14 @@ $btnStart.Add_Click({
         Save-Transcript -Result $res -Path $txtPath
 
         Add-Line $txtStatus ''
-        Add-Line $txtStatus "Done. $($res.Lines.Count) segments, average confidence $($res.AvgConfidence)."
-        if ($res.Corrected -gt 0)  { Add-Line $txtStatus "   $($res.Corrected) vocabulary correction(s) applied." }
-        if ($res.LowConfidence -gt 0) { Add-Line $txtStatus "   $($res.LowConfidence) uncertain token(s) marked with [?]." }
+        Add-Line $txtStatus "Done: $($res.Lines.Count) Segments, Average Confidence $($res.AvgConfidence)"
+        if ($res.Corrected -gt 0)  { Add-Line $txtStatus "   $($res.Corrected) Vocabulary Correction(s) Applied" }
+        if ($res.LowConfidence -gt 0) { Add-Line $txtStatus "   $($res.LowConfidence) Uncertain Token(s) Marked [?]" }
         Add-Line $txtStatus ''
-        Add-Line $txtStatus "Saved: $txtPath"
+        Add-Line $txtStatus "Transcript Saved: $txtPath"
         $done = $true
     } catch {
-        if ($script:cancelRequested) { Add-Line $txtStatus 'Cancelled.' }
+        if ($script:cancelRequested) { Add-Line $txtStatus 'Cancelled' }
         elseif ("$($_.Exception.Message)" -notin @('audio extraction failed', 'no json')) {
             Add-Line $txtStatus "[Error] $($_.Exception.Message)"
         }
