@@ -7762,6 +7762,13 @@ foreach ($opt in @(@('Buong meeting', 0), @('Huling 5 min', 5), @('Huling 15 min
 $btnCopyAi.ContextMenuStrip = $mnuCopyAi
 
 # ------------------------------------------------------------- live layout --
+# The widest lag pill captions (Get-LagPillText's format): a local lag of up to 999.9 s, and a Cloud
+# lag of up to 99.9 s with a running cost of up to $9.99 (spec 5.3; Segoe UI digits share one width).
+function Get-LagPillSizingCaptions {
+    $dot = ' ' + [char]0xB7 + ' '
+    return @(('Live' + $dot + '999.9 s'), ('Cloud' + $dot + '99.9 s' + $dot + '~$9.99'))
+}
+
 # Physical widths of the control bar items at scale $Scale. Text is measured at the real font
 # size; the minimums keep the design proportions.
 function Get-ControlBarWidths {
@@ -7777,7 +7784,14 @@ function Get-ControlBarWidths {
         $cap = [Math]::Max($cap, [System.Windows.Forms.TextRenderer]::MeasureText($t, $FontLabel).Width)
     }
     $w.Pill = [int][Math]::Max([Math]::Round(148 * $s), $cap + [Math]::Round(36 * $s))
-    $lag = [System.Windows.Forms.TextRenderer]::MeasureText(('Live ' + [char]0xB7 + ' 99.9 s'), $FontLabel).Width
+    # The lag pill is sized for its widest caption either engine can show, so it never clips and the
+    # bar never shifts when Cloud starts or falls back. The pill paints with GDI+, which is wider than
+    # TextRenderer; the wider of the two counts.
+    $lag = 0
+    foreach ($t in (Get-LagPillSizingCaptions)) {
+        $lag = [Math]::Max($lag, [System.Windows.Forms.TextRenderer]::MeasureText($t, $FontLabel).Width)
+        $lag = [Math]::Max($lag, [int][Math]::Ceiling((Get-PaintTextWidth $t $FontLabel) * $s))
+    }
     $w.Lag = [int][Math]::Max([Math]::Round(112 * $s), $lag + [Math]::Round(36 * $s))
     $w.SourcesFull = Get-SourceSummaryWidth $false
     $w.SourcesCompact = Get-SourceSummaryWidth $true

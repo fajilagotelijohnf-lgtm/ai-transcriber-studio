@@ -31,7 +31,7 @@ if ($null -eq $showTab) { throw 'Cannot find Show-Tab' }
 . ([scriptblock]::Create($showTab.Extent.Text))
 function Sync-MicMonitor { }   # no audio devices here
 # Show-Toast and Hide-Toast live after STATE too; the banner area checks call them.
-foreach ($fnName in @('Show-Toast','Hide-Toast')) {
+foreach ($fnName in @('Show-Toast','Hide-Toast','Get-LagPillText')) {
     $fnAst = $sourceAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
     if ($null -ne $fnAst) { . ([scriptblock]::Create($fnAst.Extent.Text)) }
 }
@@ -188,8 +188,18 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($cap, $FontLabel).Width
                         Require-Layout ($tw -le $pillLive.Width - [Math]::Floor(28 * $scale)) ('State pill caption does not fit: ' + $cap + ' ' + $tw + ' in ' + $pillLive.Width)
                     }
-                    $tw = [Windows.Forms.TextRenderer]::MeasureText(('Live ' + [char]0xB7 + ' 99.9 s'), $FontLabel).Width
-                    Require-Layout ($tw -le $pillLag.Width - [Math]::Floor(28 * $scale)) ('Lag pill caption does not fit: ' + $tw + ' in ' + $pillLag.Width)
+                    # Task 25: the real captions, including the Cloud running cost (spec 5.3), fit as
+                    # TextRenderer measures them and as the pill paints them (GDI+, 28 logical px of chrome).
+                    if (-not (Get-Command Get-LagPillText -ErrorAction SilentlyContinue)) { throw 'Missing Get-LagPillText' }
+                    $lagCaps = @((Get-LagPillText -Engine local -Lag 99.9), (Get-LagPillText -Engine local -Lag 999.9),
+                                 (Get-LagPillText -Engine cloud -Lag 0.9 -CostUsd 0.034), (Get-LagPillText -Engine cloud -Lag 99.9 -CostUsd 9.99))
+                    Require-Layout ($lagCaps[2] -ceq ('Cloud ' + [char]0xB7 + ' 0.9 s ' + [char]0xB7 + ' ~$0.03')) ('Cloud pill caption: ' + $lagCaps[2])
+                    foreach ($capText in $lagCaps) {
+                        $tw = [Windows.Forms.TextRenderer]::MeasureText($capText, $FontLabel).Width
+                        Require-Layout ($tw -le $pillLag.Width - [Math]::Floor(28 * $scale)) ('Lag pill caption does not fit: ' + $capText + ' ' + $tw + ' in ' + $pillLag.Width)
+                        $pw = Get-PaintTextWidth $capText $FontLabel
+                        Require-Layout ($pw -le ($pillLag.Width / $scale) - 28) ('Lag pill painted caption does not fit: ' + $capText + ' ' + $pw + ' in ' + (($pillLag.Width / $scale) - 28))
+                    }
                     Require-Layout ($pillLag.Top -eq $pillLive.Top -and $pillLag.Height -eq $pillLive.Height) 'Lag pill is not aligned with the state pill'
                     Require-Layout ($lblSources.Text -ceq ('Mic ' + [char]0xB7 + ' Speakers')) ('Sources text: ' + $lblSources.Text)
                     Require-Layout ((Get-SourceSummaryWidth $lblSources.Compact) -le $lblSources.Width) ('Source summary does not fit: ' + $lblSources.Width)
