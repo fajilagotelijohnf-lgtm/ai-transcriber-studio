@@ -12049,19 +12049,28 @@ function Get-CloudNoticeText {
 # 'local', 'cloud', or $null (do not record). Local never asks. While Cloud is selected every Record
 # asks; 'Local instead' records locally and leaves the choice on Cloud. Cloud also needs a key that
 # still loads (a key still in the field is saved first); the key itself is not kept here
-# (Start-LiveEngine loads it again).
+# (Start-LiveEngine loads it again). When the typed key cannot be saved and the saved key is used,
+# a note says so now and $script:recordKeyNote holds it for the new feed (the Record handler).
 function Resolve-RecordEngine {
+    $script:recordKeyNote = ''
     if ($script:liveEngineChoice -ne 'cloud') { return 'local' }
     $answer = Show-AppPrompt -Id 'cloud-record' -Text 'Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')
     if ($answer -eq 'Local instead') { return 'local' }
     if ($answer -ne 'Yes, Cloud') { return $null }
     # A key typed while Cloud was already selected (say after a wrong-key fallback) is the one to use.
-    try { if (Save-TypedCloudKey) { Update-CloudKeyStatus } } catch { if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Could not save the key.' } }
+    $saveFailed = $false
+    try { if (Save-TypedCloudKey) { Update-CloudKeyStatus } } catch { $saveFailed = $true; if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Could not save the key.' } }
     $key = $null
     try { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) } catch { $key = $null }
     $ok = -not [string]::IsNullOrEmpty($key)
     $key = $null
-    if ($ok) { return 'cloud' }
+    if ($ok) {
+        if ($saveFailed) {
+            $script:recordKeyNote = 'Could not save the typed Soniox key. This recording uses the saved key.'
+            Show-Toast $script:recordKeyNote
+        }
+        return 'cloud'
+    }
     [void](Show-AppPrompt -Id 'cloud-nokey' -Text 'No Soniox key is saved. Enter it in Settings, Live engine.' -Buttons @('OK'))
     return $null
 }
@@ -14058,6 +14067,8 @@ $btnRecord.Add_Click({
         Reset-LiveFeed
         Reset-LagWarning
         Add-Line $txtLiveFeed ('Session started {0}' -f (Get-Date -Format 'dddd, MMMM d yyyy  h:mm tt'))
+        if ($script:recordKeyNote) { Add-Line $txtLiveFeed ('[warning] ' + $script:recordKeyNote) }
+        $script:recordKeyNote = ''
         Add-Line $txtLiveFeed ('Audio: ' + [AudioEngine.CoreAudio]::StreamInfo)
         Add-Line $txtLiveFeed ('-' * 70)
 

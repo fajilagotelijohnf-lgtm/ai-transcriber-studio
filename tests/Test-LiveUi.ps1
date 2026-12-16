@@ -4361,6 +4361,43 @@ Check 'Record with Cloud uses a key typed while Cloud was already selected' {
   Require ($txtCloudKey.Text -eq '' -and $lblCloudKeyStatus.Text -ceq 'Key saved') "field [$($txtCloudKey.Text.Length) chars] status [$($lblCloudKeyStatus.Text)]"
  }finally{Reset-CloudKeyFixture}
 }
+# Re-review N1: when the typed key cannot be saved at 'Yes, Cloud', the recording uses the saved key.
+# That shows at Record (a note now, a warning line in the new feed), not only in Settings.
+Check 'Record with Cloud says so when the typed key cannot be saved and the saved key is used' {
+ $blocker=$script:CloudKeyPath+'.tmp'
+ $want='Could not save the typed Soniox key. This recording uses the saved key.'
+ try{
+  Reset-CloudKeyFixture;Hide-Toast;$script:recordKeyNote=''
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-old-A')
+  [void][IO.Directory]::CreateDirectory($blocker)   # a real failure: the save cannot make its temp file
+  $script:liveEngineChoice='cloud';$rdoEngineCloud.Checked=$true;$rdoEngineLocal.Checked=$false
+  $txtCloudKey.Text='sk-test-new-B'
+  $script:PromptAnswers=@{'cloud-record'='Yes, Cloud';'cloud-nokey'='OK'}
+  $r=Resolve-RecordEngine
+  Require ($r -ceq 'cloud') "Yes, Cloud gave [$r]"
+  Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-old-A') 'the saved key changed'
+  Require ($lblToast.Visible -and $lblToast.Text -ceq $want) "note [$($lblToast.Text)] visible [$($lblToast.Visible)]"
+  Require ($script:recordKeyNote -ceq $want) "feed note [$($script:recordKeyNote)]"
+  Require ($lblCloudKeyStatus.Text -ceq 'Could not save the key.' -and $txtCloudKey.Text -ceq 'sk-test-new-B') "status [$($lblCloudKeyStatus.Text)], typed key kept: $($txtCloudKey.Text -ceq 'sk-test-new-B')"
+  # The Record handler puts it in the new feed: after the feed is cleared and the session line written.
+  $start=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$start)
+  $sp=$source.Substring($start,$stop-$start)
+  $a=$sp.IndexOf("Add-Line `$txtLiveFeed ('Session started");$b=$sp.IndexOf("if (`$script:recordKeyNote) { Add-Line `$txtLiveFeed ('[warning] ' + `$script:recordKeyNote) }")
+  Require ($a -gt 0 -and $b -gt $a -and $sp.IndexOf('$txtLiveFeed.Clear()') -lt $a) "the feed warning is not written after the session line ($a, $b)"
+  # A save that works says nothing.
+  Hide-Toast;[IO.Directory]::Delete($blocker)
+  $txtCloudKey.Text='sk-test-new-C'
+  $r=Resolve-RecordEngine
+  Require ($r -ceq 'cloud' -and [CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-new-C') "a working save gave [$r]"
+  Require (-not $lblToast.Visible -and $script:recordKeyNote -ceq '') "a working save left a note [$($lblToast.Text)] [$($script:recordKeyNote)]"
+  # No saved key to use: the no-key prompt, and no claim that a saved key is used.
+  [void][CloudKey.KeyStore]::Delete($script:CloudKeyPath);[void][IO.Directory]::CreateDirectory($blocker)
+  $txtCloudKey.Text='sk-test-new-D';$script:PromptLog=New-Object Collections.ArrayList
+  $r=Resolve-RecordEngine
+  Require ($null -eq $r -and $script:PromptLog -contains 'cloud-nokey') "no saved key gave [$r] log $($script:PromptLog -join ',')"
+  Require (-not $lblToast.Visible -and $script:recordKeyNote -ceq '') "no saved key still says the saved key is used [$($lblToast.Text)]"
+ }finally{if([IO.Directory]::Exists($blocker)){[IO.Directory]::Delete($blocker)};Hide-Toast;$script:recordKeyNote='';Reset-CloudKeyFixture}
+}
 
 Check 'Record is the only start path and goes through the prompt' {
  $n=([regex]::Matches($source,'StartRecording\(')).Count

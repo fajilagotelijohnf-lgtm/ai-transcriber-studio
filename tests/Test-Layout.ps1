@@ -513,6 +513,15 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         $feed = [Drawing.Rectangle]::new($cardFeed.Left + $txtLiveFeed.Left, $cardFeed.Top + $txtLiveFeed.Top, $txtLiveFeed.Width, $txtLiveFeed.Height)
                         Require-Layout (-not $lblToast.Bounds.IntersectsWith($feed)) ('Note covers the transcript: ' + $lblToast.Bounds + ' vs ' + $feed)
                         Require-Layout (-not $lblToast.Bounds.IntersectsWith($cardFeed.Bounds)) ('Note covers the transcript card: ' + $lblToast.Bounds + ' vs ' + $cardFeed.Bounds)
+                        # Re-review N1's note at Record fits on the row whole (Ruling 28: never cut), also with
+                        # its text at the real-DPI size (the emulation keeps the host's text size).
+                        $keyNote = [regex]::Match($source, "recordKeyNote = '([^']+)'").Groups[1].Value
+                        Require-Layout ($keyNote.Length -gt 20) 'The key note text was not found'
+                        Show-Toast $keyNote
+                        $room = $lblToast.ClientSize.Width - $lblToast.Padding.Horizontal
+                        $realNoteFont = New-Object Drawing.Font($lblToast.Font.FontFamily, [float]($lblToast.Font.Size * $targetDpi / $hostDpi), $lblToast.Font.Style)
+                        try { $nw = [Windows.Forms.TextRenderer]::MeasureText($keyNote, $realNoteFont).Width } finally { $realNoteFont.Dispose() }
+                        Require-Layout ($nw -le $room) ('The key note is cut: ' + $nw + ' px in ' + $room)
                     } finally { Hide-Toast }
                 }
                 Check-Layout ($sizeLabel + ' Finished panel fits') {
