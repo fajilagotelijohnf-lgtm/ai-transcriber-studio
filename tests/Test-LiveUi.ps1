@@ -2466,7 +2466,24 @@ Check 'default name and folder' {
  Require ((Get-DoneDefaultFolder) -eq $last) 'an existing LastSaveFolder was not used'
  $script:Settings.LastSaveFolder=Join-Path $fixture 'gone-save-folder'
  Require ((Get-DoneDefaultFolder) -eq $script:Settings.SaveFolder) 'a missing LastSaveFolder was used'
+ # Residual M2 (spec 5.5): the first-time default is what Settings shows now, not the app-start
+ # value; for a stopped meeting, the folder it was recorded into.
+ $script:Settings.LastSaveFolder=''
+ $now=New-SaveFolder;$txtLiveDest=[pscustomobject]@{Text=(' '+$now+' ')}
+ Require ((Get-DoneDefaultFolder) -eq $now) "a Save recordings to folder changed in this run was not used [$(Get-DoneDefaultFolder)]"
+ $recDir=New-SaveFolder;$recWav=Join-Path $recDir 'Recording_m2.wav';[IO.File]::WriteAllBytes($recWav,[byte[]](1..8))
+ $rs=New-DoneSession -SessionDir (Join-Path $recDir 'Recording_m2_live') -MasterWav $recWav -StartLocal ([datetime]'2026-12-15 10:15:30') -Duration '00:00:10'
+ Require ((Get-DoneDefaultFolder -Session $rs) -eq $recDir) "the meeting's own folder was not the default [$(Get-DoneDefaultFolder -Session $rs)]"
+ $re=New-DoneEntry -Session $rs
+ Require ($re.Folder -eq $recDir) "a new entry's folder [$($re.Folder)]"
+ $script:doneEntries.Clear();$script:doneSeq=0
+ $gone=New-DoneSession -SessionDir '' -MasterWav (Join-Path $fixture 'gone-m2\x.wav') -StartLocal ([datetime]'2026-12-15 10:15:30') -Duration '00:00:10'
+ Require ((Get-DoneDefaultFolder -Session $gone) -eq $now) "a session whose folder is gone [$(Get-DoneDefaultFolder -Session $gone)]"
+ $txtLiveDest=[pscustomobject]@{Text='  '}
+ Require ((Get-DoneDefaultFolder) -eq $script:Settings.SaveFolder) 'an empty Settings box did not fall back to the saved setting'
+ Remove-Variable txtLiveDest
  $script:Settings.LastSaveFolder=$last
+ Require ((Get-DoneDefaultFolder -Session $rs) -eq $last) 'an existing LastSaveFolder did not win over the meeting folder'
  $s=New-DoneSession -SessionDir (Join-Path $fixture 'x_live') -MasterWav (Join-Path $fixture 'x.wav') -StartLocal ([datetime]'2026-12-15 10:15:30') -Duration '00:42:10'
  $e=New-DoneEntry -Session $s
  Require ($e.Name -ceq 'Meeting 2026-12-15 10-15' -and $e.Folder -eq $last -and $e.State -eq 'idle' -and $null -eq $e.Job) "entry [$($e.Name)] [$($e.Folder)] [$($e.State)]"
@@ -2792,7 +2809,7 @@ Check 'name and folder stay editable while the save waits; an edit re-targets th
  $job=New-StubJob 'transcribing' 40;$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live
  $e=New-DoneEntry -Session $f.Session -Job $job
  $os=New-DoneSession -SessionDir (Join-Path $fixture 'other_live') -MasterWav (Join-Path $fixture 'other.wav') -StartLocal ([datetime]'2026-12-15 09:00:00') -Duration '00:01:00'
- $other=New-DoneEntry -Session $os
+ $other=New-DoneEntry -Session $os;$otherFolder=[string]$other.Folder
  $folder=New-SaveFolder;$folder2=New-SaveFolder
  # The app wires TextChanged to Sync-DoneEntryFields; the stand-ins get the same handler here.
  $sync={ Sync-DoneEntryFields }
@@ -2810,7 +2827,7 @@ Check 'name and folder stay editable while the save waits; an edit re-targets th
   Require ($e.State -eq 'waiting' -and $lblDoneProgress.Text -ceq 'Will save after the final transcript') "an edit changed the wait [$($e.State)] [$($lblDoneProgress.Text)]"
   # Showing another entry loads its own fields and changes neither entry.
   Show-DoneEntry -Entry $other
-  Require ($other.Name -ceq 'Meeting 2026-12-15 09-00' -and $other.Folder -eq $script:Settings.SaveFolder) "the other entry took the typed fields [$($other.Name)] [$($other.Folder)]"
+  Require ($other.Name -ceq 'Meeting 2026-12-15 09-00' -and $other.Folder -eq $otherFolder) "the other entry took the typed fields [$($other.Name)] [$($other.Folder)]"
   Require ($e.Name -ceq 'Team Renamed' -and $e.Folder -eq $folder2) "the waiting entry changed when another was shown [$($e.Name)] [$($e.Folder)]"
   Show-DoneEntry -Entry $e
   Require ($txtDoneName.Text -ceq 'Team Renamed' -and $txtDoneFolder.Text -eq $folder2) 'the fields were not reloaded'

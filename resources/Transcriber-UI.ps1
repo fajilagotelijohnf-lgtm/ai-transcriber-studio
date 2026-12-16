@@ -12695,10 +12695,22 @@ function Get-DoneDefaultName {
     return ('Meeting ' + $Start.ToString('yyyy-MM-dd HH-mm', [Globalization.CultureInfo]::InvariantCulture))
 }
 
-# The last folder Save here used, while it exists; else the recording folder from Settings.
+# The last folder Save here used, while it exists. Else (spec 5.5, the first time) the recording
+# folder from Settings: the folder this meeting was recorded into while it exists, else what the
+# "Save recordings to" box shows now (Settings.SaveFolder is only updated from it at close).
 function Get-DoneDefaultFolder {
+    param([hashtable]$Session = $null)
     $last = [string]$script:Settings['LastSaveFolder']
     if ($last) { try { if ([IO.Directory]::Exists($last)) { return $last } } catch { } }
+    if ($null -ne $Session -and $Session.MasterWav) {
+        try {
+            $rec = [IO.Path]::GetDirectoryName([string]$Session.MasterWav)
+            if ($rec -and [IO.Directory]::Exists($rec)) { return $rec }
+        } catch { }
+    }
+    $box = ''
+    try { if ($null -ne $txtLiveDest) { $box = ([string]$txtLiveDest.Text).Trim() } } catch { }
+    if ($box) { return $box }
     return [string]$script:Settings['SaveFolder']
 }
 
@@ -12709,7 +12721,7 @@ function New-DoneEntry {
     $script:doneSeq = [int]$script:doneSeq + 1
     $entry = @{
         Id = [int]$script:doneSeq; Session = $Session; Job = $Job
-        Name = (Get-DoneDefaultName $Session.StartLocal); Folder = (Get-DoneDefaultFolder)
+        Name = (Get-DoneDefaultName $Session.StartLocal); Folder = (Get-DoneDefaultFolder -Session $Session)
         State = 'idle'; Message = ''; Warning = ''; Mover = $null; Journal = ''; Map = $null
     }
     if ($null -eq $script:doneEntries) { $script:doneEntries = New-Object System.Collections.ArrayList }
@@ -13084,7 +13096,7 @@ function Request-DoneSave {
     if (@('idle', 'error') -notcontains [string]$Entry.State) { return }
     if (Test-DoneJournalKept $Entry) { return }   # the next start finishes that move first
     $Entry.Name = [AudioEngine.SessionNames]::Sanitize([string]$Entry.Name)
-    if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder }
+    if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder -Session $Entry.Session }
     if ($script:doneShown -eq $Entry) { Set-DoneFieldsText ([string]$Entry.Name) ([string]$Entry.Folder) }
     $Entry.State = 'waiting'
     $Entry.Message = ''
@@ -13147,7 +13159,7 @@ function Start-DoneMove {
     param($Entry)
     if ($script:doneShown -eq $Entry) { Save-DoneEntryFields }
     $Entry.Name = [AudioEngine.SessionNames]::Sanitize([string]$Entry.Name)
-    if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder }
+    if (-not $Entry.Folder) { $Entry.Folder = Get-DoneDefaultFolder -Session $Entry.Session }
     if ($script:doneShown -eq $Entry) { Set-DoneFieldsText ([string]$Entry.Name) ([string]$Entry.Folder) }
     $folder = [string]$Entry.Folder
     $err = $null
