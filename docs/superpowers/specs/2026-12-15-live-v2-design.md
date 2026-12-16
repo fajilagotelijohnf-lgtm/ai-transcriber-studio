@@ -168,7 +168,7 @@ Research compared:
 
 ### 5.2 Delay warning
 
-- **Pill.** The status pill on the control bar always shows the engine and the current **lag**, e.g. "Live · 1.8 s" or "Cloud · 0.9 s".
+- **Pill.** The status pill on the control bar shows the current **lag**, e.g. "Live · 1.8 s" on Local, or "0.9 s · ~$0.03" on Cloud (the engine is named in the pill tooltip; Ruling 19).
   - **Lag** is how far the newest text trails the audio: now − the end sample of the most recent audio that has produced text, from a partial or a commit.
     - Lag is 0 when no speech is pending: no open utterance and an empty commit queue. Silence never raises it.
   - Lag is not v1's `delaySeconds`. That is the age of the oldest uncommitted sample, which grows during any long sentence even when the engine is healthy.
