@@ -92,7 +92,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
  'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Hide-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
  'Switch-CloudToLocal',
- 'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
+ 'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Open-AppLink','Get-SelectedModel','Export-AppSettings',
  'Get-LagPillText','Get-LagPillTip','Set-LagPillTip','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
  'Test-FinalPassShown','Start-FinalPassRunner','Start-FinalPassWhisper','Receive-FinalPassRunner','Set-FinalPassFailed','Close-FinalPassJob','Close-FinalPassStore',
@@ -1342,13 +1342,18 @@ function Assert-PromptFits($cases){
  $FontUI=New-Object Drawing.Font('Segoe UI',9)
  foreach($case in $cases){
   foreach($k in @(1.0,1.25,1.5,2.0)){
-   $f=New-AppPromptForm -Text $case.Text -Buttons $case.Buttons
+   $f=if($case.Link){New-AppPromptForm -Text $case.Text -Buttons $case.Buttons -LinkText $case.Link -LinkUrl 'https://example.invalid/terms'}else{New-AppPromptForm -Text $case.Text -Buttons $case.Buttons}
    try{
     Require ($f -is [Windows.Forms.Form]) 'not a form'
     $f.Scale([Drawing.SizeF]::new($k,$k))
     $ctls=@($f.Controls)
-    $labels=@($ctls|Where-Object{$_ -is [Windows.Forms.Label]});$buttons=@($ctls|Where-Object{$_ -is [Windows.Forms.Button]}|Sort-Object Left)
+    $labels=@($ctls|Where-Object{$_ -is [Windows.Forms.Label] -and $_ -isnot [Windows.Forms.LinkLabel]});$links=@($ctls|Where-Object{$_ -is [Windows.Forms.LinkLabel]});$buttons=@($ctls|Where-Object{$_ -is [Windows.Forms.Button]}|Sort-Object Left)
     Require ($labels.Count -eq 1 -and $labels[0].Text -ceq $case.Text) "k=$k label"
+    if($case.Link){
+     Require ($links.Count -eq 1 -and $links[0].Text -ceq $case.Link) "k=$k link [$(($links|ForEach-Object Text) -join '|')]"
+     Require ($links[0].PreferredSize.Width -le $links[0].Width -and $links[0].PreferredSize.Height -le $links[0].Height) ("k=$k link clipped: preferred $($links[0].PreferredSize) in $($links[0].Size)")
+     Require ($links[0].Top -ge $labels[0].Bottom -and $links[0].Bottom -le ($buttons|Measure-Object Top -Minimum).Minimum) "k=$k the link is not between the text and the buttons"
+    }else{Require ($links.Count -eq 0) "k=$k an unasked link"}
     Require (($buttons|ForEach-Object Text) -join '|' -ceq ($case.Buttons -join '|')) ("k=$k buttons "+(($buttons|ForEach-Object Text) -join '|'))
     $cs=$f.ClientSize
     foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("k=$k outside the dialog: "+$c.Text+' '+$c.Bounds+' in '+$cs)}
@@ -3925,14 +3930,58 @@ Check 'the banner offers Settings only when a key is saved' {
  }finally{Hide-Banner;$script:lagWarning=$null;$script:liveModel=$savedModel;$script:ModelCatalog=$savedCatalog;$script:liveEngine=$savedEngine;$script:livePendingNotes=@();Reset-CloudKeyFixture}
 }
 Check 'cloud notice fits at every scale' {
- Assert-PromptFits @(@{Text=(Get-CloudNoticeText);Buttons=@('Accept','Decline')})
+ Assert-PromptFits @(@{Text=(Get-CloudNoticeText);Buttons=@('Accept','Decline');Link='Soniox Terms of Service'})
 }
 Check 'the Soniox terms link is the only soniox.com web page' {
  $urls=[regex]::Matches($source,'https?://[^''"\s]*soniox\.com[^''"\s]*')
  Require ($urls.Count -eq 1 -and $urls[0].Value -ceq 'https://soniox.com/policies/terms-of-service') ('urls: '+(($urls|ForEach-Object Value) -join ' '))
  $line=$source.Substring($source.LastIndexOf("`n",$urls[0].Index)+1);$line=$line.Substring(0,$line.IndexOf("`n"))
- Require ($line.Contains('Start-Process') -and $line.Contains('$lnkCloudTerms.Add_LinkClicked')) "terms line [$line]"
+ Require ($line.Trim() -ceq "`$script:SonioxTermsUrl = 'https://soniox.com/policies/terms-of-service'") "terms line [$line]"
+ Require ($source.Contains('$lnkCloudTerms.Add_LinkClicked({ try { Open-AppLink $script:SonioxTermsUrl } catch { } })')) 'the Settings link does not open the terms constant'
  Require (([regex]::Matches($source,'stt-rt\.soniox\.com')).Count -eq 1) 'the Soniox host is named more than once'
+}
+# Residual cloud M2 (spec 5.3): the first-enable notice comes with a link to Soniox's terms. The link
+# opens them in the browser and the notice stays open, not accepted; nothing opens them unasked.
+Check 'the cloud notice opens the Soniox terms without closing or accepting' {
+ $script:SonioxTermsUrl=[regex]::Match($source,"\`$script:SonioxTermsUrl = '([^']+)'").Groups[1].Value   # the app sets it in the shell range
+ $fn=$functions|Where-Object Name -eq 'Set-EngineChoice'|Select-Object -First 1
+ Require ($fn.Extent.Text.Contains("Show-AppPrompt -Id 'cloud-notice' -Text (Get-CloudNoticeText) -Buttons @('Accept', 'Decline') -LinkText 'Soniox Terms of Service' -LinkUrl `$script:SonioxTermsUrl")) 'the notice does not carry the terms link'
+ foreach($m in [regex]::Matches($source,'Open-AppLink\b')){
+  $ls=$source.LastIndexOf("`n",$m.Index)+1;$line=$source.Substring($ls,$source.IndexOf("`n",$m.Index)-$ls)
+  Require ($line.Contains('function Open-AppLink') -or $line.Contains('.Add_LinkClicked(')) "Open-AppLink outside a link click [$line]"
+ }
+ $origOpen=${function:Open-AppLink}
+ $script:t5Opened=New-Object Collections.ArrayList
+ function script:Open-AppLink{param([string]$Url)[void]$script:t5Opened.Add($Url)}
+ $FontUI=New-Object Drawing.Font('Segoe UI',9)
+ $f=New-AppPromptForm -Text (Get-CloudNoticeText) -Buttons @('Accept','Decline') -LinkText 'Soniox Terms of Service' -LinkUrl $script:SonioxTermsUrl
+ $tm=New-Object Windows.Forms.Timer;$tm.Interval=100
+ try{
+  $f.StartPosition='Manual';$f.Location=[Drawing.Point]::new(-4000,-4000)
+  $lnk=@($f.Controls|Where-Object{$_ -is [Windows.Forms.LinkLabel]})[0]
+  Require ($null -ne $lnk -and $lnk.Text -ceq 'Soniox Terms of Service') 'no terms link in the notice'
+  $script:t5Step=0;$script:t5AfterClick=$null
+  $tm.Add_Tick({
+   $script:t5Step++
+   if($script:t5Step -eq 1){
+    # A real click on the link: LinkLabel raises LinkClicked from OnLinkClicked.
+    [Windows.Forms.LinkLabel].GetMethod('OnLinkClicked',[Reflection.BindingFlags]'NonPublic,Instance').Invoke($lnk,@([Windows.Forms.LinkLabelLinkClickedEventArgs]::new($lnk.Links[0])))
+   }elseif($script:t5Step -eq 2){
+    $script:t5AfterClick=@{Visible=$f.Visible;Tag=$f.Tag;Result=$f.DialogResult}
+    (@($f.Controls|Where-Object{$_ -is [Windows.Forms.Button] -and $_.Text -eq 'Decline'})[0]).PerformClick()
+   }elseif($script:t5Step -gt 50){$f.Close()}
+  })
+  $tm.Start()
+  [void]$f.ShowDialog()
+  $tm.Stop()
+  Require ($script:t5Opened.Count -eq 1 -and $script:t5Opened[0] -ceq 'https://soniox.com/policies/terms-of-service') "opened [$($script:t5Opened -join ' ')]"
+  Require ($null -ne $script:t5AfterClick -and $script:t5AfterClick.Visible -and $null -eq $script:t5AfterClick.Tag -and $script:t5AfterClick.Result -eq 'None') 'the link closed or answered the notice'
+  Require ($f.Tag -ceq 'Decline') "the answer after the link [$($f.Tag)]"
+  # A preset answer (the harness) still answers without a window, with the link passed through.
+  $script:PromptAnswers=@{'cloud-notice'='Accept'};$script:PromptLog=New-Object Collections.ArrayList
+  Require ((Show-AppPrompt -Id 'cloud-notice' -Text 'x' -Buttons @('Accept','Decline') -LinkText 'Soniox Terms of Service' -LinkUrl $script:SonioxTermsUrl) -ceq 'Accept') 'a preset answer with a link'
+  Require ($script:t5Opened.Count -eq 1) 'the terms opened without a click'
+ }finally{$tm.Dispose();$f.Dispose();$script:PromptAnswers=$null;Set-Item -Path function:script:Open-AppLink -Value $origOpen}
 }
 
 Check 'meters and the mic monitor run while Settings or Live shows' {
@@ -4339,7 +4388,7 @@ Check 'only one non-loopback host in the app' {
  Require ($line -match 'public string Endpoint = "wss://stt-rt\.soniox\.com/') "the host is not the CloudOptions.Endpoint default [$line]"
  foreach($u in [regex]::Matches($source,'(?:https?|wss?)://soniox\.com[^\s''"]*')){
   $ls=$source.LastIndexOf("`n",$u.Index)+1;$line=$source.Substring($ls,$source.IndexOf("`n",$u.Index)-$ls)
-  Require ($line.Contains('Start-Process')) "a soniox.com URL outside Start-Process [$line]"
+  Require ($line.Trim().StartsWith('$script:SonioxTermsUrl = ')) "a soniox.com URL outside the terms constant [$line]"
  }
  Require (-not ($source -match '(?:https?|wss?)://docs\.soniox\.com')) 'a docs.soniox.com URL carries a scheme'
 }

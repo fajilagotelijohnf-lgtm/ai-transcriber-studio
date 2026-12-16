@@ -8440,6 +8440,8 @@ $secEngine.Controls.Add($btnCloudKeyTest)
 $btnCloudKeyDelete = New-AppButton -Text 'Delete key' -X 118 -Y 176 -W 120 -H 28 -Kind 'Subtle'
 $secEngine.Controls.Add($btnCloudKeyDelete)
 # The terms open in the browser (spec 5.3); the app never fetches them.
+# Soniox's terms (spec 5.3): the Settings link and the first-enable Cloud notice's link open it.
+$script:SonioxTermsUrl = 'https://soniox.com/policies/terms-of-service'
 $lnkCloudTerms = New-Object System.Windows.Forms.LinkLabel
 $lnkCloudTerms.Text = 'Soniox terms'
 $lnkCloudTerms.AutoSize = $true
@@ -9158,9 +9160,10 @@ function Invoke-SmallSuggestion {
 # Every modal the app raises by itself goes through here. A preset answer in
 # $script:PromptAnswers (an array is used in order; its last answer repeats)
 # answers without showing anything. Returns the clicked button text, or $null
-# when the window was closed.
+# when the window was closed. -LinkText/-LinkUrl add a link under the text that
+# opens the page in the browser and leaves the prompt open and unanswered.
 function Show-AppPrompt {
-    param([string]$Id, [string]$Text, [string[]]$Buttons)
+    param([string]$Id, [string]$Text, [string[]]$Buttons, [string]$LinkText = '', [string]$LinkUrl = '')
     if ($null -eq $script:PromptLog) { $script:PromptLog = New-Object System.Collections.ArrayList }
     [void]$script:PromptLog.Add($Id)
     $answers = $script:PromptAnswers
@@ -9173,7 +9176,7 @@ function Show-AppPrompt {
         }
         return $preset
     }
-    $dlg = New-AppPromptForm -Text $Text -Buttons $Buttons
+    $dlg = New-AppPromptForm -Text $Text -Buttons $Buttons -LinkText $LinkText -LinkUrl $LinkUrl
     try {
         $result = $dlg.ShowDialog($form)
         if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.Tag -is [string]) { return [string]$dlg.Tag }
@@ -9181,10 +9184,17 @@ function Show-AppPrompt {
     } finally { $dlg.Dispose() }
 }
 
+# Opens a web page in the default browser. Only a click on a link calls it, never the app by itself.
+function Open-AppLink {
+    param([string]$Url)
+    if ($Url) { Start-Process $Url }
+}
+
 # The prompt window, unshown: 520 logical px wide, a wrapping label whose height
-# follows the text, and the buttons in order, right-aligned under it.
+# follows the text, the optional link under it, and the buttons in order,
+# right-aligned under that.
 function New-AppPromptForm {
-    param([string]$Text, [string[]]$Buttons)
+    param([string]$Text, [string[]]$Buttons, [string]$LinkText = '', [string]$LinkUrl = '')
     $pad = 16; $width = 520; $textWidth = $width - 2 * $pad; $buttonHeight = 30; $gap = 8
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.SuspendLayout()
@@ -9210,6 +9220,22 @@ function New-AppPromptForm {
     $lbl.MaximumSize = [System.Drawing.Size]::new($textWidth, 4096)
     $lbl.Bounds = [System.Drawing.Rectangle]::new($pad, $pad, $textWidth, $lblHeight)
     $top = $pad + $lblHeight + $pad
+    if ($LinkText -and $LinkUrl) {
+        # A link, not a button: it has no DialogResult, so the prompt stays open and unanswered.
+        $lnk = New-Object System.Windows.Forms.LinkLabel
+        $lnk.AutoSize = $false
+        $lnk.UseMnemonic = $false
+        $lnk.Text = $LinkText
+        $lnk.Tag = $LinkUrl
+        $lnk.TabStop = $true
+        $dlg.Controls.Add($lnk)
+        $linkPref = $lnk.GetPreferredSize([System.Drawing.Size]::Empty)
+        $linkW = [Math]::Min($textWidth, [int][Math]::Ceiling($linkPref.Width / $k) + 4)
+        $linkH = [int][Math]::Ceiling($linkPref.Height / $k) + 4
+        $lnk.Bounds = [System.Drawing.Rectangle]::new($pad, $pad + $lblHeight + $gap, $linkW, $linkH)
+        $lnk.Add_LinkClicked({ param($s, $e) try { Open-AppLink ([string]$s.Tag) } catch { } })
+        $top = $lnk.Bottom + $pad
+    }
     $made = @()
     foreach ($label in @($Buttons)) {
         $b = New-Object System.Windows.Forms.Button
@@ -12008,7 +12034,8 @@ function Save-TypedCloudKey {
     return $true
 }
 
-# The notice the first Cloud turn-on asks to accept (spec 5.3). The terms link is $lnkCloudTerms.
+# The notice the first Cloud turn-on asks to accept (spec 5.3). It comes with a link to
+# $script:SonioxTermsUrl, the page $lnkCloudTerms in Settings opens too.
 function Get-CloudNoticeText {
     return (@(
         'The meeting audio is sent to Soniox over the internet.',
@@ -12071,7 +12098,7 @@ function Set-EngineChoice {
         } else {
             $accepted = ($script:Settings['CloudNoticeAccepted'] -eq $true)
             if (-not $accepted) {
-                $answer = Show-AppPrompt -Id 'cloud-notice' -Text (Get-CloudNoticeText) -Buttons @('Accept', 'Decline')
+                $answer = Show-AppPrompt -Id 'cloud-notice' -Text (Get-CloudNoticeText) -Buttons @('Accept', 'Decline') -LinkText 'Soniox Terms of Service' -LinkUrl $script:SonioxTermsUrl
                 if ($answer -eq 'Accept') {
                     $script:Settings['CloudNoticeAccepted'] = $true
                     Export-AppSettings
@@ -14399,7 +14426,7 @@ $rdoEngineCloud.Add_CheckedChanged({ if ($rdoEngineCloud.Checked -and -not $scri
 $btnCloudKeyShow.Add_Click({ Switch-CloudKeyShown })
 $btnCloudKeyTest.Add_Click({ try { Invoke-CloudKeyTest } catch { Stop-CloudKeyTest; $lblCloudKeyStatus.Text = 'The key test could not start.' } })
 $btnCloudKeyDelete.Add_Click({ Remove-CloudKey })
-$lnkCloudTerms.Add_LinkClicked({ try { Start-Process 'https://soniox.com/policies/terms-of-service' } catch { } })
+$lnkCloudTerms.Add_LinkClicked({ try { Open-AppLink $script:SonioxTermsUrl } catch { } })
 $cloudProbeTimer = New-Object System.Windows.Forms.Timer
 $cloudProbeTimer.Interval = 200
 $cloudProbeTimer.Add_Tick({ try { Step-CloudKeyTest } catch { $script:cloudProbe = $null; $cloudProbeTimer.Stop() } })
