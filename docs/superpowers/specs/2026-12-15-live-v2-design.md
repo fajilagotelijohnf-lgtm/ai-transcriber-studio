@@ -45,14 +45,14 @@ They asked for top care: "do not make any mistakes. do your best."
    - Record, the timer and a live-delay pill on top;
    - the action bar at the bottom;
    - all setup behind ⚙ Settings.
-5. **Save after recording**, option B, chosen by the owner. After Stop, a "Tapos na" panel inside the app lets the owner:
+5. **Save after recording**, option B, chosen by the owner. After Stop, a "Finished" panel inside the app lets the owner:
    - name the meeting;
    - pick a folder (the last-used folder is remembered);
    - move every file of the session there, even while the final pass is still running.
 6. **Copy audio with any range**, options A+B+C, all chosen by the owner:
-   - (A) a quick menu: last 1/5/10/30 min, Whole meeting, "Pumili ng oras…";
+   - (A) a quick menu: last 1/5/10/30 min, Whole meeting, "Choose a time range…";
    - (B) a range dialog with a timeline, two handles and from/to times;
-   - (C) select lines in the transcript, then "Copy audio ng napili".
+   - (C) select lines in the transcript, then "Copy audio of selection".
    - The whole meeting always stays one click away.
 
 **Non-goals**
@@ -112,7 +112,7 @@ Research compared:
 ### 4.3 UI, saving and Copy audio
 
 - **UI:** A Focus / B Sidebar / C Dark. **Chosen: A.**
-- **Saving:** A Windows Save As at Stop / B "Tapos na" panel / C choose before Record. **Chosen: B.**
+- **Saving:** A Windows Save As at Stop / B "Finished" panel / C choose before Record. **Chosen: B.**
 - **Copy audio:** A quick menu / B range dialog / C transcript line selection. **Chosen: all three.**
 
 ## 5. Design
@@ -122,9 +122,9 @@ Research compared:
 **Decided by research and the builder; the owner chose the direction.** In order of impact:
 
 1. **Realtime model default and guard.**
-   - The Realtime model dropdown lists Small first and labels it "(inirerekomenda para sa live)".
-   - Medium and larger stay selectable but carry "(mabagal para sa live sa PC na ito)".
-   - The first time the owner starts a recording with a realtime model bigger than Small, the app asks once: "Medium ay mabagal para sa live sa PC na ito. Gamitin ang Small para sa live? (Medium pa rin sa final transcript)", with Oo / Hindi. The answer is remembered.
+   - The Realtime model dropdown lists Small first and labels it "(recommended for live)".
+   - Medium and larger stay selectable but carry "(slow for live on this PC)".
+   - The first time the owner starts a recording with a realtime model bigger than Small, the app asks once: "Medium is slow for live on this PC. Use Small for live? (Medium still makes the final transcript)", with Yes / No. The answer is remembered.
 2. **Language.**
    - The quick language selector on the main bar offers Taglish (default), Tagalog, English and Auto.
    - Taglish sends `language=tl` plus the Taglish prompt, as v1 does.
@@ -178,31 +178,31 @@ Research compared:
   - Amber at 5–15 s.
   - Red above 15 s.
 - **Warning banner.** It appears under the control bar when lag stays above 15 s for 20 s in a row:
-  - If the realtime model is bigger than Small: "Bumabagal ang live (X s). Masyadong mabigat ang model para sa PC na ito." with the button **[Lumipat sa Small ngayon]**.
+  - If the realtime model is bigger than Small: "Live is falling behind (X s). The model is too heavy for this PC." with the button **[Switch to Small now]**.
     - Clicking it restarts whisper-server with Small, using the v1 restart path.
     - Mid-recording, no audio is lost. The master WAV and the ring buffer keep running, and the backlog is transcribed by the new server.
-  - If it is already Small and cloud has a key: "Bumabagal ang live (X s). Puwedeng gamitin ang Cloud (may bayad) sa susunod na recording." with **[Buksan ang Settings]**. It never switches cloud on by itself.
-    - The engine never changes from Local to Cloud mid-recording. While recording, the Live engine section of Settings is read-only and labelled "Mapapalitan pagkatapos ng recording".
+  - If it is already Small and cloud has a key: "Live is falling behind (X s). You can use Cloud (paid) for the next recording." with **[Open Settings]**. It never switches cloud on by itself.
+    - The engine never changes from Local to Cloud mid-recording. While recording, the Live engine section of Settings is read-only and labelled "Can be changed after recording".
     - The only mid-recording engine change is Cloud → Local fallback (§5.3).
-    - "Lumipat sa Small ngayon" is a deliberate restart. It does not use up v1's single automatic restart after a server death.
-  - Otherwise: "Bumabagal ang live (X s). Isara ang ibang mabibigat na app, o bawasan ang Live threads."
+    - "Switch to Small now" is a deliberate restart. It does not use up v1's single automatic restart after a server death.
+  - Otherwise: "Live is falling behind (X s). Close other heavy apps, or lower Live threads."
 - **Hiding the banner.** It hides when the delay has been below 5 s for 10 s, or when the owner clicks ×. After ×, it stays hidden for 5 minutes unless the delay gets worse by another 15 s.
 - **Logging.** A "warning shown" note goes into live-metrics.csv (a `note` column) so it shows up in later analysis.
 
 ### 5.3 Optional cloud engine (Soniox)
 
 - **Settings → Live engine:**
-  - **Local (libre, sa PC mo)**, the default.
-  - **Cloud – Soniox (may bayad, mas mabilis)**.
-- **Turning cloud on** requires an API key. A field with Show/Hide and a **[Subukan]** button that tests the key opens a short stream. The first time it is enabled, a notice must be accepted:
+  - **Local (free, on this PC)**, the default.
+  - **Cloud – Soniox (paid, faster)**.
+- **Turning cloud on** requires an API key. A field with Show/Hide and a **[Test]** button that tests the key opens a short stream. The first time it is enabled, a notice must be accepted:
   - the audio of the meeting goes to Soniox over the internet;
   - it costs about $0.12 per hour, billed to the owner's Soniox account;
   - ask the participants' permission;
   - Soniox says real-time audio is not stored or used for training (with a link to their terms).
 - **Cloud never stays on by itself (owner's decision, 2b + 2c).**
   - The engine choice resets to **Local** every time the app starts. The key stays saved; only the choice resets.
-  - While Cloud is selected, every press of Record first asks: "Gamitin ang Cloud para sa recording na ito? (may bayad, ~$0.12 kada oras; lalabas sa PC ang audio)". The choices are **[Oo, Cloud]**, **[Local na lang]** and **[Cancel]**.
-    - **Local na lang** records with the local engine and leaves the setting on Cloud.
+  - While Cloud is selected, every press of Record first asks: "Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC." The choices are **[Yes, Cloud]**, **[Local instead]** and **[Cancel]**.
+    - **Local instead** records with the local engine and leaves the setting on Cloud.
     - **Cancel** doesn't start the recording.
   - The Record button is the only path that starts a recording (Ctrl+Alt+C is Copy for AI). Any future start path must go through the same prompt.
   - Test harnesses can answer the prompts (cloud, close, startup recovery, Small suggestion) through a test hook, so the hidden smoke runs never block on a modal.
@@ -210,7 +210,7 @@ Research compared:
   - DPAPI `ProtectedData.Protect(…, CurrentUser)` in `%LOCALAPPDATA%\AITranscriberStudio\cloud-key.bin`. ProtectedData is in System.Security.dll, so this code lives in the second Add-Type block or a small helper, not the AudioEngine block.
   - The key is never written to settings.json, logs, status.json, metrics, the MCP output, any command line or the clipboard.
   - The key field is masked by default.
-  - A **[Burahin ang key]** button deletes the key.
+  - A **[Delete key]** button deletes the key.
 - **Streaming (C#, AudioEngine block, own thread).**
   - `ClientWebSocket` to `wss://stt-rt.soniox.com/transcribe-websocket`, with the `Authorization: Bearer` header. The header is required from 2027-01-15, so send only the header.
   - The start message: model `stt-rt-v6` or the current one, language hints `["tl","en"]`, and endpoint detection on with `max_endpoint_delay_ms=500`. Builder: verify the exact `audio_format` value for 16 kHz mono PCM16 LE, and the finalize message, against the current Soniox docs.
@@ -223,9 +223,9 @@ Research compared:
   - The socket is never left open after Stop, app close or a crash. The kill-on-close job object doesn't cover sockets, so the process exit closes it, and a watchdog closes it if no audio was sent for 30 s.
 - **Connection loss (fallback).** Cloud falls back to the local whisper-server engine, not v1's whisper-cli chunk fallback. The local engine starts at the first sample that is not yet final, so the segmenter and transcriber need a start-sample offset.
   - On a dropped connection or an error, reconnect with backoff (1 s, 2 s, 5 s), resuming from the first sample that is not yet final. The ring buffer is at least 120 s, and the master WAV covers anything older.
-  - After 3 failed reconnects, or 20 s without a connection, switch to the local engine for the rest of the meeting, using the existing fallback path. Show "Cloud: nawalan ng koneksyon — lumipat sa Local".
+  - After 3 failed reconnects, or 20 s without a connection, switch to the local engine for the rest of the meeting, using the existing fallback path. Show "Cloud: connection lost — switched to Local".
   - Recording itself never depends on the network.
-- **Cost display.** While cloud is recording, the pill shows "Cloud · 0.9 s · ~$0.03". After Stop, the Tapos na panel shows the estimated cost of the session. The estimate is the streamed seconds × $0.12 / 3600, labelled "tantya".
+- **Cost display.** While cloud is recording, the pill shows "0.9 s · ~$0.03" (Ruling 19: no engine word; the pill tooltip says "Cloud (Soniox): transcript lag and running cost estimate"). After Stop, the Finished panel shows the estimated cost of the session. The estimate is the streamed seconds × $0.12 / 3600, labelled "(estimate)".
 - **Engine abstraction.** Local and cloud both implement one interface (start, stop/drain, delay, failures, partial/commit into `LiveStore`), so the UI, Copy for AI, MCP and metrics don't care which engine is running.
 - **Testing without a key.** Unit tests run against a fake WebSocket server in-process (`HttpListener` with `AcceptWebSocketAsync`, System.dll):
   - token streams with endpoints;
@@ -246,7 +246,7 @@ The owner picked mockup A. Light theme, as today.
   - **Connect AI agent**;
   - **⚙ Settings** on the right.
 - **Control bar:**
-  - a large round-cornered **Record** button: red "● Start Recording", which turns into "■ Stop and Build Transcript";
+  - a large round-cornered **Record** button: red "● Record", which turns into "■ Stop" (and "■ Finish" when capture stopped); one word each so the control bar fits a narrow window (Ruling 19), with the long meaning in the tooltip ("Start recording", "Stop and build the final transcript", "Capture stopped: finish the recording");
   - the timer in large digits;
   - the status pill (§5.2);
   - on the right, a compact source summary ("🎙 Mic · 🔊 Speakers") with live level dots, and the **quick language selector**.
@@ -255,18 +255,18 @@ The owner picked mockup A. Light theme, as today.
 - **Transcript** (it fills the rest):
   - a white rounded panel with timestamped lines; the timestamps are muted grey;
   - the ongoing line follows the §5.1.7 styling;
-  - it auto-scrolls while at the bottom; scrolling up pauses that and shows "↓ Bagong linya";
+  - it auto-scrolls while at the bottom; scrolling up pauses that and shows "↓ New lines";
   - it supports selecting lines (for §5.6 C);
   - it keeps the `$txtLiveFeed` name; the control type may change (RichTextBox or owner-drawn list).
 - **Action bar:**
-  - **Copy for AI ▾** (the v1 menu unchanged: Buong meeting / Huling 5 min / Huling 15 min, plus Ctrl+Alt+C);
+  - **Copy for AI ▾** (the v1 menu: Whole meeting / Last 5 min / Last 15 min, plus Ctrl+Alt+C);
   - **Copy audio ▾** (§5.6);
   - **📷 Snapshot**.
 - **⚙ Settings** opens a panel that slides over the right side of the window, or a modal dialog if sliding proves fragile in WinForms. The builder chooses. It has these sections:
   - **Audio:** Speakers and Mic with checkboxes, device lists, meters and Refresh.
   - **Live engine:** Local / Cloud (§5.3); Realtime model; Live threads.
   - **Final transcript:** Final pass model.
-  - **Wika at bokabularyo:** default language and vocabulary.
+  - **Language and vocabulary:** default language and vocabulary.
   - **Capture:** Snapshots and their target; screen recording.
   - **Saving:** the default folder where recordings are written during the meeting.
   - **Models:** opens the existing Download / Manage Models.
@@ -274,17 +274,17 @@ The owner picked mockup A. Light theme, as today.
 - **Scaling and size.** Everything scales with system DPI (100–200%) and the minimum window size (640×480 today). Nothing may be clipped. The Layout tests are extended for the new controls and DPIs.
 - **Mockup reference:** `.superpowers/brainstorm/1009-1797314805/content/layout.html`, card A. It shows the arrangement, not exact pixels.
 
-### 5.5 Save after recording ("Tapos na" panel, option B)
+### 5.5 Save after recording ("Finished" panel, option B)
 
 - **During recording, nothing changes:** files are written to the default folder from Settings, with v1 names, so crash recovery and MCP keep working.
-- **After Stop**, the transcript area shrinks and the **Tapos na** panel appears above it:
-  - "✓ Tapos na ang recording · 42:10", plus the final-pass progress ("Ginagawa ang final transcript… 63%", or "✓ Final transcript handa na");
+- **After Stop**, the transcript area shrinks and the **Finished** panel appears above it:
+  - "✓ Recording finished · 42:10", plus the final-pass progress ("Making the final transcript… 63%", or "✓ Final transcript ready");
   - the cloud cost estimate if cloud was used;
-  - **Pangalan:** prefilled "Meeting 2026-12-15 10-15" (start date and time), editable;
-  - **I-save sa:** the last folder used (the default folder the first time) with **[Palitan…]**, which opens a FolderBrowserDialog;
+  - **Name:** prefilled "Meeting 2026-12-15 10-15" (start date and time), editable;
+  - **Save to:** the last folder used (the default folder the first time) with **[Change…]**, which opens a FolderBrowserDialog;
   - the list of files that will move: Audio (.wav), Final transcript (.txt), Live notes (transcript.md + status + metrics), Snapshots, Screen recording (.mp4) if any;
-  - **[I-save dito]**, **[Buksan ang folder]** and **[Bagong recording]**.
-- **What "I-save dito" does:**
+  - **[Save here]**, **[Open folder]** and **[New recording]** (**[Hide]** while a recording runs).
+- **What "Save here" does:**
   - **Target names:**
     - `<folder>\<name>.wav`
     - `<folder>\<name> - Transcript.txt`
@@ -292,7 +292,7 @@ The owner picked mockup A. Light theme, as today.
     - `<folder>\<name> - Live\` (the session folder: transcript.md, status.json, live-metrics.csv, snapshots\, audio clips)
   - The name is sanitized: invalid filename characters are replaced, trailing dots and spaces trimmed, Windows reserved names avoided, and the path length checked against the folder.
   - If a target exists, add " (2)", " (3)" and so on to the whole set; never overwrite.
-  - If the final pass is still running, the move waits for it to finish. The panel shows "Ise-save pagkatapos ng final transcript". The owner can type the name and choose the folder while the final pass runs; the panel stays usable during it.
+  - If the final pass is still running, the move waits for it to finish. The panel shows "Will save after the final transcript". The owner can type the name and choose the folder while the final pass runs; the panel stays usable during it.
   - The move also waits for the screen-recording mux to finish.
   - **New recording during the final pass:** allowed (owner: back-to-back meetings happen). See §5.7.
   - **App closed with a save pending:** the pending save goes into a `pending-save.json` next to the settings. The next app start completes it, after any move journal (below). The final pass itself is cancelled on close, as in v1.
@@ -311,7 +311,7 @@ The owner picked mockup A. Light theme, as today.
   - **Interruption:** a move interrupted by a crash or power loss must leave every file in either its old or its new place, never neither. The builder writes a small move journal (`.move.json` in the target) that the next app start completes or rolls back.
   - **Copy audio and Copy for AI** still work after the move (they use the new paths).
   - **The last folder is remembered** in settings (`LastSaveFolder`). The default folder in Settings is unchanged.
-- **If the owner never presses I-save dito,** the files stay where v1 put them. Nothing is lost.
+- **If the owner never presses Save here,** the files stay where v1 put them. Nothing is lost.
 - **Errors** — the folder no longer exists, access denied, disk full, file in use (e.g. the .wav open in a player) — show a plain message and leave everything where it was.
 
 ### 5.6 Copy audio with a range (A+B+C)
@@ -319,21 +319,21 @@ The owner picked mockup A. Light theme, as today.
 Copy audio works on the current session: while recording, and after Stop until a new recording starts. "Whole meeting" is always offered.
 
 - **A. Quick menu** on the Copy audio ▾ button:
-  - Huling 1 min / 5 min / 10 min / 30 min;
-  - Buong meeting;
-  - Pumili ng oras…
+  - Last 1 min / 5 min / 10 min / 30 min;
+  - Whole meeting;
+  - Choose a time range…
   - The button face remembers the last quick choice, like the Copy for AI button.
-- **B. Range dialog** ("Pumili ng oras…"):
+- **B. Range dialog** ("Choose a time range…"):
   - a timeline bar for the whole recording (start to now, or to end) with two draggable handles;
-  - **Mula** and **Hanggang** time fields (HH:mm:ss, wall clock as shown in the transcript), kept in sync with the handles;
+  - **From** and **To** time fields (HH:mm:ss, wall clock as shown in the transcript), kept in sync with the handles;
   - the duration;
   - a preview of the first and last transcript lines inside the range;
-  - **[Buong meeting]** and **[Kopyahin]**.
-  - While recording, the end handle can be "ngayon", which follows the live end.
-  - Invalid ranges (start ≥ end, or outside the recording) disable Kopyahin and show why.
+  - **[Whole meeting]** and **[Copy]**.
+  - While recording, the end handle can be "now", which follows the live end.
+  - Invalid ranges (start ≥ end, or outside the recording) disable Copy and show why.
 - **C. Line selection** in the transcript:
   - select one or more lines (click, Shift+click, drag);
-  - a small floating bar and the right-click menu offer **Copy audio ng napili (N linya)** and **Copy text**;
+  - a small floating bar and the right-click menu offer **Copy audio of selection (N lines)** and **Copy text**;
   - the audio range runs from the first selected line's start to the last selected line's end, using the same sample mapping as v1;
   - the end of a line is the start of the next line, or the line's own end if known.
   - Copy text copies the selected lines in the same `[HH:mm:ss] text` format as Copy for AI.
@@ -365,16 +365,16 @@ The owner sometimes has back-to-back meetings, so Stop must never block the next
   - So live always has the CPU to itself, which protects Goal 1.
   - The suspended processes stay inside the kill-on-close job object, so closing the app still ends them.
 - **UI.**
-  - The Tapos na panel of the earlier meeting stays reachable as a small "Mga natapos na meeting" list: a chip beside the tabs with a count. Each entry shows its state: "Naka-pause habang nagre-record", "Ginagawa… 63%", or "✓ Handa".
-  - Each entry has its own name, folder and I-save dito (§5.5); the save waits for that job.
+  - The Finished panel of the earlier meeting stays reachable as a small "Finished meetings" list: a chip beside the tabs with a count. Each entry shows its state: "Paused while recording", "Working… 63%", or "✓ Ready".
+  - Each entry has its own name, folder and Save here (§5.5); the save waits for that job.
   - The list keeps finished entries until the app closes. Entries with a pending save persist through `pending-save.json`.
 - **App close with jobs queued or paused.**
-  - The app asks: "May final transcript pang ginagawa (N). Isara pa rin? Ang audio at live notes ay naka-save na; ang final transcript ay hindi matatapos."
-  - **Isara:** the v1 behaviour. Jobs are cancelled, and `LiveStore.Finish(null, note)` runs for each, so status.json and MCP say there is no final transcript.
-  - **Huwag isara:** returns to the app.
+  - The app asks: "A final transcript is still being made (N). Close anyway? The audio and live notes are saved; the final transcript will not finish."
+  - **Close:** the v1 behaviour. Jobs are cancelled, and `LiveStore.Finish(null, note)` runs for each, so status.json and MCP say there is no final transcript.
+  - **Keep open:** returns to the app.
   - Pending saves still complete on the next start.
 - **Crash recovery.** As v1: the master WAV and the live files survive. A job that never finished leaves status.json `finished=false` with the stale rule (v1 follow-up 32), so MCP says the recording stopped unexpectedly.
-  - *Builder's call:* on the next start, offer "Gawin ang final transcript ng <name>?" for sessions whose WAV exists but whose final transcript does not.
+  - *Builder's call:* on the next start, offer "Make the final transcript for <name>?" (Yes / No) for sessions whose WAV exists but whose final transcript does not.
 - **MCP and Copy for AI.** Unchanged per session. The pointer `current-session.json` always follows the newest recording, as in v1. An earlier meeting's final pass finishing later must not move the pointer back.
 - **Tests.**
   - Two sessions back to back: A's job is suspended at B's Record, resumes after B's drain, and A then B finish with correct files and status.
@@ -422,7 +422,7 @@ The owner sometimes has back-to-back meetings, so Stop must never block the next
   - **Layout:**
     - the new main screen at 100/125/150/200% DPI and minimum size, with no clipping or overlap;
     - the Settings panel;
-    - the Tapos na panel;
+    - the Finished panel;
     - the range dialog.
   - **Smoke tests:**
     - Run-Smoke and Run-Recording-Smoke updated to the new UI and still passing;
@@ -448,11 +448,13 @@ The owner sometimes has back-to-back meetings, so Stop must never block the next
 
 - Local by default, plus a cloud switch the user turns on ("nasa discretion naman ng user").
 - Main screen layout A (Focus).
-- Save after recording: B ("Tapos na" panel).
+- Save after recording: B ("Finished" panel).
 - Copy audio: A + B + C, always with a whole-meeting option.
 - Add the delay warning.
 - Back-to-back meetings happen: a new recording must be possible while the previous final pass runs (§5.7).
 - Cloud: resets to Local at every app start, and asks at every Record while selected (§5.3, "2b and 2c").
+- **2026-12-15: all UI text is English** (progress.md Rulings 17 and 20). Buttons, labels, prompts, banners, toasts, menus, tooltips, error and status text, file-name prefixes, the MCP tool output and the Copy for AI text are plain English; the literals in this document are the English ones. Not affected: the transcript itself (speech) and the speech-language option "Taglish (Tagalog + English)". Sessions recorded before the change end transcript.md with the old marker "--- tapos na ang recording ---"; the app and the MCP server still read it, and new sessions write "--- recording finished ---".
+- **2026-12-15: the Live tab must not scroll sideways in a 960 px window at 125%** (Ruling 19). The control bar uses one-word Record faces (Record / Stop / Finish, long meaning in the tooltip) and a Cloud lag caption without the engine word, and fits about 700 logical px.
 
 ## 8. Builder's calls in this document (the owner can override)
 
