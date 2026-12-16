@@ -111,7 +111,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog',
  'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
  'Get-CloudEndpoint','Get-CloudKeyPresent','Get-CloudKeyStatusText','Update-CloudKeyStatus','Get-CloudNoticeText','Set-EngineChoice','Sync-EngineRadios',
- 'Invoke-CloudKeyTest','Step-CloudKeyTest','Remove-CloudKey','Test-CloudKeyCopyKey','Initialize-CloudKeyBox','Switch-CloudKeyShown',
+ 'Invoke-CloudKeyTest','Step-CloudKeyTest','Stop-CloudKeyTest','Save-TypedCloudKey','Remove-CloudKey','Test-CloudKeyCopyKey','Initialize-CloudKeyBox','Switch-CloudKeyShown',
  'Resolve-RecordEngine','Get-CloudCostText',
  'Update-LevelDots',
  'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
@@ -508,6 +508,22 @@ function Start-CloudStandIn([int]$Auth=0){
  return $c
 }
 $fallbackTail=' '+[char]0x2014+' switched to Local'
+
+Check 'a cloud recording names Cloud in the stream label' {
+ $c=Start-CloudStandIn
+ $savedSnap=$script:snapActive
+ try{
+  $script:snapActive=$false;$lblStreamInfo.Text='Speakers 48 kHz stereo'
+  $script:liveStore.SetPartial('kumusta');Update-LiveFeed -Force
+  $want=$bullet+' Cloud (Soniox) '+$dot+' lang: Taglish'
+  Require ($lblStreamInfo.Text -ceq $want) "label [$($lblStreamInfo.Text)]"
+  # The snapshot note shows on Cloud as it does on Local.
+  function Get-SnapLabel { 'Zoom Meeting' }
+  $script:snapActive=$true
+  $script:liveStore.SetPartial('kumusta po');Update-LiveFeed -Force
+  Require ($lblStreamInfo.Text -ceq ($want+' '+$dot+' capturing Zoom Meeting')) "label with snapshots [$($lblStreamInfo.Text)]"
+ }finally{$script:snapActive=$savedSnap;$script:liveTranscriber=$null;$script:liveEngine=$null}
+}
 
 Check 'cloud gives up and local takes over from the first non-final sample' {
  $srv=New-Object FakeWhisperServer
@@ -3605,6 +3621,43 @@ public sealed class RejectingSoniox : IDisposable
   Require ($lblCloudKeyStatus.Text -ceq 'Enter a Soniox API key first.' -and $f.Requests -eq $before) "no-key status [$($lblCloudKeyStatus.Text)]"
  }finally{$f.Dispose();$script:CloudEndpointOverride=$null;$script:cloudProbe=$null;$cloudProbeTimer.Stop();Reset-CloudKeyFixture}
 }
+Check 'a typed key that Test says works is saved' {
+ $f=New-Object RejectingSoniox 401
+ try{
+  # Cloud is already selected (the radio cannot fire again) with an old saved key.
+  Reset-CloudKeyFixture
+  $script:CloudEndpointOverride=$f.Url
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-old-A')
+  $script:liveEngineChoice='cloud';$rdoEngineCloud.Checked=$true;$rdoEngineLocal.Checked=$false
+  $txtCloudKey.Text='sk-test-new-B'
+  Invoke-CloudKeyTest
+  Require ($txtCloudKey.ReadOnly) 'the field can change while its key is tested'
+  # The probe answers that the key works.
+  $p=New-Object AudioEngine.CloudProbe;$p.Ok=$true;$p.Code=0;$p.Message=[AudioEngine.CloudTranscriber]::ProbeOkText;$p.Done=$true
+  $script:cloudProbe=$p
+  Step-CloudKeyTest
+  Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-new-B') 'the tested key was not saved'
+  Require ($txtCloudKey.Text -eq '' -and -not $txtCloudKey.ReadOnly) "field [$($txtCloudKey.Text.Length) chars] read-only $($txtCloudKey.ReadOnly)"
+  Require ($lblCloudKeyStatus.Text -ceq 'The key works. Key saved.') "status [$($lblCloudKeyStatus.Text)]"
+  Require ($script:liveEngineChoice -eq 'cloud') 'the choice moved'
+  # A key the probe refuses stays in the field and is not saved.
+  $txtCloudKey.Text='sk-test-bad-C'
+  Invoke-CloudKeyTest
+  $p=New-Object AudioEngine.CloudProbe;$p.Ok=$false;$p.Code=401;$p.Message='The Soniox key is wrong or expired.';$p.Done=$true
+  $script:cloudProbe=$p
+  Step-CloudKeyTest
+  Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-new-B') 'a refused key was saved'
+  Require ($txtCloudKey.Text -ceq 'sk-test-bad-C' -and -not $txtCloudKey.ReadOnly) 'a refused key left the field or kept it read-only'
+  Require ($lblCloudKeyStatus.Text -ceq 'The Soniox key is wrong or expired.') "refused status [$($lblCloudKeyStatus.Text)]"
+  # Delete key during a test: the late answer neither saves nor replaces 'No key'.
+  $txtCloudKey.Text='sk-test-late-D'
+  Invoke-CloudKeyTest
+  Remove-CloudKey
+  Require ($null -eq $script:cloudProbe -and -not $cloudProbeTimer.Enabled -and $btnCloudKeyTest.Enabled -and -not $txtCloudKey.ReadOnly) 'Delete key did not end the running test'
+  Step-CloudKeyTest
+  Require ($lblCloudKeyStatus.Text -ceq 'No key' -and -not [IO.File]::Exists($script:CloudKeyPath)) "after Delete key: status [$($lblCloudKeyStatus.Text)]"
+ }finally{$f.Dispose();$script:CloudEndpointOverride=$null;$script:cloudProbe=$null;$cloudProbeTimer.Stop();$txtCloudKey.ReadOnly=$false;$btnCloudKeyTest.Enabled=$true;Reset-CloudKeyFixture}
+}
 Check 'the key field accepts paste and refuses copy' {
  Use-ClipboardGuard {
   $box=New-Object Windows.Forms.TextBox
@@ -3741,6 +3794,59 @@ Check 'selection survives partial updates' {
   Require ($txtLiveFeed.Text.EndsWith($p)) "partial [$p] not rendered last"
   Require ($txtLiveFeed.SelectionStart -eq $a -and $txtLiveFeed.SelectionLength -eq $len) "selection moved to $($txtLiveFeed.SelectionStart),$($txtLiveFeed.SelectionLength) (was $a,$len) at [$p]"
  }
+}
+Check 'an upward selection keeps its direction across feed updates' {
+ if(-not ('FeedSelDir' -as [type])){
+  Add-Type -TypeDefinition @'
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+// Test-only: sets a directed RichEdit selection (EM_SETSEL anchor, active) and reads the TOM selection flags.
+public static class FeedSelDir
+{
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, out IntPtr l);
+    public static void Set(IntPtr h, int anchor, int active) { SendMessage(h, 0xB1, new IntPtr(anchor), new IntPtr(active)); }
+    // 1 = the start is the active end (tomSelStartActive), 0 = the end is, -1 = unreadable.
+    public static int StartActive(IntPtr h)
+    {
+        IntPtr ole; SendMessage(h, 0x400 + 60, IntPtr.Zero, out ole);
+        if (ole == IntPtr.Zero) return -1;
+        try
+        {
+            Guid iid = new Guid("8CC497C0-A1DF-11CE-8098-00AA0047BE5D"); IntPtr pd;
+            if (Marshal.QueryInterface(ole, ref iid, out pd) != 0) return -1;
+            try
+            {
+                object doc = Marshal.GetObjectForIUnknown(pd);
+                object sel = doc.GetType().InvokeMember("Selection", BindingFlags.GetProperty, null, doc, null);
+                int f = (int)sel.GetType().InvokeMember("Flags", BindingFlags.GetProperty, null, sel, null);
+                Marshal.ReleaseComObject(sel); Marshal.ReleaseComObject(doc);
+                return (f & 1) != 0 ? 1 : 0;
+            }
+            finally { Marshal.Release(pd); }
+        }
+        finally { Marshal.Release(ole); }
+    }
+}
+'@
+ }
+ $s=New-CopyStore 'feed-seldir'
+ $txtLiveFeed.Clear();Reset-LiveFeed;Update-LiveFeed -Force
+ $h=$txtLiveFeed.Handle
+ $a=Get-FeedLineStart 1;$b=(Get-FeedLineStart 3)-1
+ # An upward drag: the anchor at the bottom, the active end at the top.
+ [FeedSelDir]::Set($h,$b,$a)
+ Require ([FeedSelDir]::StartActive($h) -eq 1) "the test selection is not upward: $([FeedSelDir]::StartActive($h))"
+ foreach($p in @('ang','ang budget','ang budget natin')){
+  $s.SetPartial($p);Update-LiveFeed -Force
+  Require ($txtLiveFeed.SelectionStart -eq $a -and $txtLiveFeed.SelectionLength -eq ($b-$a)) "selection moved to $($txtLiveFeed.SelectionStart),$($txtLiveFeed.SelectionLength) (was $a,$($b-$a)) at [$p]"
+  Require ([FeedSelDir]::StartActive($h) -eq 1) "the upward selection turned downward at [$p]"
+ }
+ # A downward selection stays downward.
+ [FeedSelDir]::Set($h,$a,$b)
+ $s.SetPartial('ang budget natin ay');Update-LiveFeed -Force
+ Require ($txtLiveFeed.SelectionStart -eq $a -and $txtLiveFeed.SelectionLength -eq ($b-$a) -and [FeedSelDir]::StartActive($h) -eq 0) 'a downward selection changed'
 }
 Check 'scrolled up: no auto-scroll and New lines shows' {
  $s=New-FeedStore 'feed-scroll' 60
@@ -3982,6 +4088,29 @@ Check 'Record asks every time while Cloud is selected' {
   $fn=$functions|Where-Object Name -eq 'Resolve-RecordEngine'|Select-Object -First 1
   $want="Show-AppPrompt -Id 'cloud-record' -Text '"+$script:t25RecordText+"' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')"
   Require ($fn.Extent.Text.Contains($want)) 'Resolve-RecordEngine does not ask the exact cloud-record prompt'
+ }finally{Reset-CloudKeyFixture}
+}
+Check 'the key never goes through a cmdlet argument' {
+ # PowerShell module logging records New-Object's ArgumentList (event 4103); a static ::new call is not a command.
+ Require (-not ($source -match 'New-Object\s+(?:-TypeName\s+)?AudioEngine\.CloudTranscriber\b')) 'CloudTranscriber is built with New-Object (its ArgumentList holds the key)'
+ Require ($source.Contains('[AudioEngine.CloudTranscriber]::new($audio, $script:liveStore, $o, [string]$key)')) 'Start-LiveEngine does not build CloudTranscriber with ::new'
+}
+Check 'Record with Cloud uses a key typed while Cloud was already selected' {
+ try{
+  # A fallback after a 401 leaves the choice on Cloud; the owner pastes a new key and records.
+  Reset-CloudKeyFixture
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-old-A')
+  $script:liveEngineChoice='cloud';$rdoEngineCloud.Checked=$true;$rdoEngineLocal.Checked=$false
+  $txtCloudKey.Text='sk-test-new-B'
+  $script:PromptAnswers=@{'cloud-record'=@('Local instead','Cancel','Yes, Cloud')}
+  # Local instead and Cancel do not touch the key.
+  Require ((Resolve-RecordEngine) -ceq 'local') 'Local instead did not record locally'
+  Require ($null -eq (Resolve-RecordEngine)) 'Cancel recorded'
+  Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-old-A' -and $txtCloudKey.Text -ceq 'sk-test-new-B') 'Local instead or Cancel saved the typed key'
+  $r=Resolve-RecordEngine
+  Require ($r -ceq 'cloud') "Yes, Cloud gave [$r]"
+  Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-new-B') 'Record uses the old saved key, not the typed one'
+  Require ($txtCloudKey.Text -eq '' -and $lblCloudKeyStatus.Text -ceq 'Key saved') "field [$($txtCloudKey.Text.Length) chars] status [$($lblCloudKeyStatus.Text)]"
  }finally{Reset-CloudKeyFixture}
 }
 

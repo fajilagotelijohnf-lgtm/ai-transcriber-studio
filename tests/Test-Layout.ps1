@@ -260,8 +260,30 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($pw -le ($pillLag.Width / $scale) - 28) ('Lag pill painted caption does not fit: ' + $capText + ' ' + $pw + ' in ' + (($pillLag.Width / $scale) - 28))
                     }
                     Require-Layout ($pillLag.Top -eq $pillLive.Top -and $pillLag.Height -eq $pillLive.Height) 'Lag pill is not aligned with the state pill'
-                    Require-Layout ($lblSources.Text -ceq ('Mic ' + [char]0xB7 + ' Speakers')) ('Sources text: ' + $lblSources.Text)
-                    Require-Layout ((Get-SourceSummaryWidth $lblSources.Compact) -le $lblSources.Width) ('Source summary does not fit: ' + $lblSources.Width)
+                    # The summary follows Settings > Audio: a source turned off reads 'off' and its runs are
+                    # marked Off (greyed and struck); the width never changes.
+                    if (-not (Get-Command Update-SourceSummary -ErrorAction SilentlyContinue)) { throw 'Missing Update-SourceSummary' }
+                    $srcDot = ' ' + [char]0xB7 + ' '
+                    $srcSaved = @($chkMic.Checked, $chkSys.Checked)
+                    try {
+                        foreach ($srcCase in @(@($true,$true,('Mic' + $srcDot + 'Speakers')), @($false,$true,('Mic off' + $srcDot + 'Speakers')),
+                                               @($true,$false,('Mic' + $srcDot + 'Speakers off')), @($false,$false,('Mic off' + $srcDot + 'Speakers off')))) {
+                            $chkMic.Checked = $srcCase[0]; $chkSys.Checked = $srcCase[1]
+                            Update-SourceSummary
+                            Require-Layout ($lblSources.Text -ceq $srcCase[2]) ('Sources text: ' + $lblSources.Text + ', want ' + $srcCase[2])
+                            $srcTip = $tipControlBar.GetToolTip($lblSources)
+                            Require-Layout ($srcTip -like 'Records: *Settings > Audio.') ('Sources tooltip: ' + $srcTip)
+                            foreach ($srcCompact in @($false, $true)) {
+                                $srcRuns = Get-SourceSummaryRuns $srcCompact $srcCase[0] $srcCase[1]
+                                $srcOff = @($srcRuns | Where-Object { $_.Off }).Count
+                                $srcWant = (([int](-not $srcCase[0])) + ([int](-not $srcCase[1]))) * $(if ($srcCompact -or $null -eq $FontIcon) { 1 } else { 2 })
+                                Require-Layout ($srcOff -eq $srcWant) ('Source runs marked off: ' + $srcOff + ', want ' + $srcWant)
+                                $srcAll = Get-SourceSummaryRuns $srcCompact
+                                Require-Layout ((($srcRuns | ForEach-Object { $_.Text }) -join '|') -ceq (($srcAll | ForEach-Object { $_.Text }) -join '|')) 'The off text differs from the on text (the width would change)'
+                            }
+                            Require-Layout ((Get-SourceSummaryWidth $lblSources.Compact) -le $lblSources.Width) ('Source summary does not fit: ' + $lblSources.Width)
+                        }
+                    } finally { $chkMic.Checked = $srcSaved[0]; $chkSys.Checked = $srcSaved[1]; Update-SourceSummary }
                     # Ruling 22: every language name (the four quick choices and the fifth a saved v1 code
                     # adds) fits the selector's real item area: the combo less its drop button and edges,
                     # as GetComboBoxInfo reports it. A probe with the same style, font and width is

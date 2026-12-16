@@ -6240,6 +6240,47 @@ namespace ScreenTools
         {
             SendMessage(hWnd, EM_LINESCROLL, IntPtr.Zero, new IntPtr(lines));
         }
+
+        const int EM_SETSEL = 0x00B1;
+        const int EM_GETOLEINTERFACE = 0x0400 + 60;
+        const int tomSelStartActive = 1;
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, out IntPtr lParam);
+
+        // True when the selection's active end (the end a drag, Shift+arrow or Shift+click moves) is
+        // its start: an upward selection. Read from the TOM selection (ITextDocument through
+        // EM_GETOLEINTERFACE); false when it cannot be read.
+        public static bool SelectionStartActive(IntPtr hWnd)
+        {
+            IntPtr ole = IntPtr.Zero, doc = IntPtr.Zero;
+            object rcw = null, sel = null;
+            try
+            {
+                SendMessage(hWnd, EM_GETOLEINTERFACE, IntPtr.Zero, out ole);
+                if (ole == IntPtr.Zero) return false;
+                Guid iid = new Guid("8CC497C0-A1DF-11CE-8098-00AA0047BE5D");   // ITextDocument
+                if (Marshal.QueryInterface(ole, ref iid, out doc) != 0 || doc == IntPtr.Zero) return false;
+                rcw = Marshal.GetObjectForIUnknown(doc);
+                sel = rcw.GetType().InvokeMember("Selection", System.Reflection.BindingFlags.GetProperty, null, rcw, null);
+                if (sel == null) return false;
+                object f = sel.GetType().InvokeMember("Flags", System.Reflection.BindingFlags.GetProperty, null, sel, null);
+                return (Convert.ToInt32(f) & tomSelStartActive) != 0;
+            }
+            catch (Exception) { return false; }
+            finally
+            {
+                if (sel != null && Marshal.IsComObject(sel)) Marshal.ReleaseComObject(sel);
+                if (rcw != null && Marshal.IsComObject(rcw)) Marshal.ReleaseComObject(rcw);
+                if (doc != IntPtr.Zero) Marshal.Release(doc);
+                if (ole != IntPtr.Zero) Marshal.Release(ole);
+            }
+        }
+
+        // Selects from anchor to active (EM_SETSEL keeps the order: active < anchor makes the start
+        // the active end, as an upward drag leaves it).
+        public static void SelectRange(IntPtr hWnd, int anchor, int active)
+        {
+            SendMessage(hWnd, EM_SETSEL, new IntPtr(anchor), new IntPtr(active));
+        }
     }
 }
 '@
@@ -7005,21 +7046,49 @@ function Get-PaintTextWidth {
     finally { $sf.Dispose() }
 }
 
-# The control bar's source summary as runs of @{ Text; Font }: the MDL2 mic (E720) and speaker
-# (E767) glyphs with 'Mic' and 'Speakers'; Compact keeps the glyphs only. Plain text when the
-# icon font is missing.
+# The control bar's source summary as runs of @{ Text; Font; Off }: the MDL2 mic (E720) and
+# speaker (E767) glyphs with 'Mic' and 'Speakers'; Compact keeps the glyphs only. Plain text when
+# the icon font is missing. Off marks the runs of a source turned off in Settings > Audio (the
+# paint greys and strikes them); the text, and so the width, is the same either way.
 function Get-SourceSummaryRuns {
-    param([bool]$Compact)
+    param([bool]$Compact, [bool]$MicOn = $true, [bool]$SysOn = $true)
     $dot = [string][char]0xB7
+    $sep = @{ Text = $dot; Font = $FontUI; Off = $false }
     if ($null -eq $FontIcon) {
-        if ($Compact) { return ,@(@{ Text = ('Mic ' + $dot + ' Spk'); Font = $FontUI }) }
-        return ,@(@{ Text = ('Mic ' + $dot + ' Speakers'); Font = $FontUI })
+        $spkWord = if ($Compact) { 'Spk' } else { 'Speakers' }
+        return ,@(@{ Text = 'Mic'; Font = $FontUI; Off = -not $MicOn }, $sep, @{ Text = $spkWord; Font = $FontUI; Off = -not $SysOn })
     }
-    $mic = @{ Text = [string][char]0xE720; Font = $FontIcon }
-    $spk = @{ Text = [string][char]0xE767; Font = $FontIcon }
-    $sep = @{ Text = $dot; Font = $FontUI }
+    $mic = @{ Text = [string][char]0xE720; Font = $FontIcon; Off = -not $MicOn }
+    $spk = @{ Text = [string][char]0xE767; Font = $FontIcon; Off = -not $SysOn }
     if ($Compact) { return ,@($mic, $sep, $spk) }
-    return ,@($mic, @{ Text = 'Mic'; Font = $FontUI }, $sep, $spk, @{ Text = 'Speakers'; Font = $FontUI })
+    return ,@($mic, @{ Text = 'Mic'; Font = $FontUI; Off = -not $MicOn }, $sep, $spk, @{ Text = 'Speakers'; Font = $FontUI; Off = -not $SysOn })
+}
+
+# Which sources Record will capture: @{ Mic; Sys } from the Settings > Audio check boxes (on
+# before they exist).
+function Get-SourceStates {
+    return @{
+        Mic = ($null -eq $chkMic -or [bool]$chkMic.Checked)
+        Sys = ($null -eq $chkSys -or [bool]$chkSys.Checked)
+    }
+}
+
+# The source summary's accessible text and tooltip, and a repaint of it and the level dots.
+# Runs when Settings > Audio turns a source on or off.
+function Update-SourceSummary {
+    if ($null -eq $lblSources -or $lblSources.IsDisposed) { return }
+    $on = Get-SourceStates
+    $dot = [string][char]0xB7
+    $mic = if ($on.Mic) { 'Mic' } else { 'Mic off' }
+    $spk = if ($on.Sys) { 'Speakers' } else { 'Speakers off' }
+    $text = $mic + ' ' + $dot + ' ' + $spk
+    if ($lblSources.Text -cne $text) { $lblSources.Text = $text }
+    if ($null -ne $tipControlBar) {
+        $tip = 'Records: ' + $(if ($on.Mic -and $on.Sys) { 'Mic and Speakers' } elseif ($on.Mic) { 'Mic only (Speakers off)' } elseif ($on.Sys) { 'Speakers only (Mic off)' } else { 'nothing (Mic and Speakers off)' }) + '. Change in Settings > Audio.'
+        if ($tipControlBar.GetToolTip($lblSources) -cne $tip) { $tipControlBar.SetToolTip($lblSources, $tip) }
+    }
+    $lblSources.Invalidate()
+    if ($null -ne $picLevels -and -not $picLevels.IsDisposed) { $picLevels.Invalidate() }
 }
 
 # Physical width of the source summary as its paint draws it (runs 3 px apart), plus a little room.
@@ -7297,7 +7366,8 @@ $pillLag.Visible = $false
 $pnlControl.Controls.Add($pillLag)
 
 # Source summary "Mic . Speakers" with the MDL2 mic (E720) and speaker (E767) glyphs, drawn by
-# its own paint from Get-SourceSummaryRuns; Compact (glyphs only) when the bar is narrow.
+# its own paint from Get-SourceSummaryRuns; Compact (glyphs only) when the bar is narrow. A source
+# turned off in Settings > Audio is greyed and struck through (Update-SourceSummary).
 $lblSources = New-Object System.Windows.Forms.Label
 $lblSources.AutoSize = $false
 $lblSources.Text = 'Mic ' + [char]0xB7 + ' Speakers'
@@ -7322,14 +7392,25 @@ $lblSources.Add_Paint({
         $sf = New-Object System.Drawing.StringFormat
         $sf.LineAlignment = 'Center'; $sf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
         $br = New-Object System.Drawing.SolidBrush($s.ForeColor)
+        $offBr = New-Object System.Drawing.SolidBrush($Theme.InkMuted)
+        $offPen = New-Object System.Drawing.Pen($Theme.InkMuted, [single]1.2)
+        $on = Get-SourceStates
+        $runs = Get-SourceSummaryRuns $s.Compact $on.Mic $on.Sys   # one array (the function returns it whole)
         $x = [single]0
-        foreach ($run in (Get-SourceSummaryRuns $s.Compact)) {
+        for ($ri = 0; $ri -lt $runs.Count; $ri++) {
+            $run = $runs[$ri]
             $f = Get-AppPaintFont $run.Font
             $w = $g.MeasureString($run.Text, $f, [System.Drawing.PointF]::Empty, $sf).Width
-            $g.DrawString($run.Text, $f, $br, [System.Drawing.RectangleF]::new($x, 0, $w + 1, $paintH), $sf)
+            $g.DrawString($run.Text, $f, $(if ($run.Off) { $offBr } else { $br }), [System.Drawing.RectangleF]::new($x, 0, $w + 1, $paintH), $sf)
+            if ($run.Off) {
+                # Struck through, joined to the next run of the same source.
+                $x2 = $x + $w
+                if ($ri + 1 -lt $runs.Count -and $runs[$ri + 1].Off) { $x2 += 3 }
+                $g.DrawLine($offPen, $x + 1, [single]($paintH / 2), [single]($x2 - 1), [single]($paintH / 2))
+            }
             $x += $w + 3
         }
-        $br.Dispose(); $sf.Dispose()
+        $br.Dispose(); $offBr.Dispose(); $offPen.Dispose(); $sf.Dispose()
     } finally { $g.Restore($paintState) }
 })
 $pnlControl.Controls.Add($lblSources)
@@ -7357,10 +7438,18 @@ $picLevels.Add_Paint({
         $t = @($s.Tag)
         if ($t.Count -ge 2) { $lv = @([double]$t[0], [double]$t[1]) }
         $vals = @($lv[1], $lv[0])
+        $src = Get-SourceStates
+        $srcOn = @($src.Mic, $src.Sys)
         $cy = $paintH / 2
         for ($i = 0; $i -lt 2; $i++) {
             $v = [Math]::Max(0.0, [Math]::Min(1.0, $vals[$i]))
             $cx = 7 + ($i * 13)
+            if (-not $srcOn[$i]) {
+                # A source turned off: an empty ring, not the grey dot of a quiet source.
+                $rp = New-Object System.Drawing.Pen((C 203 213 225), [single]1.2)
+                $g.DrawEllipse($rp, [single]($cx - 3.5), [single]($cy - 3.5), [single]7, [single]7); $rp.Dispose()
+                continue
+            }
             if ($v -gt 0.01) {
                 $k = [Math]::Min(1.0, [Math]::Sqrt($v) * 1.6)
                 $halo = 4 + (3 * $k)
@@ -8133,6 +8222,7 @@ $vuSys.Anchor = 'Top,Left,Right'
 $secAudio.Controls.Add($vuSys)
 $chkMic = New-AppCheck -Text 'Mic (your voice)' -X 20 -Y 160 -Checked ([bool]$script:Settings.UseMic)
 $secAudio.Controls.Add($chkMic)
+Update-SourceSummary
 $cmbInputDev = New-AppCombo -X 20 -Y 186 -W ($SettingsSecW - 45)
 $cmbInputDev.Anchor = 'Top,Left,Right'
 $secAudio.Controls.Add($cmbInputDev)
@@ -8537,8 +8627,9 @@ function Add-Line {
 # $txtLiveFeed holds one paragraph per line, joined by line breaks with none after the last, so
 # $script:feedLineMap has exactly one entry per $txtLiveFeed.Lines entry: the LiveLine index, or -1
 # for an info line and for the ongoing (partial) line, which is always last.
-# Every edit runs between Enter-FeedEdit and Exit-FeedEdit: redraw off, the user's selection and
-# scroll position put back, and the view follows the end only when it was at the end before.
+# Every edit runs between Enter-FeedEdit and Exit-FeedEdit: redraw off, the user's selection (with
+# its direction) and scroll position put back, and the view follows the end only when it was at
+# the end before.
 # Read-only RichTextBoxes ignore SelectedText edits, so removals lift ReadOnly for that instant.
 $script:feedPartialStart = -1   # where the ongoing line (with its leading line break) starts, -1 = none
 $script:feedLineMap = New-Object 'System.Collections.Generic.List[int]'
@@ -8563,6 +8654,8 @@ function Enter-FeedEdit {
     $h = $Box.Handle
     $st = @{
         Start = $Box.SelectionStart; Length = $Box.SelectionLength
+        # An upward selection (drag or Shift+click above) keeps its direction across the edit.
+        StartActive = [bool]($Box.SelectionLength -gt 0 -and [ScreenTools.FeedNative]::SelectionStartActive($h))
         Scroll = [ScreenTools.FeedNative]::GetScrollPos($h)
         Top = $Box.GetCharIndexFromPosition([System.Drawing.Point]::new(0, 0))
         AtBottom = [bool](Test-FeedAtBottom $Box)
@@ -8585,7 +8678,8 @@ function Exit-FeedEdit {
         $n = $Box.TextLength
         if ($start -gt $n) { $start = $n }
         if ($start + $len -gt $n) { $len = $n - $start }
-        $Box.Select($start, $len)
+        if ($State.StartActive -and $len -gt 0) { [ScreenTools.FeedNative]::SelectRange($h, $start + $len, $start) }
+        else { $Box.Select($start, $len) }
         if ($State.AtBottom) { [ScreenTools.FeedNative]::ScrollToBottom($h) }
         else {
             $top = [Math]::Max(0, [int]$State.Top - $removed)
@@ -9454,7 +9548,8 @@ function Start-LiveEngine {
             $o.StartSample = [long]$script:liveResumeSample
             $o.MetricsCsvPath = Join-Path $SessionDir 'live-metrics.csv'
             $audio = New-Object AudioEngine.CoreAudioLiveAudio
-            $t = New-Object AudioEngine.CloudTranscriber($audio, $script:liveStore, $o, [string]$key)
+            # ::new, not New-Object: module logging (event 4103) would record New-Object's arguments, key included.
+            $t = [AudioEngine.CloudTranscriber]::new($audio, $script:liveStore, $o, [string]$key)
             $key = $null
             $t.Start()
         } catch {
@@ -11294,6 +11389,10 @@ function Update-LiveFeed {
     elseif ($script:liveEngine -eq 'server') {
         $text = '{0} {1} {2} lang: {3}' -f [char]0x25CF, $script:liveEngine, [char]0xB7, $store.Info.LanguageLabel
         $text += $snapText
+    } elseif ($script:liveEngine -eq 'cloud') {
+        # Spec 5.3: the paid engine is named on screen for the whole recording, not only in a tooltip.
+        $text = '{0} Cloud (Soniox) {1} lang: {2}' -f [char]0x25CF, [char]0xB7, $store.Info.LanguageLabel
+        $text += $snapText
     } else { return }
     if ($lblStreamInfo.Text -ne $text) { $lblStreamInfo.Text = $text }
     if ($lblStreamInfo.ForeColor -ne $color) { $lblStreamInfo.ForeColor = $color }
@@ -11731,6 +11830,17 @@ function Update-CloudKeyStatus {
     if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = Get-CloudKeyStatusText }
 }
 
+# Saves a key typed in the field with DPAPI (replacing the saved one) and clears the field. $true
+# when a key was saved, $false when the field is empty; throws when the save fails (the field keeps
+# the key). Callers: turning Cloud on, a Test that says the key works, and Record with 'Yes, Cloud'.
+function Save-TypedCloudKey {
+    $typed = if ($null -ne $txtCloudKey) { ([string]$txtCloudKey.Text).Trim() } else { '' }
+    if (-not $typed) { return $false }
+    try { [CloudKey.KeyStore]::Save($script:CloudKeyPath, $typed) } finally { $typed = $null }
+    $txtCloudKey.Text = ''
+    return $true
+}
+
 # The notice the first Cloud turn-on asks to accept (spec 5.3). The terms link is $lnkCloudTerms.
 function Get-CloudNoticeText {
     return (@(
@@ -11744,12 +11854,15 @@ function Get-CloudNoticeText {
 # Spec 5.3 "asks at every Record while selected": the engine for the recording Record is starting.
 # 'local', 'cloud', or $null (do not record). Local never asks. While Cloud is selected every Record
 # asks; 'Local instead' records locally and leaves the choice on Cloud. Cloud also needs a key that
-# still loads; the key itself is not kept here (Start-LiveEngine loads it again).
+# still loads (a key still in the field is saved first); the key itself is not kept here
+# (Start-LiveEngine loads it again).
 function Resolve-RecordEngine {
     if ($script:liveEngineChoice -ne 'cloud') { return 'local' }
     $answer = Show-AppPrompt -Id 'cloud-record' -Text 'Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')
     if ($answer -eq 'Local instead') { return 'local' }
     if ($answer -ne 'Yes, Cloud') { return $null }
+    # A key typed while Cloud was already selected (say after a wrong-key fallback) is the one to use.
+    try { if (Save-TypedCloudKey) { Update-CloudKeyStatus } } catch { if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Could not save the key.' } }
     $key = $null
     try { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) } catch { $key = $null }
     $ok = -not [string]::IsNullOrEmpty($key)
@@ -11781,15 +11894,8 @@ function Sync-EngineRadios {
 function Set-EngineChoice {
     param([ValidateSet('local', 'cloud')][string]$Choice)
     if ($Choice -eq 'cloud' -and -not $script:recordingSessionActive) {
-        $typed = if ($null -ne $txtCloudKey) { ([string]$txtCloudKey.Text).Trim() } else { '' }
         $saved = $true
-        if ($typed) {
-            try {
-                [CloudKey.KeyStore]::Save($script:CloudKeyPath, $typed)
-                $txtCloudKey.Text = ''
-            } catch { $saved = $false }
-        }
-        $typed = $null
+        try { [void](Save-TypedCloudKey) } catch { $saved = $false }
         Update-CloudKeyStatus
         if (-not $saved) {
             if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Could not save the key.' }
@@ -11818,29 +11924,49 @@ function Set-EngineChoice {
 }
 
 # Test: a short stream with the typed key, or else the saved one (CloudTranscriber.BeginTest);
-# $cloudProbeTimer shows the plain answer. The key goes only to BeginTest.
+# $cloudProbeTimer shows the plain answer. The key goes only to BeginTest. A typed key is held
+# read-only in the field while it is tested, and saved by Step-CloudKeyTest when it works.
+$script:cloudProbeTyped = $false
 function Invoke-CloudKeyTest {
     $key = if ($null -ne $txtCloudKey) { ([string]$txtCloudKey.Text).Trim() } else { '' }
+    $script:cloudProbeTyped = [bool]$key
     if (-not $key) { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) }
     $script:cloudProbe = [AudioEngine.CloudTranscriber]::BeginTest((Get-CloudEndpoint), [string]$key)
     $key = $null
+    if ($script:cloudProbeTyped) { $txtCloudKey.ReadOnly = $true }
     if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Testing the key' + [char]0x2026 }
     if ($null -ne $btnCloudKeyTest) { $btnCloudKeyTest.Enabled = $false }
     if ($null -ne $cloudProbeTimer) { $cloudProbeTimer.Start() }
 }
 
-# $cloudProbeTimer tick (200 ms).
+# Ends a key test: the timer stops, the field is editable again and Test comes back.
+function Stop-CloudKeyTest {
+    $script:cloudProbe = $null
+    $script:cloudProbeTyped = $false
+    if ($null -ne $cloudProbeTimer) { $cloudProbeTimer.Stop() }
+    if ($null -ne $txtCloudKey) { $txtCloudKey.ReadOnly = $false }
+    if ($null -ne $btnCloudKeyTest) { $btnCloudKeyTest.Enabled = -not $script:engineSectionLocked }
+}
+
+# $cloudProbeTimer tick (200 ms). A typed key that works is saved (DPAPI) and the field cleared,
+# so the next Record uses it even when Cloud was already selected.
 function Step-CloudKeyTest {
     $p = $script:cloudProbe
     if ($null -ne $p -and -not $p.Done) { return }
-    $script:cloudProbe = $null
-    if ($null -ne $cloudProbeTimer) { $cloudProbeTimer.Stop() }
-    if ($null -ne $btnCloudKeyTest) { $btnCloudKeyTest.Enabled = -not $script:engineSectionLocked }
-    if ($null -ne $p -and $null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = [string]$p.Message }
+    $typed = $script:cloudProbeTyped
+    Stop-CloudKeyTest
+    if ($null -eq $p) { return }
+    $msg = [string]$p.Message
+    if ($p.Ok -and $typed) {
+        try { if (Save-TypedCloudKey) { $msg += ' Key saved.' } } catch { $msg += ' Could not save the key.' }
+    }
+    if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = $msg }
 }
 
-# Delete key: the saved key and a typed one go, and the choice goes back to Local.
+# Delete key: the saved key and a typed one go, a running test is dropped, and the choice goes
+# back to Local.
 function Remove-CloudKey {
+    Stop-CloudKeyTest
     [void][CloudKey.KeyStore]::Delete($script:CloudKeyPath)
     if ($null -ne $txtCloudKey) { $txtCloudKey.Text = '' }
     [void](Set-EngineChoice -Choice 'local')
@@ -14038,8 +14164,8 @@ $form.Add_DragDrop({
 })
 
 $btnRefreshDev.Add_Click({ Update-DeviceLists; Sync-MicMonitor })
-$chkMic.Add_CheckedChanged({ Sync-MicMonitor })
-$chkSys.Add_CheckedChanged({ })
+$chkMic.Add_CheckedChanged({ Sync-MicMonitor; Update-SourceSummary })
+$chkSys.Add_CheckedChanged({ Update-SourceSummary })
 $cmbInputDev.Add_SelectedIndexChanged({ Sync-MicMonitor })
 $cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang; if ($script:recordingSessionActive) { Update-LiveLanguage } })
 $cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
@@ -14047,7 +14173,7 @@ $cmbLiveThreads.Add_SelectedIndexChanged({ Set-LiveThreadsSetting })
 $rdoEngineLocal.Add_CheckedChanged({ if ($rdoEngineLocal.Checked -and -not $script:engineRadioSyncing) { try { [void](Set-EngineChoice -Choice 'local') } catch { Sync-EngineRadios } } })
 $rdoEngineCloud.Add_CheckedChanged({ if ($rdoEngineCloud.Checked -and -not $script:engineRadioSyncing) { try { [void](Set-EngineChoice -Choice 'cloud') } catch { Sync-EngineRadios } } })
 $btnCloudKeyShow.Add_Click({ Switch-CloudKeyShown })
-$btnCloudKeyTest.Add_Click({ try { Invoke-CloudKeyTest } catch { $script:cloudProbe = $null; $lblCloudKeyStatus.Text = 'The key test could not start.'; $btnCloudKeyTest.Enabled = -not $script:engineSectionLocked } })
+$btnCloudKeyTest.Add_Click({ try { Invoke-CloudKeyTest } catch { Stop-CloudKeyTest; $lblCloudKeyStatus.Text = 'The key test could not start.' } })
 $btnCloudKeyDelete.Add_Click({ Remove-CloudKey })
 $lnkCloudTerms.Add_LinkClicked({ try { Start-Process 'https://soniox.com/policies/terms-of-service' } catch { } })
 $cloudProbeTimer = New-Object System.Windows.Forms.Timer
