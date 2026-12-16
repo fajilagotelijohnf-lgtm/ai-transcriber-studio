@@ -276,7 +276,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             Assert-RecordingSmoke ($txtLiveFeed.Text -notmatch 'Cancelled by user') ('The stop was cancelled instead of finished: '+$txtLiveFeed.Text)
             $script:recordingSmokeResult.CloseDeferred=$true
         } elseif ($Case -in @('SingleModel','MultipleModels')) {
-            Assert-RecordingSmoke ($pillLive.Caption -eq 'COMPLETE') ('Recording final pass did not complete. '+$txtLiveFeed.Text)
+            Assert-RecordingSmoke ($pillLive.Caption -eq 'Complete') ('Recording final pass did not complete. '+$txtLiveFeed.Text)
             foreach ($item in $selection) { Assert-RecordingSmoke (-not [string]::IsNullOrWhiteSpace($item.File)) 'An installed model could not be selected' }
             Assert-RecordingSmoke (Test-Path -LiteralPath $transcript -PathType Leaf) ('No final transcript. '+$txtLiveFeed.Text)
             $text=Get-Content -LiteralPath $transcript -Raw -Encoding UTF8
@@ -288,7 +288,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             $script:recordingSmokeResult.Json=$json
             $script:recordingSmokeResult.Segments=@($parsed.transcription).Count
         } else {
-            Assert-RecordingSmoke ($pillLive.Caption -ne 'COMPLETE' -and -not (Test-Path -LiteralPath $transcript)) 'A failed final pass reported success or wrote a transcript'
+            Assert-RecordingSmoke ($pillLive.Caption -ne 'Complete' -and -not (Test-Path -LiteralPath $transcript)) 'A failed final pass reported success or wrote a transcript'
             $expected= switch ($Case) {
                 'ZeroModels' { 'model' }
                 'MissingEngine' { 'whisper-cli.exe.*not found|not found.*whisper-cli.exe' }
@@ -297,7 +297,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
                 'MissingModel' { 'model|failed|exit' }
             }
             Assert-RecordingSmoke ($txtLiveFeed.Text -match '\[error\]' -and $txtLiveFeed.Text -match $expected) ('Missing actionable error diagnostic. '+$txtLiveFeed.Text)
-            Assert-RecordingSmoke ($pillLive.Caption -eq 'FAILED') 'Failed finalization did not display its failure state'
+            Assert-RecordingSmoke ($pillLive.Caption -eq 'Failed') 'Failed finalization did not display its failure state'
             if ($Case -eq 'ZeroModels') {
                 foreach ($item in $selection) { Assert-RecordingSmoke ($null -eq $item.File) 'Zero-model selection returned a model' }
             }
@@ -332,7 +332,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
     }
 })
 # Prompt answers are preset before the app loads (its STATE keeps a preset table).
-if ($Case -eq 'CloseWithFinalPass') { $script:PromptAnswers=@{'close-jobs'=@('Keep open','Close')} }
+if ($Case -eq 'CloseWithFinalPass') { $script:PromptAnswers=@{'close-jobs'=@('Keep Open','Close')} }
 # A close during Stop's drain finishes the Stop first; the close that follows asks about its final pass.
 if ($Case -eq 'CloseDuringFinalization') { $script:PromptAnswers=@{'close-jobs'='Close'} }
 # A failed BackToBack check closes with jobs still running; answer instead of hanging hidden.

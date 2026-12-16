@@ -111,7 +111,7 @@ $allowed = @('h264_qsv', 'h264_nvenc', 'h264_amf', 'h264_mf', 'libx264')
 Check 'source: settings, checkbox, stop order and closing are wired' {
     Require ($source.Contains("RecordScreen = `$false")) 'RecordScreen default $false missing from settings'
     Require ($source.Contains('$script:Settings.RecordScreen = [bool]$chkScreenRec.Checked')) 'RecordScreen is not saved at close'
-    Require ($source -match '\$chkScreenRec = New-AppCheck -Text ''Also record the screen \(\.mp4\)''') 'checkbox text'
+    Require ($source -match '\$chkScreenRec = New-AppCheck -Text ''Also Record the Screen \(\.mp4\)''') 'checkbox text'
     Require ($source.Contains('$secCapture.Controls.Add($chkScreenRec)')) 'checkbox not in the Capture section of Settings'
     $start = $source.IndexOf('$btnRecord.Add_Click(')
     $stop = $source.IndexOf('# ---------------- stop ----------------', $start)
@@ -195,7 +195,7 @@ Check 'DXGI output index is resolved from the monitor device name (ruling 21)' {
 
 Check 'record args: ddagrab for a monitor, gfxcapture for a window, 5 fps, encoder options, mkv out' {
     $primary = [Array]::IndexOf([System.Windows.Forms.Screen]::AllScreens, [System.Windows.Forms.Screen]::PrimaryScreen)
-    $mon = [pscustomobject]@{ Kind = 'monitor'; Index = $primary; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main monitor'; Short = 'Main monitor' }
+    $mon = [pscustomobject]@{ Kind = 'monitor'; Index = $primary; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main Monitor'; Short = 'Main Monitor' }
     $out = Join-Path $fixture 'Recording_x_screen.mkv'
     $n = (Resolve-DdaOutput -ScreenIndex $primary).Index
     $line = Get-ScreenRecordArgs -Target $mon -Encoder 'libx264' -OutPath $out
@@ -336,7 +336,7 @@ try {
         Require (-not [IO.File]::Exists($job.Mkv)) 'mkv must be deleted after a good mux'
         $info = Get-MediaInfo $mp4
         Require ($info -match 'Video: h264' -and $info -match 'Audio: aac') ('mp4 streams: ' + $info)
-        Require (@($script:feed | Where-Object { $_ -like ('Screen recording saved: *' + 'Recording_ui.mp4') }).Count -eq 1) ('feed: ' + ($script:feed -join ' | '))
+        Require (@($script:feed | Where-Object { $_ -like ('Screen Recording Saved: *' + 'Recording_ui.mp4') }).Count -eq 1) ('feed: ' + ($script:feed -join ' | '))
         Require ($script:maxTickMs -lt 300) ('a tick took ' + $script:maxTickMs + ' ms')
         Require (-not $screenTimer.Enabled) 'timer stops when no job is left'
         Write-Output ('INFO max tick ' + $script:maxTickMs + ' ms; offset ' + $job.Offset + ' s')
@@ -420,9 +420,9 @@ try {
         Step-Until { $job.State -ne 'stopping' } 10 'the 5 s kill'
         Require ($sw.Elapsed.TotalSeconds -ge 4.5 -and $job.Killed) ('left stopping after ' + $sw.Elapsed.TotalSeconds + ' s, killed=' + $job.Killed)
         Step-Until { $script:screenJobs.Count -eq 0 } 30 'the job to finish'
-        $line = '[warning] The window did not respond ' + [char]0x2014 + ' the end of the screen recording may be missing'
+        $line = '[Warning] The window did not respond ' + [char]0x2014 + ' the end of the screen recording may be missing.'
         Require (@($script:feed | Where-Object { $_ -eq $line }).Count -eq 1) ('feed: ' + ($script:feed -join ' | '))
-        $outcome = @($script:feed | Where-Object { $_ -like 'Screen recording saved:*' -or $_ -like '*is kept:*' -or $_ -like '*produced no video*' })
+        $outcome = @($script:feed | Where-Object { $_ -like 'Screen Recording Saved:*' -or $_ -like '*is kept:*' -or $_ -like '*produced no video*' })
         Require ($outcome.Count -eq 1) ('one outcome line expected, feed: ' + ($script:feed -join ' | '))
         Write-Output ('INFO stuck window outcome: ' + $outcome[0])
         $flip.Start()
@@ -460,7 +460,7 @@ try {
 
     Check 'real ddagrab capture of the primary monitor: q, exit 0, playable (deleted after, ruling 17)' {
         $primary = [Array]::IndexOf([System.Windows.Forms.Screen]::AllScreens, [System.Windows.Forms.Screen]::PrimaryScreen)
-        $mon = [pscustomobject]@{ Kind = 'monitor'; Index = $primary; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main monitor'; Short = 'Main monitor' }
+        $mon = [pscustomobject]@{ Kind = 'monitor'; Index = $primary; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main Monitor'; Short = 'Main Monitor' }
         $mkv = Join-Path $fixture 'dda_screen.mkv'
         $r = New-Object AudioEngine.ProcRunner
         try {

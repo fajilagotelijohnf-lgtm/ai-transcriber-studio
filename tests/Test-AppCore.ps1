@@ -47,7 +47,7 @@ Check 'Resolve-Language maps taglish to tl and keeps .en forcing' {
  Require ((Resolve-Language -Model $null -Requested 'taglish') -eq 'tl') 'null model taglish'
 }
 Check 'Get-LangCode maps every combo item' {
- $map=[ordered]@{'Auto detect (lock)'='auto';'Taglish (Tagalog + English)'='taglish';'Filipino / Tagalog'='tl';'English'='en';'Spanish'='es';'Japanese'='ja';'Chinese'='zh';'Korean'='ko';'Taglish'='taglish';'Tagalog'='tl';'Auto'='auto'}
+ $map=[ordered]@{'Auto Detect (Lock)'='auto';'Taglish (Tagalog + English)'='taglish';'Filipino / Tagalog'='tl';'English'='en';'Spanish'='es';'Japanese'='ja';'Chinese'='zh';'Korean'='ko';'Taglish'='taglish';'Tagalog'='tl';'Auto'='auto'}
  foreach($k in $map.Keys){$c=[pscustomobject]@{SelectedItem=$k};Require ((Get-LangCode $c) -eq $map[$k]) "$k -> $(Get-LangCode $c)"}
  Require ((Get-LangCode ([pscustomobject]@{SelectedItem=$null})) -eq 'auto') 'null item'
 }

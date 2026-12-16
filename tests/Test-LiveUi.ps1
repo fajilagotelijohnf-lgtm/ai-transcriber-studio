@@ -115,7 +115,8 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Resolve-RecordEngine','Get-CloudCostText','Get-SingleInstanceNames','Enter-SingleInstance','Exit-SingleInstance',
  'Update-LevelDots',
  'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
- 'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText','Invoke-FeedCaretPick')
+ 'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText','Invoke-FeedCaretPick',
+ 'Get-FitText','Set-FitText','Get-WordCut','Get-LanguageCaption','Get-AppErrorText','Get-WrapTextHeight')
 $functions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)
 foreach($name in $names){
  $node=$functions|Where-Object Name -eq $name|Select-Object -First 1
@@ -132,14 +133,14 @@ $Theme=@{Ink=[Drawing.Color]::FromArgb(15,23,42);InkSoft=[Drawing.Color]::FromAr
 $form=New-Object Windows.Forms.Form
 $txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$txtLiveFeed.ForeColor=$Theme.Ink;$txtLiveFeed.DetectUrls=$false
 $form.Controls.Add($txtLiveFeed);$null=$txtLiveFeed.Handle
-$lblStreamInfo=New-Object Windows.Forms.Label
+$lblStreamInfo=New-Object Windows.Forms.Label;$lblStreamInfo.Width=2000   # as wide as the real caption line, so nothing is cut to fit
 $pillLive=[pscustomobject]@{Caption='';Tone='idle';Tip=''}
 $pillLag=[pscustomobject]@{Caption='';Tone='idle';Visible=$false}
 $pnlBanner=New-Object Windows.Forms.Panel;$pnlBanner.Visible=$false
 $lblBanner=New-Object Windows.Forms.Label;$pnlBanner.Controls.Add($lblBanner)
 $btnBannerAction=New-Object Windows.Forms.Button;$btnBannerAlt=New-Object Windows.Forms.Button;$btnBannerClose=New-Object Windows.Forms.Button
 foreach($b in @($btnBannerAction,$btnBannerAlt,$btnBannerClose)){$pnlBanner.Controls.Add($b)}
-$btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy audio';$mnuCopyAudio=New-Object Windows.Forms.ContextMenuStrip   # Task 15 split button
+$btnCopyAudio=New-Object Windows.Forms.Button;$btnCopyAudio.Text='Copy Audio';$mnuCopyAudio=New-Object Windows.Forms.ContextMenuStrip   # Task 15 split button
 $lblToast=New-Object Windows.Forms.Label;$lblToast.Visible=$false   # Task 19 note row of the banner area
 # Task 17 Settings panel stand-ins. Parentless, so Enabled and Visible read back what was set.
 $cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Automatic','4','5','6','7','8','9','10','11','12'))
@@ -245,7 +246,7 @@ Check 'server start retries once then falls back' {
  Require ($script:startCalls.Count -eq 2) "start attempts: $($script:startCalls.Count)"
  Require ($script:liveEngine -eq 'fallback') "engine [$($script:liveEngine)]"
  Require ((Get-Port $script:startCalls[0]) -ne (Get-Port $script:startCalls[1])) 'retry reused the same port'
- Require ($lblStreamInfo.Text -eq 'Live engine: basic (slower)') "label [$($lblStreamInfo.Text)]"
+ Require ($lblStreamInfo.Text -eq 'Live Engine: Basic (Slower)') "label [$($lblStreamInfo.Text)]"
  Require ($script:childProcs.Count -eq 0) 'dead runners left in childProcs'
  Require ($null -ne $script:liveStore) 'fallback lost the live store'
  Require ($script:liveStore.Info.Engine -eq 'fallback') "store engine [$($script:liveStore.Info.Engine)]"
@@ -349,7 +350,7 @@ Check 'server death restarts once, second death falls back' {
   Step-LiveEngine
   Require ($script:liveEngine -eq 'fallback') "engine [$($script:liveEngine)]"
   Require ($null -eq $script:liveTranscriber) 'transcriber kept running in fallback'
-  Require ($lblStreamInfo.Text -eq 'Live engine: basic (slower)') "label [$($lblStreamInfo.Text)]"
+  Require ($lblStreamInfo.Text -eq 'Live Engine: Basic (Slower)') "label [$($lblStreamInfo.Text)]"
  }finally{$srv.Dispose()}
 }
 
@@ -432,7 +433,7 @@ Check 'feed shows committed lines in ink and the partial in muted gray' {
  $script:liveStore=New-Object AudioEngine.LiveStore((New-SessionDir),$info,'')
  $script:liveEngine='server';$script:liveEngineState='ready'
  $txtLiveFeed.Clear();Reset-LiveFeed
- Add-Line $txtLiveFeed 'Session started'
+ Add-Line $txtLiveFeed 'Session Started'
  foreach($i in 1..2){$l=New-Object AudioEngine.LiveLine;$l.StartSample=$i*16000;$l.WallClock=$info.StartLocal.AddSeconds($i);$l.Text="line $i";$script:liveStore.Commit($l)}
  $script:liveStore.SetPartial('ongoing words')
  Update-LiveFeed
@@ -451,13 +452,13 @@ Check 'feed shows committed lines in ink and the partial in muted gray' {
  Require ($text -notmatch 'ongoing words') 'old partial left behind'
  Require (([regex]::Matches($text,'line 3')).Count -eq 1) 'line 3 not rendered exactly once'
  Require ($text.TrimEnd() -match 'next words$') 'new partial not last'
- Add-Line $txtLiveFeed '[warning] status'
+ Add-Line $txtLiveFeed '[Warning] status'
  $text=$txtLiveFeed.Text
  Require ($text -notmatch 'next words') 'partial not cleared before a status line'
  Require ($text.TrimEnd() -match '\[warning\] status$') 'status line not last'
  $script:liveStore.SetPartial('again');Update-LiveFeed
  Require ($txtLiveFeed.Text.TrimEnd() -match 'again$') 'partial not redrawn after a status line'
- Require ($lblStreamInfo.Text -match ('^'+$bullet+' server '+$dot+' lang: auto-detecting$')) "label [$($lblStreamInfo.Text)]"
+ Require ($lblStreamInfo.Text -match ('^'+$bullet+' Local '+$dot+' Language: Auto-Detecting$')) "label [$($lblStreamInfo.Text)]"
 }
 
 Check 'lag pill tone follows the thresholds' {
@@ -507,7 +508,60 @@ function Start-CloudStandIn([int]$Auth=0){
  $txtLiveFeed.Clear();Hide-Banner
  return $c
 }
-$fallbackTail=' '+[char]0x2014+' switched to Local'
+$fallbackTail=' This recording now uses Local.'
+
+# Ruling 28: text never ends in an ellipsis. Text cut to fit stops at a word with no glyph.
+Check 'text cut to fit stops at a word boundary with no ellipsis glyph' {
+ $f=New-Object Drawing.Font('Segoe UI',9)
+ try{
+  $t='Audio kept. The final transcript could not be started because the model file is missing.'
+  Require ((Get-FitText $t $f 5000) -ceq $t) 'a text that fits was changed'
+  $w=[Windows.Forms.TextRenderer]::MeasureText('Audio kept. The final transcript',$f).Width+2
+  $cut=Get-FitText $t $f $w
+  Require ($cut -ceq 'Audio kept. The final transcript') "cut [$cut]"
+  Require ([Windows.Forms.TextRenderer]::MeasureText($cut,$f).Width -le $w) 'the cut text does not fit'
+  $one=Get-FitText 'Supercalifragilisticexpialidocious' $f 40
+  Require ($one.Length -gt 0 -and 'Supercalifragilisticexpialidocious'.StartsWith($one) -and [Windows.Forms.TextRenderer]::MeasureText($one,$f).Width -le 40) "one long word [$one]"
+  foreach($x in @($cut,$one)){Require (-not $x.EndsWith('...') -and -not $x.Contains([string][char]0x2026)) "glyph in [$x]"}
+  Require ((Get-FitText 'Waiting for the device: C:\very\long\path' $f ([Windows.Forms.TextRenderer]::MeasureText('Waiting for the device:',$f).Width+2)) -ceq 'Waiting for the device') 'a cut keeps a trailing colon'
+ }finally{$f.Dispose()}
+ $l=New-Object Windows.Forms.Label;$l.Width=120;$tip=New-Object Windows.Forms.ToolTip
+ try{
+  Set-FitText $l 'Audio kept. The final transcript could not be started.' $tip
+  Require ($l.Text.Length -lt 50 -and -not $l.Text.EndsWith([string][char]0x2026) -and $tip.GetToolTip($l) -ceq 'Audio kept. The final transcript could not be started.') "label [$($l.Text)] tip [$($tip.GetToolTip($l))]"
+  $l.Width=2000
+  Require ($l.Text -ceq 'Audio kept. The final transcript could not be started.' -and $tip.GetToolTip($l) -ceq '') "after a resize [$($l.Text)] tip [$($tip.GetToolTip($l))]"
+  Set-FitText $l 'Short' $null
+  Require ($l.Text -ceq 'Short') 'no tooltip object'
+ }finally{$tip.Dispose();$l.Dispose()}
+}
+
+Check 'window titles are cut at a word with no ellipsis glyph' {
+ Require ((Get-WordCut 'Zoom Meeting' 40) -ceq 'Zoom Meeting') 'a short title changed'
+ $t='Quarterly planning review - Microsoft Teams meeting with the regional leads'
+ $c=Get-WordCut $t 40
+ Require ($c.Length -le 40 -and $t.StartsWith($c) -and $t[$c.Length] -eq ' ' -and -not $c.EndsWith(' ')) "cut [$c]"
+ Require ($c -ceq 'Quarterly planning review - Microsoft') "cut [$c]"
+ $n=Get-WordCut ('x'*90) 70
+ Require ($n.Length -eq 70) "no space [$($n.Length)]"
+}
+
+Check 'the error box cuts a long error at a word and points to app.log' {
+ $long=('word '*400).Trim()
+ $msg=Get-AppErrorText $long
+ Require ($msg.StartsWith('Something went wrong, but the app is still running.')) "start [$($msg.Substring(0,40))]"
+ Require ($msg.EndsWith('The full error is in app.log.') -and -not $msg.Contains('...') -and -not $msg.Contains([string][char]0x2026)) 'no app.log pointer or a glyph'
+ $body=$msg.Substring(0,$msg.Length-'The full error is in app.log.'.Length).TrimEnd()
+ Require ($body.EndsWith('word') -and $body.Length -lt 1000) "body end [$($body.Substring($body.Length-20))]"
+ $short=Get-AppErrorText 'Disk is full.'
+ Require ($short.Contains('Disk is full.') -and -not $short.Contains('app.log')) "short [$short]"
+}
+
+Check 'the stream caption shows the language in Title Case' {
+ Require ((Get-LanguageCaption 'auto-detecting') -ceq 'Auto-Detecting') 'auto'
+ Require ((Get-LanguageCaption ('Taglish (tl) '+[char]0xB7+' auto')) -ceq ('Taglish (tl) '+[char]0xB7+' Auto')) 'locked auto'
+ Require ((Get-LanguageCaption 'English (en)') -ceq 'English (en)') 'plain'
+}
 
 Check 'a cloud recording names Cloud in the stream label' {
  $c=Start-CloudStandIn
@@ -515,13 +569,13 @@ Check 'a cloud recording names Cloud in the stream label' {
  try{
   $script:snapActive=$false;$lblStreamInfo.Text='Speakers 48 kHz stereo'
   $script:liveStore.SetPartial('kumusta');Update-LiveFeed -Force
-  $want=$bullet+' Cloud (Soniox) '+$dot+' lang: Taglish'
+  $want=$bullet+' Cloud (Soniox) '+$dot+' Language: Taglish'
   Require ($lblStreamInfo.Text -ceq $want) "label [$($lblStreamInfo.Text)]"
   # The snapshot note shows on Cloud as it does on Local.
   function Get-SnapLabel { 'Zoom Meeting' }
   $script:snapActive=$true
   $script:liveStore.SetPartial('kumusta po');Update-LiveFeed -Force
-  Require ($lblStreamInfo.Text -ceq ($want+' '+$dot+' capturing Zoom Meeting')) "label with snapshots [$($lblStreamInfo.Text)]"
+  Require ($lblStreamInfo.Text -ceq ($want+' '+$dot+' Capturing Zoom Meeting')) "label with snapshots [$($lblStreamInfo.Text)]"
  }finally{$script:snapActive=$savedSnap;$script:liveTranscriber=$null;$script:liveEngine=$null}
 }
 
@@ -539,9 +593,9 @@ Check 'cloud gives up and local takes over from the first non-final sample' {
   Require ($null -eq $script:liveTranscriber) 'the cloud engine is still the transcriber'
   Require ($script:liveResumeSample -eq 48000) "resume sample $($script:liveResumeSample)"
   Require ($script:cloudStreamedSeconds -eq 30.0) "cloud seconds $($script:cloudStreamedSeconds)"
-  Require ($lblBanner.Text -ceq ('Cloud: connection lost'+$fallbackTail)) "banner [$($lblBanner.Text)]"
+  Require ($lblBanner.Text -ceq ('The Cloud connection was lost.'+$fallbackTail)) "banner [$($lblBanner.Text)]"
   Require ($pnlBanner.Visible -and $script:bannerMode -eq 'notice') "banner visible $($pnlBanner.Visible) mode [$($script:bannerMode)]"
-  Require ($txtLiveFeed.Text.Contains('Cloud: connection lost'+$fallbackTail)) "feed [$($txtLiveFeed.Text)]"
+  Require ($txtLiveFeed.Text.Contains('The Cloud connection was lost.'+$fallbackTail)) "feed [$($txtLiveFeed.Text)]"
   Require (@($c.Notes|Where-Object{$_ -like 'switched to local*'}).Count -eq 1) ('metric notes: '+($c.Notes -join '|'))
   $srv.HealthStatus=200;Step-LiveEngine
   Require ($script:liveEngineState -eq 'ready') "state after healthy [$($script:liveEngineState)]"
@@ -600,7 +654,7 @@ Check 'a lag banner hiding leaves the fallback notice up' {
   Step-LagWarning -Lag 1 -NowMs 30000;Step-LagWarning -Lag 1 -NowMs 40000
   Require (-not $script:lagWarning.Visible) 'setup: the lag warning did not hide'
   Require ($script:bannerMode -eq 'notice' -and $pnlBanner.Visible) "mode [$($script:bannerMode)] visible $($pnlBanner.Visible)"
-  Require ($lblBanner.Text -ceq ('Cloud: connection lost'+$fallbackTail)) "banner [$($lblBanner.Text)]"
+  Require ($lblBanner.Text -ceq ('The Cloud connection was lost.'+$fallbackTail)) "banner [$($lblBanner.Text)]"
   Close-Banner -Lag 0 -NowMs 0
   Require (-not $pnlBanner.Visible -and $script:bannerMode -eq '') 'x does not close the notice'
  }finally{$script:lagWarning=$null;Hide-Banner}
@@ -760,9 +814,9 @@ Check 'final pass runs as a polled job and Record is usable right after Stop' {
   Require ($script:jobStarts.Count -eq 2 -and $script:jobStarts[0].File -eq $script:FfmpegPath -and $script:jobStarts[1].File -eq $WhisperExe) 'not ffmpeg then whisper-cli'
   Require ($script:jobStarts[1].Args.Contains('-f '+$job.TempWav)) ('whisper did not read the converted wav: '+$script:jobStarts[1].Args)
   # Ruling 19: the pill stays one word; the progress goes to its tooltip.
-  Require ($job.Progress -eq 50 -and $pills -contains ('FINALIZING|Making the final transcript'+[char]0x2026+' 50%')) ('progress '+$job.Progress+' pills '+($pills -join ','))
+  Require ($job.Progress -eq 50 -and $pills -contains ('Finalizing|Making the Final Transcript 50%')) ('progress '+$job.Progress+' pills '+($pills -join ','))
   Require (@($pills|Where-Object{$_ -match '%' -and $_ -notmatch '^FINALIZING\|'}).Count -eq 0) ('a pill caption shows the progress: '+($pills -join ','))
-  Require ($pillLive.Caption -eq 'COMPLETE') "pill [$($pillLive.Caption)]"
+  Require ($pillLive.Caption -eq 'Complete') "pill [$($pillLive.Caption)]"
   $txt=[IO.Path]::ChangeExtension($master,$null).TrimEnd('.')+'_Transcript.txt'
   Require (Test-Path -LiteralPath $txt) 'no transcript'
   Require ($job.FinalTranscript -eq $txt) "job transcript [$($job.FinalTranscript)]"
@@ -773,7 +827,7 @@ Check 'final pass runs as a polled job and Record is usable right after Stop' {
   Require ($st.finished -eq $true -and $st.finalTranscript -eq $txt) "status finished=$($st.finished) final=$($st.finalTranscript)"
   Require (Test-StoreDisposed $store) 'store not disposed'
   Require (-not (Test-Path -LiteralPath $job.TempWav) -and @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($master)) -Filter '*.ats-job.lock').Count -eq 0) 'temp wav or output lock left'
-  Require ($txtLiveFeed.Text.Contains('Running final pass with Small (Multilingual).') -and $txtLiveFeed.Text.Contains("Transcript saved: $txt")) 'feed lines'
+  Require ($txtLiveFeed.Text.Contains('Running final pass with Small (Multilingual).') -and $txtLiveFeed.Text.Contains("Transcript Saved: $txt")) 'feed lines'
   Require ($script:childProcs.Count -eq 0) 'finished runners left in childProcs'
   Step-FinalPassJobs
   Require (-not $script:finalPassActive -and @(Get-ActiveFinalPassJobs).Count -eq 0) 'job still active'
@@ -894,7 +948,7 @@ Check 'Keep open keeps the app and the job' {
   $job=New-TestJob $store $master $model;Add-FinalPassJob $job
   Step-JobUntil $job @('transcribing')
   $runner=$job.Runner
-  Reset-Prompts;$script:PromptAnswers=@{'close-jobs'='Keep open'}
+  Reset-Prompts;$script:PromptAnswers=@{'close-jobs'='Keep Open'}
   Require (-not (Confirm-CloseWithJobs)) 'Keep open allowed the close'
   Require ($job.State -eq 'transcribing' -and -not $runner.Killed -and $script:PromptLog.Count -eq 1) "state $($job.State)"
   Require (-not (Test-StoreDisposed $store)) 'store disposed'
@@ -914,10 +968,10 @@ Check 'failed jobs keep the v1 messages and log' {
  $gone=[pscustomobject]@{File='ggml-gone.bin';Path=(Join-Path $WhisperDir 'ggml-gone.bin');IsEnglishOnly=$false;Rank=2;Display='Gone'}
  $missingExe=Join-Path $fixture 'old\whisper-cli.exe'
  $cases=@(
-  @{Name='nomodel';Model=$null;Expect='[error] No model selected for the final pass. Select or install a model.'},
-  @{Name='noexe';Model=$model;Exe=$missingExe;Expect=('[error] whisper-cli.exe not found at '+$missingExe+'. Run setup to repair the app.')},
-  @{Name='nowav';Model=$model;Missing=$true;Expect='[error] No master audio file was written.'},
-  @{Name='gone';Model=$gone;Expect='[error] Model is missing: ggml-gone.bin'}
+  @{Name='nomodel';Model=$null;Expect='[Error] No model selected for the final pass. Select or install a model.'},
+  @{Name='noexe';Model=$model;Exe=$missingExe;Expect=('[Error] whisper-cli.exe not found at '+$missingExe+'. Run setup to repair the app.')},
+  @{Name='nowav';Model=$model;Missing=$true;Expect='[Error] No master audio file was written.'},
+  @{Name='gone';Model=$gone;Expect='[Error] Model is missing: ggml-gone.bin'}
  )
  $stores=@();$last=-1
  try{
@@ -931,7 +985,7 @@ Check 'failed jobs keep the v1 messages and log' {
    $at=$txtLiveFeed.Text.IndexOf($c.Expect)
    Require ($at -gt $last) "$($c.Name): feed lacks [$($c.Expect)] in turn"
    $last=$at
-   Require ($txtLiveFeed.Text.IndexOf('Diagnostic log: '+$master+'.transcription.log',$at) -gt $at) "$($c.Name): no diagnostic log line"
+   Require ($txtLiveFeed.Text.IndexOf('Diagnostic Log: '+$master+'.transcription.log',$at) -gt $at) "$($c.Name): no diagnostic log line"
    $log=$master+'.transcription.log'
    Require (Test-Path -LiteralPath $log) "$($c.Name): no log"
    $bytes=[IO.File]::ReadAllBytes($log)
@@ -940,7 +994,7 @@ Check 'failed jobs keep the v1 messages and log' {
    Require ($lt.Contains("`r`n"+$c.Expect.Substring(8)+"`r`nAudio: "+$master)) "$($c.Name): log [$lt]"
    Require (Test-StoreDisposed $store) "$($c.Name): store not disposed"
    Require ((Read-JobStatus $master).finished -eq $true) "$($c.Name): status not finished"
-   Require ($pillLive.Caption -eq 'FAILED') "$($c.Name): pill [$($pillLive.Caption)]"
+   Require ($pillLive.Caption -eq 'Failed') "$($c.Name): pill [$($pillLive.Caption)]"
   }
   Require ($script:jobStarts.Count -eq 0) ('a failed check still started: '+(($script:jobStarts|ForEach-Object{$_.File}) -join ','))
  }finally{foreach($s in $stores){$s.Dispose()}}
@@ -1123,7 +1177,7 @@ Check 'language selector offers Taglish, Tagalog, English, Auto with Taglish def
  Require ($src.Contains('$script:Settings.Language       = Get-LangCode $cmbLang')) 'language not saved on close'
 }
 Check 'changing the language combo drives the live transcriber, else the fallback path' {
- $cmbLang=New-Object Windows.Forms.ComboBox;[void]$cmbLang.Items.AddRange(@('Auto detect (lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English'))
+ $cmbLang=New-Object Windows.Forms.ComboBox;[void]$cmbLang.Items.AddRange(@('Auto Detect (Lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English'))
  $script:modeCalls=New-Object Collections.ArrayList
  $fake=New-Object psobject;$fake|Add-Member ScriptMethod SetLanguageMode {param($m)[void]$script:modeCalls.Add($m)}
  $script:liveModel=$model;$script:liveTranscriber=$fake;$script:liveEngine='server'
@@ -1139,7 +1193,7 @@ Check 'changing the language combo drives the live transcriber, else the fallbac
 }
 
 Check 'language survives a model refresh and is restored once at startup' {
- $cmbLang=New-Object Windows.Forms.ComboBox;[void]$cmbLang.Items.AddRange(@('Auto detect (lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English'))
+ $cmbLang=New-Object Windows.Forms.ComboBox;[void]$cmbLang.Items.AddRange(@('Auto Detect (Lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English'))
  $script:LangCodes=@('auto','taglish','tl','en')
  $cmbLiveModel=New-Object Windows.Forms.ComboBox;$cmbFinalModel=New-Object Windows.Forms.ComboBox;$cmbModel=New-Object Windows.Forms.ComboBox
  $script:Settings=@{Language='taglish';LiveModel='';FinalModel='';FileModel=''}
@@ -1190,9 +1244,9 @@ function New-CatModel([string]$File,[int]$Rank,[string]$Display){
 }
 $catTiny=New-CatModel 'ggml-tiny.bin' 0 'Tiny (Multilingual)  -  75 MB'
 $catSmall=New-CatModel 'ggml-small.bin' 2 'Small (Multilingual)  -  465 MB'
-$catSmallEn=New-CatModel 'ggml-small.en.bin' 2 'Small (English only)  -  465 MB'
+$catSmallEn=New-CatModel 'ggml-small.en.bin' 2 'Small (English Only)  -  465 MB'
 $catMedium=New-CatModel 'ggml-medium.bin' 3 'Medium (Multilingual)  -  1463 MB'
-$liveSuffix=' (recommended for live)';$slowSuffix=' (slow for live on this PC)'
+$liveSuffix=' (Recommended for Live)';$slowSuffix=' (Slow for Live on This PC)'
 function New-ModelCombos{
  $script:t3Live=New-Object Windows.Forms.ComboBox;$script:t3Final=New-Object Windows.Forms.ComboBox;$script:t3File=New-Object Windows.Forms.ComboBox
 }
@@ -1220,10 +1274,10 @@ Check 'realtime list puts Small first and labels speed' {
  Require ($order -is [int[]]) ('order type '+$(if($null -eq $order){'null'}else{$order.GetType().FullName}))
  Require (($order -join ',') -eq '1,0,2') "order [$($order -join ',')]"
  Update-ModelCombos
- Require ($cmbLiveModel.Items[0].EndsWith('(recommended for live)')) "first item [$($cmbLiveModel.Items[0])]"
+ Require ($cmbLiveModel.Items[0].EndsWith('(Recommended for Live)')) "first item [$($cmbLiveModel.Items[0])]"
  Require ([string]$cmbLiveModel.Items[0] -ceq $catSmall.Display+$liveSuffix) "small label [$($cmbLiveModel.Items[0])]"
  Require ([string]$cmbLiveModel.Items[1] -ceq $catTiny.Display) "tiny label [$($cmbLiveModel.Items[1])]"
- Require ($cmbLiveModel.Items[2].EndsWith('(slow for live on this PC)')) "medium item [$($cmbLiveModel.Items[2])]"
+ Require ($cmbLiveModel.Items[2].EndsWith('(Slow for Live on This PC)')) "medium item [$($cmbLiveModel.Items[2])]"
  $cmbLiveModel.SelectedIndex=0
  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('selected '+(Get-SelectedModel $cmbLiveModel).File)
  $cmbLiveModel.SelectedIndex=1
@@ -1330,7 +1384,7 @@ Check 'small.en gets no live label' {
  $script:Settings=@{LiveModel='';FinalModel='';FileModel=''}
  $script:ModelCatalog=@($catSmall,$catSmallEn)
  Update-ModelCombos
- $labelled=@($cmbLiveModel.Items|Where-Object{([string]$_).EndsWith('(recommended for live)')})
+ $labelled=@($cmbLiveModel.Items|Where-Object{([string]$_).EndsWith('(Recommended for Live)')})
  Require ($labelled.Count -eq 1 -and [string]$labelled[0] -ceq $catSmall.Display+$liveSuffix) ('labelled: '+($labelled -join ' | '))
  Require ((Get-LiveModelLabel $catSmallEn) -ceq $catSmallEn.Display) ('small.en label '+(Get-LiveModelLabel $catSmallEn))
  Require ((Get-LiveModelLabel $catTiny) -ceq $catTiny.Display) 'tiny got a suffix'
@@ -1371,8 +1425,8 @@ function Assert-PromptFits($cases){
 }
 Check 'prompt dialogs fit at every scale' {
  Assert-PromptFits @(
-  @{Text='Medium is slow for live on this PC. Use Small for live? (Medium still makes the final transcript)';Buttons=@('Yes','No')},
-  @{Text=('A final transcript is still being made ({0}). Close anyway? The audio and live notes are saved; the final transcript will not finish.' -f 2);Buttons=@('Close','Keep open')}
+  @{Text='Medium is slow for live on this PC. Use Small for live? (Medium still makes the final transcript.)';Buttons=@('Yes','No')},
+  @{Text=('A final transcript is still being made ({0}). Close anyway? The audio and live notes are saved; the final transcript will not finish.' -f 2);Buttons=@('Close','Keep Open')}
  )
 }
 
@@ -1442,14 +1496,14 @@ Check 'Copy for AI places golden text on clipboard' {
   $s=New-CopyStore 'copy-golden'
   try{
    $msg=Copy-ForAi -Minutes 5 -Now $script:copyNow
-   Require ($msg -eq 'Copied: last 5 min') "msg [$msg]"
+   Require ($msg -eq 'Copied: Last 5 min') "msg [$msg]"
    $got=[Windows.Forms.Clipboard]::GetText()
    $want=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),$s.Partial,5,$script:copyNow)
    Require ($got -ceq $want) "clipboard differs:`n$got"
    Require ($got -ceq [IO.File]::ReadAllText((Join-Path $script:copyFx 'expected-last5.md'),$script:utf8)) 'not byte-equal to the golden fixture'
    Require ($got.Contains('(ongoing '+[char]0x2014+' may change)')) 'ongoing marker missing'
    $msg=Copy-ForAi -Minutes 0 -Now $script:copyNow
-   Require ($msg -eq 'Copied: whole meeting') "msg0 [$msg]"
+   Require ($msg -eq 'Copied: Whole Meeting') "msg0 [$msg]"
    Require ([Windows.Forms.Clipboard]::GetText() -ceq [IO.File]::ReadAllText((Join-Path $script:copyFx 'expected-all.md'),$script:utf8)) 'whole meeting differs'
   }finally{$s.Dispose()}
  }
@@ -1461,20 +1515,20 @@ Check 'Copy for AI adds the latest snapshot image' {
    $jpg=Join-Path $fixture 'snap.jpg';$bmp=New-Object Drawing.Bitmap 40,30;$bmp.Save($jpg,[Drawing.Imaging.ImageFormat]::Jpeg);$bmp.Dispose()
    $script:liveLatestSnapshot=$jpg
    $msg=Copy-ForAi -Minutes 15 -Now $script:copyNow
-   Require ($msg -eq 'Copied: last 15 min + snapshot') "msg [$msg]"
+   Require ($msg -eq 'Copied: Last 15 min + Snapshot') "msg [$msg]"
    Require ([Windows.Forms.Clipboard]::ContainsImage()) 'no image'
    Require ([Windows.Forms.Clipboard]::GetText().StartsWith('# Live meeting transcript (last 15 min)')) 'text lost beside image'
    Require ([IO.File]::Exists($jpg)) 'snapshot file locked/deleted'
    $script:liveLatestSnapshot=Join-Path $fixture 'missing.jpg'
    $msg=Copy-ForAi -Minutes 15 -Now $script:copyNow
-   Require ($msg -eq 'Copied: last 15 min') "missing image msg [$msg]"
+   Require ($msg -eq 'Copied: Last 15 min') "missing image msg [$msg]"
   }finally{$s.Dispose();$script:liveLatestSnapshot=''}
  }
 }
 Check 'Copy for AI says so when there is no live session' {
  $script:liveStore=$null
  $msg=Copy-ForAi -Minutes 5
- Require ($msg -eq 'No live transcript yet') "msg [$msg]"
+ Require ($msg -eq 'No Live Transcript Yet') "msg [$msg]"
 }
 Check 'Copy for AI reports busy clipboard instead of throwing' {
  Use-ClipboardGuard {
@@ -1482,7 +1536,7 @@ Check 'Copy for AI reports busy clipboard instead of throwing' {
   try{
    Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
    $msg=$null;try{$msg=Copy-ForAi -Minutes 5 -Now $script:copyNow}catch{throw "threw: $($_.Exception.Message)"}
-   Require ($msg -eq 'Clipboard busy, try again') "msg [$msg]"
+   Require ($msg -eq 'Clipboard Busy, Try Again') "msg [$msg]"
    Start-Sleep -Milliseconds 2200
   }finally{$s.Dispose()}
  }
@@ -1498,7 +1552,7 @@ Check 'Copy audio writes a valid wav and file drop' {
    $f=$list[0];Require ([IO.File]::Exists($f)) 'file missing'
    Require ([IO.Path]::GetFileName($f) -match '^audio_full_\d{6}\.wav$') "name $f"
    Require ([IO.Path]::GetDirectoryName($f) -eq $script:liveSessionDir) 'not in the session folder'
-   Require ($msg -eq ('Copied audio ('+[IO.Path]::GetFileName($f)+')')) "msg [$msg]"
+   Require ($msg -eq ('Copied Audio ('+[IO.Path]::GetFileName($f)+')')) "msg [$msg]"
    $b=[IO.File]::ReadAllBytes($f)
    Require ([Text.Encoding]::ASCII.GetString($b,0,4) -eq 'RIFF') 'no RIFF'
    Require ($b.Length -eq 44+3*32000) "length $($b.Length)"
@@ -1511,7 +1565,7 @@ Check 'Copy audio writes a valid wav and file drop' {
 }
 Check 'Copy audio without a recording says so' {
  $script:liveSessionDir='';$msg=Copy-LiveAudio -Minutes 0
- Require ($msg -eq 'No live recording yet') "msg [$msg]"
+ Require ($msg -eq 'No Live Recording Yet') "msg [$msg]"
 }
 
 Check 'hotkey window counts presses and reports conflicts' {
@@ -1539,7 +1593,7 @@ Check 'last N min after Stop is measured from the recording end, not the clock' 
    $s.Finish($null,$null);$s.Dispose()
    $want=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),$s.Partial,5,$script:copyNow)
    $msg=Copy-ForAi -Minutes 5   # real clock is far past the end
-   Require ($msg -eq 'Copied: last 5 min') "msg [$msg]"
+   Require ($msg -eq 'Copied: Last 5 min') "msg [$msg]"
    $got=[Windows.Forms.Clipboard]::GetText()
    Require ($got -ceq $want) "differs:`n$got"
    Require ($got.Contains('[14:36:05] Eksaktong') -and -not $got.Contains('nothing new said')) 'lines missing after stop'
@@ -1553,7 +1607,7 @@ Check 'failed or busy audio copies leave no orphan wav' {
    Open-CoreWav (Join-Path $fixture 'copy-orphan.wav');Write-CoreRamp 2
    Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
    $msg=Copy-LiveAudio -Minutes 0 -Wait
-   Require ($msg -eq 'Clipboard busy, try again') "msg [$msg]"
+   Require ($msg -eq 'Clipboard Busy, Try Again') "msg [$msg]"
    Require (@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count -eq 0) 'wav left after busy clipboard'
    Start-Sleep -Milliseconds 2200
   }finally{Close-CoreWav;$s.Dispose()}
@@ -1611,7 +1665,7 @@ Check 'Connect AI agent Copy uses the busy-clipboard handling' {
   Require ([Windows.Forms.Clipboard]::GetText() -ceq 'claude mcp add x') 'clipboard text'
   Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
   $msg=$null;try{$msg=Copy-AgentConnectText 'y'}catch{throw "threw: $($_.Exception.Message)"}
-  Require ($msg -eq 'Clipboard busy, try again') "busy msg [$msg]"
+  Require ($msg -eq 'Clipboard Busy, Try Again') "busy msg [$msg]"
   Start-Sleep -Milliseconds 2200
  }
 }
@@ -1621,7 +1675,7 @@ Check 'Connect AI agent dialog shows both snippets read-only with Copy buttons' 
   $d=New-ConnectAgentDialog $dir
   try{
    $d.StartPosition='Manual';$d.Location=New-Object Drawing.Point(-3000,-3000);$d.ShowInTaskbar=$false;$d.Show()
-   Require ($d.Text -eq 'Connect AI agent') "title [$($d.Text)]"
+   Require ($d.Text -eq 'Connect AI Agent') "title [$($d.Text)]"
    $intro=@($d.Controls|Where-Object{$_ -is [Windows.Forms.Label] -and $_.Text.Contains('--mcp')})
    Require ($intro.Count -eq 1 -and -not $intro[0].Text.Contains('only reads') -and $intro[0].Text.Contains('saves the audio clips')) ('intro must say the server writes audio clips: '+$intro[0].Text)
    $all=New-Object Collections.ArrayList;$stack=New-Object Collections.Stack;$stack.Push($d)
@@ -1642,7 +1696,7 @@ Check 'Connect AI agent dialog shows both snippets read-only with Copy buttons' 
  }
 }
 Check 'Connect AI agent button opens the dialog with the app install folder' {
- Require ($source.Contains("New-AppButton -Text 'Connect AI agent'")) 'Connect AI agent button missing'
+ Require ($source.Contains("New-AppButton -Text 'Connect AI Agent'")) 'Connect AI agent button missing'
  Require ($source -match '\$btnConnectAgent\.Add_Click\(\{\s*Show-ConnectAgentDialog\s*\}\)') 'click handler missing'
  Require ($source -match 'function Show-ConnectAgentDialog \{[\s\S]*?New-ConnectAgentDialog \$WhisperDir[\s\S]*?ShowDialog\(\$form\)') 'dialog must use $WhisperDir (the install folder)'
 }
@@ -1654,7 +1708,7 @@ Check 'Copy for AI after Stop, before the final transcript, matches the stopped 
    Set-CoreField '_totalSamples' ([long](16000*(20*60+5)))
    $s.UpdateStatus(0,'',$false)   # Update-LiveFeed once capture stops: status.json says recording false
    $msg=Copy-ForAi -Minutes 5
-   Require ($msg -eq 'Copied: last 5 min') "msg [$msg]"
+   Require ($msg -eq 'Copied: Last 5 min') "msg [$msg]"
    $got=[Windows.Forms.Clipboard]::GetText()
    Require ($got -ceq [IO.File]::ReadAllText((Join-Path $script:copyFx 'expected-stopped-last5.md'),$script:utf8)) "differs from expected-stopped-last5.md:`n$got"
    $s.Finish($null,$null)
@@ -1673,16 +1727,16 @@ Check 'Copy audio never overwrites or deletes another clip with the same name' {
    $msg=Copy-LiveAudio -Minutes 5 -Wait
    $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
    Require ([IO.Path]::GetFileName($f) -eq 'audio_last5min_143005_2.wav') "name [$f] msg [$msg]"
-   Require ($msg -eq 'Copied audio (audio_last5min_143005_2.wav)') "msg [$msg]"
+   Require ($msg -eq 'Copied Audio (audio_last5min_143005_2.wav)') "msg [$msg]"
    Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'the existing clip was overwritten'
    Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
    $msg=Copy-LiveAudio -Minutes 5 -Wait
-   Require ($msg -eq 'Clipboard busy, try again') "busy msg [$msg]"
+   Require ($msg -eq 'Clipboard Busy, Try Again') "busy msg [$msg]"
    Require ([IO.File]::Exists($taken) -and [IO.File]::Exists($f)) 'a busy copy deleted another clip'
    Require (-not [IO.File]::Exists((Join-Path $script:liveSessionDir 'audio_last5min_143005_3.wav'))) 'a busy copy left its own wav'
    Start-Sleep -Milliseconds 2200
    $msg=Copy-LiveAudio -Minutes 5 -Wait   # the name the busy copy freed is taken again
-   Require ($msg -eq 'Copied audio (audio_last5min_143005_3.wav)') "third msg [$msg]"
+   Require ($msg -eq 'Copied Audio (audio_last5min_143005_3.wav)') "third msg [$msg]"
    Require ((([IO.File]::ReadAllBytes($taken)) -join ',') -eq '1,2,3') 'a later copy overwrote the existing clip'
   }finally{Remove-Item function:script:Get-Date -ErrorAction SilentlyContinue;Close-CoreWav;$s.Dispose()}
  }
@@ -1698,7 +1752,7 @@ Check 'copy audio worker keeps the UI timer ticking' {
    $w=[Diagnostics.Stopwatch]::StartNew();$t.Start()
    try{$msg=Copy-LiveAudio -Minutes 0 -Wait}finally{$t.Stop();$t.Dispose()}
    $ms=$w.ElapsedMilliseconds
-   Require ($msg -like 'Copied audio (audio_full_*.wav)') "msg [$msg]"
+   Require ($msg -like 'Copied Audio (audio_full_*.wav)') "msg [$msg]"
    Require ($script:uiTicks -ge [int]($ms/50)) "UI timer ticked $($script:uiTicks) times in $ms ms"
    $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
    Require ((New-Object IO.FileInfo($f)).Length -eq 44+1200*32000) 'clip length'
@@ -1712,7 +1766,7 @@ Check 'quick menu offers 1/5/10/30/whole/range and remembers the choice' {
  try{
   $script:mnuCopyAudio=New-CopyAudioMenu
   Require ((@($mnuCopyAudio.Items|ForEach-Object{[int]$_.Tag}) -join ',') -eq '1,5,10,30,0,-1') ('tags '+(@($mnuCopyAudio.Items|ForEach-Object{$_.Tag}) -join ','))
-  $want=@('Last 1 min','Last 5 min','Last 10 min','Last 30 min','Whole meeting',('Choose a time range'+[char]0x2026))
+  $want=@('Last 1 min','Last 5 min','Last 10 min','Last 30 min','Whole Meeting','Choose a Time Range')
   Require ((@($mnuCopyAudio.Items|ForEach-Object{$_.Text}) -join '|') -ceq ($want -join '|')) ('texts '+(@($mnuCopyAudio.Items|ForEach-Object{$_.Text}) -join '|'))
   Initialize-CopyAudioMenu $mnuCopyAudio
   Require ((@($mnuCopyAudio.Items|Where-Object{$_.Checked}|ForEach-Object{[int]$_.Tag}) -join ',') -eq '5') 'the saved choice is not checked'
@@ -1720,18 +1774,18 @@ Check 'quick menu offers 1/5/10/30/whole/range and remembers the choice' {
   $ten.PerformClick()
   Require ($script:Settings.CopyAudioMinutes -eq 10) "CopyAudioMinutes [$($script:Settings.CopyAudioMinutes)]"
   Require ((@($mnuCopyAudio.Items|Where-Object{$_.Checked}|ForEach-Object{[int]$_.Tag}) -join ',') -eq '10') 'only the Tag-10 item is checked'
-  Require ($btnCopyAudio.Text -eq 'Copy audio (10 min)') "face [$($btnCopyAudio.Text)]"
+  Require ($btnCopyAudio.Text -eq 'Copy Audio (10 min)') "face [$($btnCopyAudio.Text)]"
   Require ($script:Settings.CopyMinutes -eq 15) 'Copy for AI range changed'
   Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).CopyAudioMinutes -eq 10) 'CopyAudioMinutes not exported'
   @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq -1})[0].PerformClick()
   Require ($script:Settings.CopyAudioMinutes -eq 10) 'Choose a time range changed the remembered choice'
-  Require ($btnCopyAudio.Text -eq 'Copy audio (10 min)') "the range item changed the face [$($btnCopyAudio.Text)]"
-  Require ((Get-CopyAudioButtonText 10) -eq 'Copy audio (10 min)') "text10 [$(Get-CopyAudioButtonText 10)]"
-  Require ((Get-CopyAudioButtonText 0) -eq 'Copy audio (whole meeting)') "text0 [$(Get-CopyAudioButtonText 0)]"
+  Require ($btnCopyAudio.Text -eq 'Copy Audio (10 min)') "the range item changed the face [$($btnCopyAudio.Text)]"
+  Require ((Get-CopyAudioButtonText 10) -eq 'Copy Audio (10 min)') "text10 [$(Get-CopyAudioButtonText 10)]"
+  Require ((Get-CopyAudioButtonText 0) -eq 'Copy Audio (Whole Meeting)') "text0 [$(Get-CopyAudioButtonText 0)]"
   foreach($v in @(@(0,0),@(1,1),@(5,5),@(10,10),@(30,30),@(15,5),@(2,5),@(200,5))){$script:Settings.CopyAudioMinutes=$v[0];Require ((Get-CopyAudioMinutes) -eq $v[1]) "CopyAudioMinutes $($v[0]) reads as $(Get-CopyAudioMinutes)"}
   $script:Settings.Remove('CopyAudioMinutes');Require ((Get-CopyAudioMinutes) -eq 5) 'a missing CopyAudioMinutes is not 5'
   Require ($source -match '(?m)^\s+CopyAudioMinutes = 5\b') 'CopyAudioMinutes default missing'
- }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$btnCopyAudio.Text='Copy audio'}
+ }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$btnCopyAudio.Text='Copy Audio'}
 }
 Check 'Copy audio face remembers the choice' {
  $savedSettings=$script:Settings;$savedMenu=$script:mnuCopyAudio
@@ -1741,15 +1795,15 @@ Check 'Copy audio face remembers the choice' {
   $script:mnuCopyAudio=New-CopyAudioMenu
   Initialize-CopyAudioMenu $mnuCopyAudio
   @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq 10})[0].PerformClick()
-  Require ($btnCopyAudio.Text -eq 'Copy audio (10 min)') "face after the 10 item [$($btnCopyAudio.Text)]"
+  Require ($btnCopyAudio.Text -eq 'Copy Audio (10 min)') "face after the 10 item [$($btnCopyAudio.Text)]"
   @($mnuCopyAudio.Items|Where-Object{[int]$_.Tag -eq 0})[0].PerformClick()
-  Require ($btnCopyAudio.Text -eq 'Copy audio (whole meeting)') "face after the whole-meeting item [$($btnCopyAudio.Text)]"
+  Require ($btnCopyAudio.Text -eq 'Copy Audio (Whole Meeting)') "face after the whole-meeting item [$($btnCopyAudio.Text)]"
   Require ($script:Settings.CopyAudioMinutes -eq 0) "CopyAudioMinutes [$($script:Settings.CopyAudioMinutes)]"
   # At startup (after STATE) the face shows the remembered choice too.
   $st=$source.IndexOf('#  STATE')
   $m=[regex]::Match($source,'(?m)^\$btnCopyAudio\.Text = Get-CopyAudioButtonText \(Get-CopyAudioMinutes\)')
   Require ($st -gt 0 -and $m.Success -and $m.Index -gt $st) 'the startup face is not set from the remembered choice after STATE'
- }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$btnCopyAudio.Text='Copy audio'}
+ }finally{$script:mnuCopyAudio.Dispose();$script:mnuCopyAudio=$savedMenu;$script:Settings=$savedSettings;$btnCopyAudio.Text='Copy Audio'}
 }
 Check 'copy audio while recording reads ring and WAV during capture' {
  $dir=Join-Path $fixture 'copy-rec';[void][IO.Directory]::CreateDirectory($dir)
@@ -1773,12 +1827,12 @@ Check 'clipboard busy is retried three times then reported' {
    Open-CoreWav (Join-Path $fixture 'copy-retry.wav');Write-CoreRamp 3
    Require ([ClipHolder]::HoldFor(150)) 'could not hold the clipboard'
    $msg=Copy-LiveAudio -Minutes 0 -Wait
-   Require ($msg -like 'Copied audio (audio_full_*.wav)') "short hold [$msg]"
+   Require ($msg -like 'Copied Audio (audio_full_*.wav)') "short hold [$msg]"
    $f=[Windows.Forms.Clipboard]::GetFileDropList()[0];Require ([IO.File]::Exists($f)) 'clip missing'
    $before=@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count
    Require ([ClipHolder]::HoldFor(2000)) 'could not hold the clipboard'
    $msg=Copy-LiveAudio -Minutes 0 -Wait
-   Require ($msg -eq 'Clipboard busy, try again') "long hold [$msg]"
+   Require ($msg -eq 'Clipboard Busy, Try Again') "long hold [$msg]"
    Require ($script:copyAudioLast.Tries -eq 3) "tries $($script:copyAudioLast.Tries)"
    Require (@(Get-ChildItem -LiteralPath $script:liveSessionDir -Filter 'audio_*.wav').Count -eq $before) 'orphan wav after a busy clipboard'
    Start-Sleep -Milliseconds 2200
@@ -1799,7 +1853,7 @@ Check 'whole-meeting copy works after the session was moved' {
    $script:liveSessionDir=$newLive
    $msg=Copy-LiveAudio -Minutes 0 -Wait
    $f=[Windows.Forms.Clipboard]::GetFileDropList()[0]
-   Require ($msg -eq ('Copied audio ('+[IO.Path]::GetFileName($f)+')')) "msg [$msg]"
+   Require ($msg -eq ('Copied Audio ('+[IO.Path]::GetFileName($f)+')')) "msg [$msg]"
    Require ([IO.Path]::GetDirectoryName($f) -eq $newLive) "folder [$f]"
    $b=[IO.File]::ReadAllBytes($f)
    Require ($b.Length -eq 44+130*32000) "length $($b.Length)"
@@ -1934,7 +1988,7 @@ Check 'now follows the live end' {
  $d=New-AudioRangeDialog -StartLocal $st -TotalSamples $total -Recording $true -Lines @()
  try{
   $chk=Get-RangePart $d 'chkRangeNow';$to=Get-RangePart $d 'txtRangeTo';$copy=Get-RangePart $d 'btnRangeCopy'
-  Require ($chk.Text -ceq 'now' -and (Test-OwnVisible $chk)) 'now hidden while recording'
+  Require ($chk.Text -ceq 'Now' -and (Test-OwnVisible $chk)) 'now hidden while recording'
   Require ($chk.Checked -and -not $to.Enabled) 'while recording the end starts at now'
   Show-Offscreen $d
   (Get-RangePart $d 'txtRangeFrom').Text='14:22:00'
@@ -1977,7 +2031,7 @@ Check 'range dialog fits at every scale' {
      $ctls=@($d.Controls|Where-Object{Test-OwnVisible $_})
      Require ((Test-OwnVisible (Get-RangePart $d 'chkRangeNow')) -eq $rec) "k=$k recording=$rec now visibility"
      foreach($n in @('rangeBar','txtRangeFrom','txtRangeTo','lblRangeDur','lblRangeFirst','lblRangeLast','lblRangeError','btnRangeAll','btnRangeCopy')){Require (@($ctls|Where-Object Name -eq $n).Count -eq 1) "k=$k $n not shown"}
-     Require ((Get-RangePart $d 'btnRangeAll').Text -ceq 'Whole meeting' -and (Get-RangePart $d 'btnRangeCopy').Text -ceq 'Copy') 'button texts'
+     Require ((Get-RangePart $d 'btnRangeAll').Text -ceq 'Whole Meeting' -and (Get-RangePart $d 'btnRangeCopy').Text -ceq 'Copy') 'button texts'
      Require (@($ctls|Where-Object{$_ -is [Windows.Forms.Button] -and $_.Text -ceq 'Cancel'}).Count -eq 1) 'Cancel button'
      foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("k=$k outside the dialog: "+$c.Name+' '+$c.Bounds+' in '+$cs)}
      for($i=0;$i -lt $ctls.Count;$i++){for($j=$i+1;$j -lt $ctls.Count;$j++){Require (-not $ctls[$i].Bounds.IntersectsWith($ctls[$j].Bounds)) ("k=$k overlap: "+$ctls[$i].Name+' '+$ctls[$i].Text+' / '+$ctls[$j].Name+' '+$ctls[$j].Text)}}
@@ -2075,8 +2129,8 @@ Check 'lag pill text' {
  # Ruling 19: the Cloud caption has no engine word (the pill tooltip names the engine).
  $b=Get-LagPillText cloud 0.9 -CostUsd 0.034;Require ($b -ceq ('0.9 s '+$dot+' ~$0.03')) "cloud [$b]"
  $c=Get-LagPillText cloud 0.9;Require ($c -ceq '0.9 s') "cloud without cost [$c]"
- Require ((Get-LagPillTip local) -ceq 'Live transcript lag') "local tip [$(Get-LagPillTip local)]"
- Require ((Get-LagPillTip cloud) -ceq 'Cloud (Soniox): transcript lag and running cost estimate') "cloud tip [$(Get-LagPillTip cloud)]"
+ Require ((Get-LagPillTip local) -ceq 'Live Transcript Lag') "local tip [$(Get-LagPillTip local)]"
+ Require ((Get-LagPillTip cloud) -ceq 'Cloud (Soniox): Transcript Lag and Running Cost Estimate') "cloud tip [$(Get-LagPillTip cloud)]"
  $saved=[Threading.Thread]::CurrentThread.CurrentCulture
  try{
   [Threading.Thread]::CurrentThread.CurrentCulture=[Globalization.CultureInfo]::GetCultureInfo('de-DE')
@@ -2087,7 +2141,7 @@ Check 'banner text picks the right fix' {
  $live='Live is falling behind (20 s). '
  $r=Get-LagBannerText 20.4 3 $true $false
  Require ($r.Text -ceq $live+$bannerHeavy) "heavy+small text [$($r.Text)]"
- Require ($r.Action -eq 'small' -and $r.ButtonText -ceq 'Switch to Small now') "heavy+small action [$($r.Action)] [$($r.ButtonText)]"
+ Require ($r.Action -eq 'small' -and $r.ButtonText -ceq 'Switch to Small Now') "heavy+small action [$($r.Action)] [$($r.ButtonText)]"
  $r=Get-LagBannerText 20 3 $false $true
  Require ($r.Text -ceq $live+$bannerHeavy+' Download Small in Models after the recording.') "heavy, no small text [$($r.Text)]"
  Require ($r.Action -eq '' -and $r.ButtonText -eq '') "heavy, no small action [$($r.Action)] [$($r.ButtonText)]"
@@ -2095,7 +2149,7 @@ Check 'banner text picks the right fix' {
  Require ($r.Text -ceq $live+'You can use Cloud (paid) for the next recording.') "small+key text [$($r.Text)]"
  Require ($r.Action -eq 'settings' -and $r.ButtonText -ceq 'Open Settings') "small+key action [$($r.Action)] [$($r.ButtonText)]"
  $r=Get-LagBannerText 20 2 $true $false
- Require ($r.Text -ceq $live+'Close other heavy apps, or lower Live threads.') "otherwise text [$($r.Text)]"
+ Require ($r.Text -ceq $live+'Close other heavy apps, or lower Live Threads.') "otherwise text [$($r.Text)]"
  Require ($r.Action -eq '' -and $r.ButtonText -eq '') "otherwise action [$($r.Action)]"
  $r=Get-LagBannerText 20 3 $true $true -Engine cloud
  Require ($r.Text -ceq 'Cloud is falling behind (20 s). The connection to Soniox is slow; the app switches to Local if it drops.') "cloud text [$($r.Text)]"
@@ -2149,10 +2203,10 @@ Check 'switch to small restarts the server without using the automatic restart' 
   Require ($script:liveServerRestarts -eq 0) "restarts $($script:liveServerRestarts)"
   Require ([object]::ReferenceEquals($t,$script:liveTranscriber)) 'the transcriber was replaced'
   Require ($script:liveStore.Info.Model -eq 'small') "store model [$($script:liveStore.Info.Model)]"
-  Require ($pillLive.Caption -eq 'LOADING') "pill [$($pillLive.Caption)]"
+  Require ($pillLive.Caption -eq 'Loading') "pill [$($pillLive.Caption)]"
   Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('combo '+(Get-SelectedModel $cmbLiveModel).File)
   Step-LiveEngine
-  Require ($script:liveEngineState -eq 'ready' -and $pillLive.Caption -eq 'RECORDING') "after load: state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
+  Require ($script:liveEngineState -eq 'ready' -and $pillLive.Caption -eq 'Recording') "after load: state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
   # The one automatic restart after a server death is still unused.
   $srv2.Dead=$true;$script:runners[1].HasExited=$true
   Step-LiveEngine
@@ -2215,7 +2269,7 @@ Check 'switch to small works while the model is still loading' {
   Require ($script:runners[0].Killed) 'the loading Medium server was not killed'
   Require ($script:liveServerRestarts -eq 0) "restarts $($script:liveServerRestarts)"
   Require ($script:liveModel.File -eq 'ggml-small.bin' -and $script:liveStore.Info.Model -eq 'small') "model [$($script:liveModel.File)] store [$($script:liveStore.Info.Model)]"
-  Require ($script:liveEngineState -eq 'loading' -and $pillLive.Caption -eq 'LOADING') "state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
+  Require ($script:liveEngineState -eq 'loading' -and $pillLive.Caption -eq 'Loading') "state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
   Step-LiveEngine
   Require ($script:liveEngineState -eq 'ready' -and $null -ne $script:liveTranscriber) "Small did not become ready: [$($script:liveEngineState)]"
   # The notes made before the transcriber existed still reach live-metrics.csv.
@@ -2286,7 +2340,7 @@ Check 'banner shows after 20 s and logs a note' {
   Require ($pnlBanner.Visible) 'not shown at 20 s'
   Require ($script:bannerMode -eq 'lag') "mode [$($script:bannerMode)]"
   Require ($lblBanner.Text -ceq ('Live is falling behind (16 s). '+$bannerHeavy)) "text [$($lblBanner.Text)]"
-  Require ($btnBannerAction.Text -ceq 'Switch to Small now' -and $btnBannerAction.Visible) "action [$($btnBannerAction.Text)]"
+  Require ($btnBannerAction.Text -ceq 'Switch to Small Now' -and $btnBannerAction.Visible) "action [$($btnBannerAction.Text)]"
   Require (-not $btnBannerAlt.Visible) 'the offer button shows on a lag banner'
   # Below 5 s for 10 s hides it.
   for($ms=20100;$ms -le 30000;$ms+=100){Step-LagWarning -Lag 4 -NowMs $ms}
@@ -2321,7 +2375,7 @@ Check 'a note never hides the delay warning' {
   Require ($pnlBanner.Visible -and $script:bannerMode -eq 'lag') "the warning did not show: mode [$($script:bannerMode)]"
   $warn=$lblBanner.Text
   Require ($warn) 'the warning has no text'
-  $note='Writing the audio'+[char]0x2026+' 40%'
+  $note='Writing Audio 40%'
   Show-Toast $note
   Require ($lblToast.Text -ceq $note -and $lblToast.Visible) "note [$($lblToast.Text)] visible [$($lblToast.Visible)]"
   Require ($lblBanner.Text -ceq $warn -and $pnlBanner.Visible) "the note changed the warning [$($lblBanner.Text)]"
@@ -2416,7 +2470,7 @@ Check 'transcript header follows the moved wav' {
 }
 
 # ---- Task 13: the Finished panel, the save flow and the finished-meetings list (spec 5.5) ----
-$ell=[string][char]0x2026;$tick=[string][char]0x2713;$dash=[string][char]0x2014;$tail=' Nothing was moved; all files are still in the old place.'
+$tick=[string][char]0x2713;$dash=[string][char]0x2014;$tail=' Nothing was moved; all files are still in the old place.'
 # Panel and chip stand-ins. Visible on a real control reads false while its form is hidden, so the
 # panel and the chip (whose Visible the code under test sets) are plain objects.
 $pnlDone=[pscustomobject]@{Visible=$false}
@@ -2495,8 +2549,8 @@ Check 'default name and folder' {
  $e=New-DoneEntry -Session $s
  Require ($e.Name -ceq 'Meeting 2026-12-15 10-15' -and $e.Folder -eq $last -and $e.State -eq 'idle' -and $null -eq $e.Job) "entry [$($e.Name)] [$($e.Folder)] [$($e.State)]"
  Require ($script:doneEntries.Count -eq 1 -and $script:doneEntries[0] -eq $e) 'the entry was not added to the list'
- Require ((Get-DoneTitleText $e) -ceq ($tick+' Recording finished '+[char]0xB7+' 42:10')) "title [$(Get-DoneTitleText $e)]"
- $s.Duration='01:02:03';Require ((Get-DoneTitleText $e) -ceq ($tick+' Recording finished '+[char]0xB7+' 1:02:03')) "title 1h [$(Get-DoneTitleText $e)]"
+ Require ((Get-DoneTitleText $e) -ceq ($tick+' Recording Finished '+[char]0xB7+' 42:10')) "title [$(Get-DoneTitleText $e)]"
+ $s.Duration='01:02:03';Require ((Get-DoneTitleText $e) -ceq ($tick+' Recording Finished '+[char]0xB7+' 1:02:03')) "title 1h [$(Get-DoneTitleText $e)]"
 }
 
 Check 'state texts follow the table' {
@@ -2504,20 +2558,20 @@ Check 'state texts follow the table' {
  $s=New-DoneSession -SessionDir (Join-Path $fixture 'nowhere_live') -MasterWav (Join-Path $fixture 'nowhere.wav') -StartLocal $script:jobStart -Duration '00:01:00'
  $msg='This folder no longer exists: C:\Pulong'+$tail
  $rows=@(
-  @{E='idle';J=(New-StubJob 'queued' 0 $true);S='Paused while recording';P='Paused while recording'},
-  @{E='idle';J=(New-StubJob 'transcribing' 63 $true);S='Paused while recording';P='Paused while recording'},
-  @{E='idle';J=(New-StubJob 'queued');S='Waiting';P='Waiting for the final transcript'},
-  @{E='idle';J=(New-StubJob 'converting' 0);S=('Working'+$ell+' 0%');P=('Making the final transcript'+$ell+' 0%')},
-  @{E='idle';J=(New-StubJob 'transcribing' 63);S=('Working'+$ell+' 63%');P=('Making the final transcript'+$ell+' 63%')},
-  @{E='idle';J=(New-StubJob 'formatting' 100);S=('Working'+$ell+' 100%');P=('Making the final transcript'+$ell+' 100%')},
-  @{E='waiting';J=(New-StubJob 'transcribing' 63);S=('Working'+$ell+' 63%');P='Will save after the final transcript'},
-  @{E='idle';J=(New-StubJob 'failed');S='No final transcript';P='The final transcript did not finish.'},
-  @{E='idle';J=(New-StubJob 'cancelled');S='No final transcript';P='The final transcript did not finish.'},
-  @{E='idle';J=(New-StubJob 'done');S=($tick+' Ready');P=($tick+' Final transcript ready')},
-  @{E='idle';J=$null;S='No final transcript';P='The final transcript did not finish.'},   # residual I1: no job and no transcript on disk
+  @{E='idle';J=(New-StubJob 'queued' 0 $true);S='Paused While Recording';P='Paused While Recording'},
+  @{E='idle';J=(New-StubJob 'transcribing' 63 $true);S='Paused While Recording';P='Paused While Recording'},
+  @{E='idle';J=(New-StubJob 'queued');S='Waiting';P='Waiting for the Final Transcript'},
+  @{E='idle';J=(New-StubJob 'converting' 0);S='Working 0%';P='Making the Final Transcript 0%'},
+  @{E='idle';J=(New-StubJob 'transcribing' 63);S='Working 63%';P='Making the Final Transcript 63%'},
+  @{E='idle';J=(New-StubJob 'formatting' 100);S='Working 100%';P='Making the Final Transcript 100%'},
+  @{E='waiting';J=(New-StubJob 'transcribing' 63);S='Working 63%';P='Will Save After the Final Transcript'},
+  @{E='idle';J=(New-StubJob 'failed');S='No Final Transcript';P='The final transcript did not finish.'},
+  @{E='idle';J=(New-StubJob 'cancelled');S='No Final Transcript';P='The final transcript did not finish.'},
+  @{E='idle';J=(New-StubJob 'done');S=($tick+' Ready');P=($tick+' Final Transcript Ready')},
+  @{E='idle';J=$null;S='No Final Transcript';P='The final transcript did not finish.'},   # residual I1: no job and no transcript on disk
   @{E='saved';J=(New-StubJob 'done');S=($tick+' Saved');P=($tick+' Saved to C:\Pulong')},
-  @{E='moving';J=(New-StubJob 'done');S=('Moving'+$ell);P=('Moving the files'+$ell)},
-  @{E='error';J=(New-StubJob 'done');S='Not saved';P=$msg}
+  @{E='moving';J=(New-StubJob 'done');S='Moving';P='Moving the Files'},
+  @{E='error';J=(New-StubJob 'done');S='Not Saved';P=$msg}
  )
  $i=0
  foreach($r in $rows){
@@ -2540,21 +2594,21 @@ Check 'the chip counts entries and opens the picked one' {
  $b=New-DoneEntry -Session $sB -Job (New-StubJob 'done');$b.Name='B'
  Update-DoneList
  Require ($btnDoneList.Visible) 'chip hidden with two entries'
- Require ($btnDoneList.Text -ceq 'Finished meetings (2)') "chip [$($btnDoneList.Text)]"
+ Require ($btnDoneList.Text -ceq 'Finished Meetings (2)') "chip [$($btnDoneList.Text)]"
  Require ($mnuDoneList.Items.Count -eq 2) "items $($mnuDoneList.Items.Count)"
- Require ($mnuDoneList.Items[0].Text -ceq ('A '+$dash+' Paused while recording')) "item 0 [$($mnuDoneList.Items[0].Text)]"
+ Require ($mnuDoneList.Items[0].Text -ceq ('A '+$dash+' Paused While Recording')) "item 0 [$($mnuDoneList.Items[0].Text)]"
  Require ($mnuDoneList.Items[1].Text -ceq ('B '+$dash+' '+$tick+' Ready')) "item 1 [$($mnuDoneList.Items[1].Text)]"
  Require ([int]$mnuDoneList.Items[0].Tag -eq $a.Id -and [int]$mnuDoneList.Items[1].Tag -eq $b.Id) 'item tags are not the entry ids'
  Show-DoneEntry -Entry $a
  Require ($pnlDone.Visible -and $script:doneShown -eq $a -and $txtDoneName.Text -ceq 'A') 'A not shown'
- Require ($lblDoneProgress.Text -ceq 'Paused while recording') "A progress [$($lblDoneProgress.Text)]"
+ Require ($lblDoneProgress.Text -ceq 'Paused While Recording') "A progress [$($lblDoneProgress.Text)]"
  $txtDoneName.Text='Team A'
  Invoke-DoneListPick -Id $b.Id
  Require ($script:doneShown -eq $b -and $txtDoneName.Text -ceq 'B') "after picking B [$($txtDoneName.Text)]"
- Require ($lblDoneProgress.Text -ceq ($tick+' Final transcript ready')) "B progress [$($lblDoneProgress.Text)]"
+ Require ($lblDoneProgress.Text -ceq ($tick+' Final Transcript Ready')) "B progress [$($lblDoneProgress.Text)]"
  Invoke-DoneListPick -Id $a.Id
  Require ($txtDoneName.Text -ceq 'Team A' -and $a.Name -ceq 'Team A') "typing lost [$($txtDoneName.Text)] [$($a.Name)]"
- Require ($btnDoneNew.Text -ceq 'New recording') "new button [$($btnDoneNew.Text)]"
+ Require ($btnDoneNew.Text -ceq 'New Recording') "new button [$($btnDoneNew.Text)]"
  # During a recording: the chip still opens an entry, and Hide hides it without touching the feed.
  try{
   $script:recordingSessionActive=$true
@@ -2583,12 +2637,12 @@ Check 'a meeting whose final pass could not start still gets an entry and can be
   Require ((Read-StatusAt $f.Live).finished -eq $true) 'the job-less path did not finish the store'
   Require ([IO.File]::Exists($f.Master+'.transcription.log')) 'no diagnostic log'
   Require ([IO.File]::ReadAllText($f.Master+'.transcription.log').Contains('job broke')) 'the diagnostic log does not say why'
-  Require ($txtLiveFeed.Text.Contains('[error] The final transcript could not be started: job broke')) "feed [$($txtLiveFeed.Text)]"
-  Require ($pillLive.Caption -eq 'FAILED') "pill [$($pillLive.Caption)]"
+  Require ($txtLiveFeed.Text.Contains('[Error] The final transcript could not be started: job broke')) "feed [$($txtLiveFeed.Text)]"
+  Require ($pillLive.Caption -eq 'Failed') "pill [$($pillLive.Caption)]"
   $e=New-DoneEntry -Session $f.Session
   Require ($null -eq $e.Job) 'a job-less session has a job'
   # Residual I1: a job-less entry with no final transcript on disk never claims it is ready.
-  Require ((Get-DoneStateText $e) -ceq 'No final transcript') "state [$(Get-DoneStateText $e)]"
+  Require ((Get-DoneStateText $e) -ceq 'No Final Transcript') "state [$(Get-DoneStateText $e)]"
   Require ((Get-DoneProgressCore $e) -ceq 'The final transcript did not finish.') "progress [$(Get-DoneProgressCore $e)]"
   $folder=New-SaveFolder
   Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
@@ -2612,9 +2666,9 @@ Check 'a job-less entry is ready only when its final transcript exists' {
  try{
   $e=New-DoneEntry -Session $f.Session   # a pending save restored at startup: no job, transcript on disk
   Require ((Get-DoneStateText $e) -ceq ($tick+' Ready')) "with a transcript: state [$(Get-DoneStateText $e)]"
-  Require ((Get-DoneProgressCore $e) -ceq ($tick+' Final transcript ready')) "with a transcript: progress [$(Get-DoneProgressCore $e)]"
+  Require ((Get-DoneProgressCore $e) -ceq ($tick+' Final Transcript Ready')) "with a transcript: progress [$(Get-DoneProgressCore $e)]"
   [IO.File]::Delete($f.Txt)
-  Require ((Get-DoneStateText $e) -ceq 'No final transcript') "without: state [$(Get-DoneStateText $e)]"
+  Require ((Get-DoneStateText $e) -ceq 'No Final Transcript') "without: state [$(Get-DoneStateText $e)]"
   Require ((Get-DoneProgressCore $e) -ceq 'The final transcript did not finish.') "without: progress [$(Get-DoneProgressCore $e)]"
   $e.State='waiting'
   Require ((Get-DoneProgressCore $e) -ceq 'The final transcript did not finish.') "waiting without: progress [$(Get-DoneProgressCore $e)]"
@@ -2665,7 +2719,7 @@ Check 'a close during the Stop drain still queues the final pass, then asks befo
   # What FormClosing does next: no deferral now, so it asks about unfinished final passes (spec 5.7).
   [void]$script:t4Close.Add([pscustomobject]@{Active=@(Get-ActiveFinalPassJobs).Count;Cancel=$script:cancelRequested;Finalizing=$script:finalizing;Asked=(Confirm-CloseWithJobs)})
  }
- $script:PromptAnswers=@{'close-jobs'='Keep open'}
+ $script:PromptAnswers=@{'close-jobs'='Keep Open'}
  $fakeCore=[pscustomobject]@{Stops=0};$fakeCore|Add-Member ScriptMethod StopRecording {$this.Stops++}
  try{
   $script:uiBusy=$false;$script:closeAfterCancel=$false;$script:cancelRequested=$false;$script:t4Mic=0
@@ -2734,7 +2788,7 @@ Check 'a throwing final pass job at Stop still resets Record, logs and says so' 
   Require ($f.Store.IsDisposed -and (Read-StatusAt $f.Live).finished -eq $true) 'the store was not finished and disposed'
   $e=@($script:doneEntries)
   Require ($e.Count -eq 1 -and $null -eq $e[0].Job) "entries $($e.Count)"
-  Require ((Get-DoneStateText $e[0]) -ceq 'No final transcript') "entry [$(Get-DoneStateText $e[0])]"
+  Require ((Get-DoneStateText $e[0]) -ceq 'No Final Transcript') "entry [$(Get-DoneStateText $e[0])]"
   Require ($form.Closes -eq 0) 'the app closed'
  }finally{
   $liveTimer.Dispose();$liveEngineTimer.Dispose();$feedTimer.Dispose()
@@ -2753,13 +2807,13 @@ Check 'save waits for the final pass and the mux' {
  $e=New-DoneEntry -Session $f.Session -Job $job
  $folder=New-SaveFolder
  Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
- Require ($lblDoneFiles.Text.Replace([char]0xA0,' ').Contains('Screen recording (.mp4)')) "files [$($lblDoneFiles.Text)]"
+ Require ($lblDoneFiles.Text.Replace([char]0xA0,' ').Contains('Screen Recording (.mp4)')) "files [$($lblDoneFiles.Text)]"
  Request-DoneSave $e
  Require ($e.State -eq 'waiting') "state [$($e.State)]"
  Require (-not $txtDoneName.ReadOnly -and $btnDoneBrowse.Enabled -and -not $btnDoneSave.Enabled) 'name or folder locked while waiting (spec 5.5), or Save here still on'
  for($i=0;$i -lt 3;$i++){Step-DoneSaves}
  Require ($null -eq $e.Mover -and $e.State -eq 'waiting') 'moved while the final pass runs'
- Require ($lblDoneProgress.Text -ceq 'Will save after the final transcript') "progress [$($lblDoneProgress.Text)]"
+ Require ($lblDoneProgress.Text -ceq 'Will Save After the Final Transcript') "progress [$($lblDoneProgress.Text)]"
  $job.State='done';$job.FinalTranscript=$f.Txt
  for($i=0;$i -lt 3;$i++){Step-DoneSaves}
  Require ($null -eq $e.Mover -and $e.State -eq 'waiting') 'moved before the mux finished'
@@ -2794,11 +2848,11 @@ Check 'Finished panel file list: whole items, the full list in a tooltip, a rela
   $nb=[string][char]0xA0;$sep=' '+[char]0xB7+' '
   [string[]]$items=Get-DoneFileList $e
   Require ($items.Count -eq 3 -and $items[0] -ceq 'Audio (.wav)') "items [$($items -join '|')]"
-  $want=((@('Will move: '+$items[0])+@($items|Select-Object -Skip 1))|ForEach-Object{$_.Replace(' ',$nb)}) -join $sep
+  $want=((@('Will Move: '+$items[0])+@($items|Select-Object -Skip 1))|ForEach-Object{$_.Replace(' ',$nb)}) -join $sep
   Require ($lblDoneFiles.Text -ceq $want) "files [$($lblDoneFiles.Text)]"
   Require (($lblDoneFiles.Text -split $sep).Count -eq 3) "the items are not separate: [$($lblDoneFiles.Text)]"
   Require (-not $lblDoneFiles.Text.Contains('...') -and -not $lblDoneFiles.Text.Contains([string][char]0x2026)) 'the file list has an ellipsis'
-  Require ($tipControlBar.GetToolTip($lblDoneFiles) -ceq ("Will move:`r`n"+($items -join "`r`n"))) "tooltip [$($tipControlBar.GetToolTip($lblDoneFiles))]"
+  Require ($tipControlBar.GetToolTip($lblDoneFiles) -ceq ("Will Move:`r`n"+($items -join "`r`n"))) "tooltip [$($tipControlBar.GetToolTip($lblDoneFiles))]"
   Require (-not $source.Contains('$lblDoneFiles.AutoEllipsis = $true')) 'the file list label still cuts with an ellipsis'
   $script:t3Layouts=0
   Update-DonePanel
@@ -2880,7 +2934,7 @@ Check 'Copy for AI works after the move, snapshot included' {
    $s=$x.Store;$script:liveStore=$s
    Require ([IO.File]::Exists($script:liveLatestSnapshot) -and $script:liveLatestSnapshot.StartsWith($x.Folder)) "snapshot [$($script:liveLatestSnapshot)]"
    $msg=Copy-ForAi -Minutes 0 -Now $script:copyNow
-   Require ($msg -eq 'Copied: whole meeting + snapshot') "msg [$msg]"
+   Require ($msg -eq 'Copied: Whole Meeting + Snapshot') "msg [$msg]"
    $want=[AudioEngine.LiveFormat]::ForAi($s.Info,$s.Lines(),$s.Partial,0,$script:copyNow)
    Require ([Windows.Forms.Clipboard]::GetText() -ceq $want) 'clipboard text differs from the store golden'
    Require ([Windows.Forms.Clipboard]::ContainsImage()) 'no image'
@@ -2925,7 +2979,7 @@ Check 'save errors leave everything in place and show a plain message' {
  Require ($e.State -eq 'error') "state [$($e.State)]"
  Require ($e.Message -ceq ('This folder no longer exists: '+$folder+' Nothing was moved; all files are still in the old place.')) "message [$($e.Message)]"
  Require ($lblDoneProgress.Text -ceq $e.Message) "panel [$($lblDoneProgress.Text)]"
- Require ((Get-DoneStateText $e) -ceq 'Not saved') 'chip text'
+ Require ((Get-DoneStateText $e) -ceq 'Not Saved') 'chip text'
  foreach($p in @($f.Master,$f.Txt,(Join-Path $f.Live 'status.json'))){Require ([IO.File]::Exists($p)) "source moved: $p"}
  Require (@((Read-Pending).entries).Count -eq 0) 'pending entry kept although nothing moved'
  Require (-not $txtDoneName.ReadOnly -and $btnDoneSave.Enabled -and $btnDoneBrowse.Enabled) 'fields not editable again after the error'
@@ -3011,7 +3065,7 @@ Check 'name and folder stay editable while the save waits; an edit re-targets th
   Require ($e.Name -ceq 'Team Renamed' -and $e.Folder -eq $folder2) "entry not re-targeted [$($e.Name)] [$($e.Folder)]"
   $x=@((Read-Pending).entries)
   Require ($x.Count -eq 1 -and $x[0].name -ceq 'Team Renamed' -and $x[0].folder -eq $folder2 -and $x[0].journal -eq '') "pending-save.json not re-targeted: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
-  Require ($e.State -eq 'waiting' -and $lblDoneProgress.Text -ceq 'Will save after the final transcript') "an edit changed the wait [$($e.State)] [$($lblDoneProgress.Text)]"
+  Require ($e.State -eq 'waiting' -and $lblDoneProgress.Text -ceq 'Will Save After the Final Transcript') "an edit changed the wait [$($e.State)] [$($lblDoneProgress.Text)]"
   # Showing another entry loads its own fields and changes neither entry.
   Show-DoneEntry -Entry $other
   Require ($other.Name -ceq 'Meeting 2026-12-15 09-00' -and $other.Folder -eq $otherFolder) "the other entry took the typed fields [$($other.Name)] [$($other.Folder)]"
@@ -3053,7 +3107,7 @@ Check 'an exception while completing a move marks the entry as error, never movi
  Require ($null -eq $script:doneMoving -and $null -eq $e.Mover) 'the entry still holds its mover'
  Require ($e.Message.Contains('boom in Complete-DoneMove') -and -not $e.Message.Contains('Nothing was moved') -and $e.Message.Contains($folder)) "message [$($e.Message)]"
  Require ($lblDoneProgress.Text -ceq $e.Message) "panel [$($lblDoneProgress.Text)]"
- Require ((Get-DoneStateText $e) -ceq 'Not saved') "chip [$(Get-DoneStateText $e)]"
+ Require ((Get-DoneStateText $e) -ceq 'Not Saved') "chip [$(Get-DoneStateText $e)]"
  Require ((Read-AppLog).Contains('boom in Complete-DoneMove')) "not in the app log: $(Read-AppLog)"
  Require (@((Read-Pending).entries).Count -eq 0) "pending-save.json still names a finished move: $(Get-Content -LiteralPath $script:pendingPath -Raw)"
  for($i=0;$i -lt 3;$i++){Step-DoneSaves}
@@ -3076,7 +3130,7 @@ Check 'a status.json the save could not update is logged and shown, not a plain 
   Require ([IO.File]::Exists($newSt) -and [IO.File]::Exists((Join-Path $folder 'Team.wav'))) 'the set did not move'
   Require ((Read-StatusAt (Join-Path $folder 'Team - Live')).masterWav -eq $f.Master) 'status.json was rewritten after all (the stand-in failure did not happen)'
   $chip=Get-DoneStateText $e
-  Require ($chip -cne ($tick+' Saved') -and $chip -ceq 'Saved, with a warning') "chip [$chip]"
+  Require ($chip -cne ($tick+' Saved') -and $chip -ceq 'Saved with a Warning') "chip [$chip]"
   $p=$lblDoneProgress.Text
   Require (-not $p.StartsWith($tick) -and $p.Contains('status.json') -and $p.Contains($folder) -and $p.Contains('app.log')) "panel [$p]"
   Require ((Read-AppLog).Contains('status.json') -and (Read-AppLog).Contains('Team')) "not in the app log: $(Read-AppLog)"
@@ -3098,13 +3152,13 @@ Check 'a pending-save.json that cannot be written is logged and shown' {
   Request-DoneSave $e
   Require ($e.State -eq 'waiting') "state [$($e.State)]"
   $p=$lblDoneProgress.Text
-  Require ($p.StartsWith('Will save after the final transcript') -and $p.Contains('pending-save.json')) "panel [$p]"
+  Require ($p.StartsWith('Will Save After the Final Transcript') -and $p.Contains('pending-save.json')) "panel [$p]"
   Require ((Read-AppLog).Contains('pending-save.json')) "not in the app log: $(Read-AppLog)"
  }finally{$script:AppDataDir=$saved}
  # Written again: the warning goes away.
  Write-PendingSaves
  Update-DonePanel
- Require ($lblDoneProgress.Text -ceq 'Will save after the final transcript') "panel after a good write [$($lblDoneProgress.Text)]"
+ Require ($lblDoneProgress.Text -ceq 'Will Save After the Final Transcript') "panel after a good write [$($lblDoneProgress.Text)]"
  Require (@((Read-Pending).entries).Count -eq 1) 'the good write did not land'
  $job.State='done';$job.FinalTranscript=$f.Txt
  Step-DoneUntil $e
@@ -3465,7 +3519,7 @@ Check 'smoke runners isolate LOCALAPPDATA under their results' {
 function New-DefaultLangCombo {
  $script:DefaultLangCodes=@('auto','taglish','tl','en','es','ja','zh','ko')
  $c=New-Object Windows.Forms.ComboBox
- [void]$c.Items.AddRange(@('Auto detect (lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English','Spanish','Japanese','Chinese','Korean'));$c.SelectedIndex=1
+ [void]$c.Items.AddRange(@('Auto Detect (Lock)','Taglish (Tagalog + English)','Filipino / Tagalog','English','Spanish','Japanese','Chinese','Korean'));$c.SelectedIndex=1
  return $c
 }
 Check 'default language and quick selector stay in sync' {
@@ -3485,9 +3539,9 @@ Check 'default language and quick selector stay in sync' {
  Require ($cmbLang.Items.Count -eq 5 -and $cmbLang.SelectedItem -eq 'Japanese') "a second Japanese pick appended again: $($cmbLang.Items.Count) items"
  $cmbLang.SelectedItem='Taglish'
  Require ($cmbDefaultLang.SelectedItem -eq 'Taglish (Tagalog + English)') "Taglish on the bar -> [$($cmbDefaultLang.SelectedItem)]"
- $cmbDefaultLang.SelectedItem='Auto detect (lock)'
+ $cmbDefaultLang.SelectedItem='Auto Detect (Lock)'
  Require ((Get-LangCode $cmbLang) -eq 'auto') "auto -> [$(Get-LangCode $cmbLang)]"
- Require ($source.Contains("[void]`$cmbDefaultLang.Items.AddRange(@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))")) 'default language items are not the v1 eight'
+ Require ($source.Contains("[void]`$cmbDefaultLang.Items.AddRange(@('Auto Detect (Lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))")) 'default language items are not the v1 eight'
  Require ($source.Contains("`$script:DefaultLangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')")) 'default language codes not defined in item order'
  Require ($source -match '\$cmbDefaultLang\.Add_SelectedIndexChanged\(\{\s*Sync-LanguageCombos -From \$cmbDefaultLang') 'the default language combo is not synced on change'
  Require ($source -match '\$cmbLang\.Add_SelectedIndexChanged\(\{\s*Sync-LanguageCombos -From \$cmbLang') 'the quick selector is not synced on change'
@@ -3551,9 +3605,9 @@ Check 'the live engine section is read-only while recording' {
  Require ($cmbLiveModel.Enabled -and $cmbLiveThreads.Enabled) "after Stop: model $($cmbLiveModel.Enabled) threads $($cmbLiveThreads.Enabled)"
  Require (-not $lblEngineLocked.Visible) 'the locked label still shows after Stop'
  }finally{$script:recordingSessionActive=$false;$script:finalPassHold=$false}
- Require ($source.Contains("`$lblEngineLocked.Text = 'Can be changed after recording'")) 'locked label text'
+ Require ($source.Contains("`$lblEngineLocked.Text = 'Can Be Changed After Recording'")) 'locked label text'
  Require ($source.Contains("[void]`$cmbLiveThreads.Items.AddRange(@('Automatic', '4',")) 'live threads items'
- Require ($source.Contains("`$secLang = New-SettingsSection -Title 'Language and vocabulary'")) 'language section title'
+ Require ($source.Contains("`$secLang = New-SettingsSection -Title 'Language and Vocabulary'")) 'language section title'
  $h=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$h)
  $startPart=$source.Substring($h,$stop-$h)
  $sm=$startPart.IndexOf('Invoke-SmallSuggestion');$lk=$startPart.IndexOf('Set-EngineSectionLocked $true');$sr=$startPart.IndexOf('StartRecording(')
@@ -3726,7 +3780,7 @@ Check 'turning cloud on needs a key and the notice' {
   Require ($script:PromptLog -contains 'cloud-notice') 'Decline: no notice'
   Require (-not $script:Settings.CloudNoticeAccepted -and $script:liveEngineChoice -eq 'local' -and $rdoEngineLocal.Checked) 'Decline changed the choice'
   Require ($txtCloudKey.Text -eq '' -and [CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-typed1') 'the typed key was not saved and cleared'
-  Require ($lblCloudKeyStatus.Text -ceq 'Key saved') "status after save [$($lblCloudKeyStatus.Text)]"
+  Require ($lblCloudKeyStatus.Text -ceq 'Key Saved') "status after save [$($lblCloudKeyStatus.Text)]"
   $script:PromptAnswers=@{'cloud-notice'='Accept'}
   Require ((Set-EngineChoice -Choice 'cloud') -eq 'cloud') 'Accept: not cloud'
   Require ($script:Settings.CloudNoticeAccepted -eq $true) 'CloudNoticeAccepted not set'
@@ -3757,7 +3811,7 @@ Check 'Delete key removes the key' {
   Remove-CloudKey
   Require (-not [IO.File]::Exists($script:CloudKeyPath) -and -not (Get-CloudKeyPresent)) 'the key file is still there'
   Require ($script:liveEngineChoice -eq 'local' -and $rdoEngineLocal.Checked -and -not $rdoEngineCloud.Checked) 'the choice is not local'
-  Require ($lblCloudKeyStatus.Text -ceq 'No key') "status [$($lblCloudKeyStatus.Text)]"
+  Require ($lblCloudKeyStatus.Text -ceq 'No Key') "status [$($lblCloudKeyStatus.Text)]"
   Require ($txtCloudKey.Text -eq '') 'the typed key is still in the field'
  }finally{Reset-CloudKeyFixture}
 }
@@ -3853,13 +3907,13 @@ Check 'a typed key that Test says works is saved' {
   Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-new-B') 'a refused key was saved'
   Require ($txtCloudKey.Text -ceq 'sk-test-bad-C' -and -not $txtCloudKey.ReadOnly) 'a refused key left the field or kept it read-only'
   Require ($lblCloudKeyStatus.Text -ceq 'The Soniox key is wrong or expired.') "refused status [$($lblCloudKeyStatus.Text)]"
-  # Delete key during a test: the late answer neither saves nor replaces 'No key'.
+  # Delete key during a test: the late answer neither saves nor replaces 'No Key'.
   $txtCloudKey.Text='sk-test-late-D'
   Invoke-CloudKeyTest
   Remove-CloudKey
   Require ($null -eq $script:cloudProbe -and -not $cloudProbeTimer.Enabled -and $btnCloudKeyTest.Enabled -and -not $txtCloudKey.ReadOnly) 'Delete key did not end the running test'
   Step-CloudKeyTest
-  Require ($lblCloudKeyStatus.Text -ceq 'No key' -and -not [IO.File]::Exists($script:CloudKeyPath)) "after Delete key: status [$($lblCloudKeyStatus.Text)]"
+  Require ($lblCloudKeyStatus.Text -ceq 'No Key' -and -not [IO.File]::Exists($script:CloudKeyPath)) "after Delete key: status [$($lblCloudKeyStatus.Text)]"
  }finally{$f.Dispose();$script:CloudEndpointOverride=$null;$script:cloudProbe=$null;$cloudProbeTimer.Stop();$txtCloudKey.ReadOnly=$false;$btnCloudKeyTest.Enabled=$true;Reset-CloudKeyFixture}
 }
 Check 'the key field accepts paste and refuses copy' {
@@ -4107,7 +4161,7 @@ Check 'scrolled up: no auto-scroll and New lines shows' {
  Add-FeedTestLine $s 60;Update-LiveFeed -Force
  Require ((Get-FeedTopChar) -eq $top) "the view moved: top char $(Get-FeedTopChar), was $top"
  Require ($btnNewLines.Visible) 'New lines does not show'
- Require ($source.Contains("([string][char]0x2193 + ' New lines')")) 'New lines text'
+ Require ($source.Contains("([string][char]0x2193 + ' New Lines')")) 'New lines text'
  $s.SetPartial('may bago');Update-LiveFeed -Force
  Require ((Get-FeedTopChar) -eq $top) 'a partial update moved the view'
  $btnNewLines.PerformClick()
@@ -4164,7 +4218,7 @@ Check 'timestamps are muted grey' {
 }
 Check 'line selection maps to LiveLines and ignores info lines' {
  $s=New-FeedStore 'feed-map' 0
- Add-Line $txtLiveFeed 'Session started'
+ Add-Line $txtLiveFeed 'Session Started'
  Add-Line $txtLiveFeed 'Audio: 16 kHz mono'
  foreach($k in 0..2){Add-FeedTestLine $s $k}
  Update-LiveFeed -Force
@@ -4176,17 +4230,17 @@ Check 'line selection maps to LiveLines and ignores info lines' {
  $sel=@(Get-FeedSelectionLines)
  Require (($sel -join ',') -eq '0,1') "selection lines [$($sel -join ',')]"
  Require ($pnlSelBar.Visible) 'the selection bar does not show'
- Require ($btnSelAudio.Text -ceq 'Copy audio of selection (2 lines)') "bar audio [$($btnSelAudio.Text)]"
- Require ($btnSelText.Text -ceq 'Copy text') "bar text [$($btnSelText.Text)]"
+ Require ($btnSelAudio.Text -ceq 'Copy Audio of Selection (2 Lines)') "bar audio [$($btnSelAudio.Text)]"
+ Require ($btnSelText.Text -ceq 'Copy Text') "bar text [$($btnSelText.Text)]"
  Update-FeedMenu
- Require ($mnuFeedAudio.Text -ceq 'Copy audio of selection (2 lines)' -and $mnuFeedAudio.Enabled) "menu audio [$($mnuFeedAudio.Text)]"
- Require ($mnuFeedText.Text -ceq 'Copy text' -and $mnuFeedText.Enabled) "menu text [$($mnuFeedText.Text)]"
+ Require ($mnuFeedAudio.Text -ceq 'Copy Audio of Selection (2 Lines)' -and $mnuFeedAudio.Enabled) "menu audio [$($mnuFeedAudio.Text)]"
+ Require ($mnuFeedText.Text -ceq 'Copy Text' -and $mnuFeedText.Enabled) "menu text [$($mnuFeedText.Text)]"
  # A caret the user did not place (an edit or a trim moved it) selects nothing.
  $txtLiveFeed.Select(($txtLiveFeed.Text.IndexOf('line 3')+1),0);Update-FeedSelection
  Require (@(Get-FeedSelectionLines).Count -eq 0 -and -not $pnlSelBar.Visible) 'a caret moved by code counts as a line pick'
  # A click (no selection) on a transcript line selects that line; info lines alone select nothing.
  Invoke-FeedCaretPick   # what the shell's MouseUp/KeyUp handlers run
- Require ((@(Get-FeedSelectionLines) -join ',') -eq '2' -and $btnSelAudio.Text -ceq 'Copy audio of selection (1 line)') "click [$(@(Get-FeedSelectionLines) -join ',')] [$($btnSelAudio.Text)]"
+ Require ((@(Get-FeedSelectionLines) -join ',') -eq '2' -and $btnSelAudio.Text -ceq 'Copy Audio of Selection (1 Line)') "click [$(@(Get-FeedSelectionLines) -join ',')] [$($btnSelAudio.Text)]"
  $txtLiveFeed.Select(2,5);Update-FeedSelection
  Require (@(Get-FeedSelectionLines).Count -eq 0 -and -not $pnlSelBar.Visible) 'an info-line selection shows the bar'
  Update-FeedMenu
@@ -4205,14 +4259,14 @@ Check 'Copy text uses the Copy for AI line format' {
   $txtLiveFeed.Select($a,$b-$a)
   $msg=Copy-SelectedText
   Require ([Windows.Forms.Clipboard]::GetText() -ceq "[14:21:01] line 1`n[14:21:07] line 2") "clipboard [$([Windows.Forms.Clipboard]::GetText())]"
-  Require ($msg -ceq 'Copied 2 lines') "msg [$msg]"
+  Require ($msg -ceq 'Copied 2 Lines') "msg [$msg]"
   $txtLiveFeed.Select(($txtLiveFeed.Text.IndexOf('ongoing')),3)
-  Require ((Copy-SelectedText) -ceq 'No transcript lines selected') 'the partial was copied as a line'
+  Require ((Copy-SelectedText) -ceq 'No Transcript Lines Selected') 'the partial was copied as a line'
  }
 }
 Check 'feed trim keeps the line map aligned' {
  $s=New-FeedStore 'feed-trim' 0
- Add-Line $txtLiveFeed 'Session started'
+ Add-Line $txtLiveFeed 'Session Started'
  $pad='x'*1200
  for($k=0;$k -lt 240;$k++){Add-FeedTestLine $s $k ("line $($k+1) $pad");if($k % 40 -eq 39){Update-LiveFeed -Force}}
  Update-LiveFeed -Force
@@ -4220,7 +4274,7 @@ Check 'feed trim keeps the line map aligned' {
  $lines=$txtLiveFeed.Lines;$map=$script:feedLineMap
  Require ($map.Count -eq $lines.Count) "map $($map.Count) vs lines $($lines.Count)"
  Require ($map[$map.Count-1] -eq 239) "last entry $($map[$map.Count-1])"
- # The caret was never placed by the user (it sat on 'Session started'): a trim that leaves it on a
+ # The caret was never placed by the user (it sat on 'Session Started'): a trim that leaves it on a
  # transcript line does not make that line a pick, so the selection bar stays hidden.
  Require ($txtLiveFeed.SelectionStart -eq 0 -and $txtLiveFeed.SelectionLength -eq 0) "caret $($txtLiveFeed.SelectionStart),$($txtLiveFeed.SelectionLength)"
  Require (-not $pnlSelBar.Visible -and @(Get-FeedSelectionLines).Count -eq 0) "the selection bar showed after a trim [$($btnSelAudio.Text)]"
@@ -4288,8 +4342,8 @@ try{$feedForm.Dispose()}catch{}
 
 # ---- Live v2 Task 25: Cloud at Record (spec 5.3): the prompt, the engine start, the cost, the key and host guards ----
 $script:t25RecordText='Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.'
-$script:t25RecordButtons=@('Yes, Cloud','Local instead','Cancel')
-$script:t25NoKeyText='No Soniox key is saved. Enter it in Settings, Live engine.'
+$script:t25RecordButtons=@('Yes, Cloud','Local Instead','Cancel')
+$script:t25NoKeyText='No Soniox key is saved. Enter it in Settings, Live Engine.'
 # The Task 21 fake Soniox (CloudFakes.FakeSoniox), taken from Test-CloudEngine.ps1 and compiled against this run's engine DLL.
 $script:t25FakesError=$null
 try{
@@ -4319,7 +4373,7 @@ Check 'Record asks every time while Cloud is selected' {
   Reset-CloudKeyFixture
   [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-record')
   $script:liveEngineChoice='cloud'
-  $script:PromptAnswers=@{'cloud-record'=@('Local instead','Yes, Cloud','Cancel')}
+  $script:PromptAnswers=@{'cloud-record'=@('Local Instead','Yes, Cloud','Cancel')}
   $r=Resolve-RecordEngine;Require ($r -ceq 'local') "first answer gave [$r]"
   Require ($script:liveEngineChoice -eq 'cloud') 'Local instead changed the choice'
   $r=Resolve-RecordEngine;Require ($r -ceq 'cloud') "second answer gave [$r]"
@@ -4334,7 +4388,7 @@ Check 'Record asks every time while Cloud is selected' {
   $script:liveEngineChoice='local';$n=$script:PromptLog.Count
   $r=Resolve-RecordEngine;Require ($r -ceq 'local' -and $script:PromptLog.Count -eq $n) "local gave [$r], prompts $($script:PromptLog.Count - $n)"
   $fn=$functions|Where-Object Name -eq 'Resolve-RecordEngine'|Select-Object -First 1
-  $want="Show-AppPrompt -Id 'cloud-record' -Text '"+$script:t25RecordText+"' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')"
+  $want="Show-AppPrompt -Id 'cloud-record' -Text '"+$script:t25RecordText+"' -Buttons @('Yes, Cloud', 'Local Instead', 'Cancel')"
   Require ($fn.Extent.Text.Contains($want)) 'Resolve-RecordEngine does not ask the exact cloud-record prompt'
  }finally{Reset-CloudKeyFixture}
 }
@@ -4350,7 +4404,7 @@ Check 'Record with Cloud uses a key typed while Cloud was already selected' {
   [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-old-A')
   $script:liveEngineChoice='cloud';$rdoEngineCloud.Checked=$true;$rdoEngineLocal.Checked=$false
   $txtCloudKey.Text='sk-test-new-B'
-  $script:PromptAnswers=@{'cloud-record'=@('Local instead','Cancel','Yes, Cloud')}
+  $script:PromptAnswers=@{'cloud-record'=@('Local Instead','Cancel','Yes, Cloud')}
   # Local instead and Cancel do not touch the key.
   Require ((Resolve-RecordEngine) -ceq 'local') 'Local instead did not record locally'
   Require ($null -eq (Resolve-RecordEngine)) 'Cancel recorded'
@@ -4358,7 +4412,7 @@ Check 'Record with Cloud uses a key typed while Cloud was already selected' {
   $r=Resolve-RecordEngine
   Require ($r -ceq 'cloud') "Yes, Cloud gave [$r]"
   Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-new-B') 'Record uses the old saved key, not the typed one'
-  Require ($txtCloudKey.Text -eq '' -and $lblCloudKeyStatus.Text -ceq 'Key saved') "field [$($txtCloudKey.Text.Length) chars] status [$($lblCloudKeyStatus.Text)]"
+  Require ($txtCloudKey.Text -eq '' -and $lblCloudKeyStatus.Text -ceq 'Key Saved') "field [$($txtCloudKey.Text.Length) chars] status [$($lblCloudKeyStatus.Text)]"
  }finally{Reset-CloudKeyFixture}
 }
 # Re-review N1: when the typed key cannot be saved at 'Yes, Cloud', the recording uses the saved key.
@@ -4382,7 +4436,7 @@ Check 'Record with Cloud says so when the typed key cannot be saved and the save
   # The Record handler puts it in the new feed: after the feed is cleared and the session line written.
   $start=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$start)
   $sp=$source.Substring($start,$stop-$start)
-  $a=$sp.IndexOf("Add-Line `$txtLiveFeed ('Session started");$b=$sp.IndexOf("if (`$script:recordKeyNote) { Add-Line `$txtLiveFeed ('[warning] ' + `$script:recordKeyNote) }")
+  $a=$sp.IndexOf("Add-Line `$txtLiveFeed ('Session Started");$b=$sp.IndexOf("if (`$script:recordKeyNote) { Add-Line `$txtLiveFeed ('[Warning] ' + `$script:recordKeyNote) }")
   Require ($a -gt 0 -and $b -gt $a -and $sp.IndexOf('$txtLiveFeed.Clear()') -lt $a) "the feed warning is not written after the session line ($a, $b)"
   # A save that works says nothing.
   Hide-Toast;[IO.Directory]::Delete($blocker)
@@ -4493,13 +4547,13 @@ Check 'the key never appears in any written file' {
 }
 
 Check 'cost estimate in pill and Finished panel' {
- Require ((Get-CloudCostText 900) -ceq 'Cloud: ~$0.03 (estimate)') "900 s [$(Get-CloudCostText 900)]"
- Require ((Get-CloudCostText 600) -ceq 'Cloud: ~$0.02 (estimate)') "600 s [$(Get-CloudCostText 600)]"
- Require ((Get-CloudCostText 36000) -ceq 'Cloud: ~$1.20 (estimate)') "10 h [$(Get-CloudCostText 36000)]"
+ Require ((Get-CloudCostText 900) -ceq 'Cloud: ~$0.03 (Estimate)') "900 s [$(Get-CloudCostText 900)]"
+ Require ((Get-CloudCostText 600) -ceq 'Cloud: ~$0.02 (Estimate)') "600 s [$(Get-CloudCostText 600)]"
+ Require ((Get-CloudCostText 36000) -ceq 'Cloud: ~$1.20 (Estimate)') "10 h [$(Get-CloudCostText 36000)]"
  $saved=[Threading.Thread]::CurrentThread.CurrentCulture
  try{
   [Threading.Thread]::CurrentThread.CurrentCulture=[Globalization.CultureInfo]'de-DE'
-  Require ((Get-CloudCostText 900) -ceq 'Cloud: ~$0.03 (estimate)') "de-DE [$(Get-CloudCostText 900)]"
+  Require ((Get-CloudCostText 900) -ceq 'Cloud: ~$0.03 (Estimate)') "de-DE [$(Get-CloudCostText 900)]"
  }finally{[Threading.Thread]::CurrentThread.CurrentCulture=$saved}
  try{
   $c=Start-CloudStandIn;$c.GaveUp=$false;$c.StreamedSeconds=900.0
@@ -4568,7 +4622,7 @@ Check 'cost survives a fallback and reaches the Finished panel' {
   $e=New-DoneEntry -Session $s -Job $job
   $lblDoneCost.Text='';$lblDoneCost.Visible=$false
   Show-DoneEntry -Entry $e
-  Require ($lblDoneCost.Text -ceq 'Cloud: ~$0.02 (estimate)') "cost label [$($lblDoneCost.Text)]"
+  Require ($lblDoneCost.Text -ceq 'Cloud: ~$0.02 (Estimate)') "cost label [$($lblDoneCost.Text)]"
   Require ($lblDoneCost.Visible) 'the cost label is hidden'
   # A session that never used Cloud shows no cost.
   $s2=New-DoneSession -SessionDir $script:liveSessionDir -MasterWav '' -StartLocal ([datetime]'2026-12-11 14:21:00') -Duration '00:10:00' -Store $null

@@ -6697,13 +6697,78 @@ function New-Card {
 function New-FieldLabel {
     param([string]$Text, [int]$X, [int]$Y)
     $l = New-Object System.Windows.Forms.Label
-    $l.Text = $Text.ToUpper()
+    $l.Text = $Text
     $l.Location = [System.Drawing.Point]::new($X, $Y)
     $l.AutoSize = $true
     $l.Font = $FontLabel
     $l.ForeColor = $Theme.InkMuted
     $l.BackColor = $Theme.Surface
     return $l
+}
+
+# Ruling 28 (owner, 2026-12-15): no text ever ends in an ellipsis. Text whose length is not known
+# (a window title, a meeting name, an error) is cut to fit at a word boundary with no glyph, and
+# the whole text goes in a tooltip. Get-FitText returns $Text when it fits $Width px on one line in
+# $Font, else its longest start that ends at a word and fits (trailing , ; : - and dashes dropped);
+# a first word wider than $Width is cut between characters.
+function Get-FitText {
+    param([string]$Text, [System.Drawing.Font]$Font, [int]$Width)
+    $t = [string]$Text
+    if ($t.Length -eq 0 -or $null -eq $Font -or $Width -le 0) { return $t }
+    $flags = [System.Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine'
+    $big = [System.Drawing.Size]::new([int]::MaxValue, [int]::MaxValue)
+    if ([System.Windows.Forms.TextRenderer]::MeasureText($t, $Font, $big, $flags).Width -le $Width) { return $t }
+    $trim = [char[]]@(' ', ',', ';', ':', '-', [char]0x2013, [char]0x2014, [char]0xB7)
+    $cut = $t
+    while ($true) {
+        $i = $cut.LastIndexOf(' ')
+        if ($i -le 0) { break }
+        $cut = $cut.Substring(0, $i).TrimEnd($trim)
+        if ($cut.Length -gt 0 -and [System.Windows.Forms.TextRenderer]::MeasureText($cut, $Font, $big, $flags).Width -le $Width) { return $cut }
+        if ($cut.Length -eq 0) { break }
+    }
+    $word = $t.TrimStart()
+    $sp = $word.IndexOf(' ')
+    if ($sp -gt 0) { $word = $word.Substring(0, $sp) }
+    $lo = 1; $hi = $word.Length
+    while ($lo -lt $hi) {
+        $mid = [int][Math]::Ceiling(($lo + $hi) / 2.0)
+        if ([System.Windows.Forms.TextRenderer]::MeasureText($word.Substring(0, $mid), $Font, $big, $flags).Width -le $Width) { $lo = $mid } else { $hi = $mid - 1 }
+    }
+    return $word.Substring(0, $lo)
+}
+
+# $Text cut to at most $Max characters at the last word boundary (no glyph); a text with no space
+# in its first $Max characters is cut at $Max.
+function Get-WordCut {
+    param([string]$Text, [int]$Max)
+    $t = [string]$Text
+    if ($t.Length -le $Max) { return $t }
+    $i = $t.LastIndexOf(' ', [Math]::Min($Max, $t.Length - 1))
+    $cut = if ($i -gt 0) { $t.Substring(0, $i) } else { $t.Substring(0, $Max) }
+    $short = $cut.TrimEnd([char[]]@(' ', ',', ';', ':', '-', [char]0x2013, [char]0x2014, [char]0xB7))
+    if ($short.Length -gt 0) { return $short }
+    return $t.Substring(0, $Max)
+}
+
+# Shows $Text on a one-line label, cut to its width by Get-FitText; when cut, $ToolTip (if any)
+# holds the whole text. The label keeps the whole text (FullText) and fits it again on a resize.
+function Set-FitText {
+    param($Label, [string]$Text, $ToolTip)
+    if ($null -eq $Label -or $Label.IsDisposed) { return }
+    if ($null -eq $Label.PSObject.Properties['FullText']) {
+        $Label | Add-Member -NotePropertyName FullText -NotePropertyValue '' -Force
+        $Label | Add-Member -NotePropertyName FitTip -NotePropertyValue $null -Force
+        $Label.Add_SizeChanged({ param($s, $e) try { if ($null -ne $s.PSObject.Properties['FullText']) { Set-FitText $s ([string]$s.FullText) $s.FitTip } } catch { } })
+    }
+    $Label.FullText = [string]$Text
+    $Label.FitTip = $ToolTip
+    $shown = Get-FitText $Text $Label.Font ($Label.ClientSize.Width - $Label.Padding.Horizontal - 2)
+    if ($Label.Text -cne $shown) { $Label.Text = $shown }
+    if ($null -ne $ToolTip) {
+        $tip = if ($shown -cne [string]$Text) { [string]$Text } else { '' }
+        if ($ToolTip.GetToolTip($Label) -cne $tip) { $ToolTip.SetToolTip($Label, $tip) }
+    }
 }
 
 # Split-button arrow zone (right edge of a button with SplitArrow set), in
@@ -6728,7 +6793,7 @@ function Get-SplitArrowGlyphBounds {
 # dialog (Task 16). The remembered choice shows as the item's check mark.
 function New-CopyAudioMenu {
     $m = New-Object System.Windows.Forms.ContextMenuStrip
-    $opts = @(@('Last 1 min', 1), @('Last 5 min', 5), @('Last 10 min', 10), @('Last 30 min', 30), @('Whole meeting', 0), @(('Choose a time range' + [char]0x2026), -1))
+    $opts = @(@('Last 1 min', 1), @('Last 5 min', 5), @('Last 10 min', 10), @('Last 30 min', 30), @('Whole Meeting', 0), @('Choose a Time Range', -1))
     foreach ($opt in $opts) {
         $mi = New-Object System.Windows.Forms.ToolStripMenuItem($opt[0])
         $mi.Tag = [int]$opt[1]
@@ -7012,7 +7077,7 @@ function New-VuMeter {
         $g.DrawPath($bp, $tpath); $bp.Dispose()
         $tpath.Dispose()
 
-        $txt = if ($s.Muted) { 'OFF' }
+        $txt = if ($s.Muted) { 'Off' }
                elseif ($lvl -le 0.0009) { '-inf' }
                else { '{0:0} dB' -f [Math]::Max(-60, 20 * [Math]::Log10($lvl)) }
         $col = if ($s.Muted) { $Theme.InkMuted } elseif ($lvl -gt 0.89) { $Theme.Danger } elseif ($lvl -gt 0.001) { $Theme.Ink } else { $Theme.InkMuted }
@@ -7102,7 +7167,7 @@ function New-StatusPill {
     $p.Location = [System.Drawing.Point]::new($X, $Y)
     $p.Size = [System.Drawing.Size]::new($W, $H)
     $p.BackColor = $Theme.Surface
-    $p | Add-Member -NotePropertyName Caption -NotePropertyValue 'IDLE' -Force
+    $p | Add-Member -NotePropertyName Caption -NotePropertyValue 'Idle' -Force
     $p | Add-Member -NotePropertyName Tone -NotePropertyValue 'idle' -Force
     $p | Add-Member -NotePropertyName Pulse -NotePropertyValue 0.0 -Force
     Enable-DoubleBuffer $p
@@ -7154,19 +7219,19 @@ function New-StatusPill {
 # Ruling 19 fix round 1: one word each, so the control bar fits a 960 px window at 125% even
 # with the vertical scroll bar the Finished panel brings; the long meaning is the pill tooltip.
 function Get-StatePillCaptions {
-    return @('IDLE', 'RECORDING', 'LOADING', 'STOPPED', 'FINALIZING', 'COMPLETE', 'FAILED', 'CANCELLED')
+    return @('Idle', 'Recording', 'Loading', 'Stopped', 'Finalizing', 'Complete', 'Failed', 'Cancelled')
 }
 
 function Get-StatePillTip {
     param([string]$Caption)
     switch ($Caption) {
-        'RECORDING'  { return 'Recording the meeting' }
-        'LOADING'    { return 'Loading the speech model' }
-        'STOPPED'    { return 'Capture stopped: finish the recording' }
-        'FINALIZING' { return 'Making the final transcript' }
-        'COMPLETE'   { return 'The final transcript is ready' }
-        'FAILED'     { return 'The final transcript failed' }
-        'CANCELLED'  { return 'The final transcript was cancelled' }
+        'Recording'  { return 'Recording the Meeting' }
+        'Loading'    { return 'Loading the Speech Model' }
+        'Stopped'    { return 'Capture Stopped: Finish the Recording' }
+        'Finalizing' { return 'Making the Final Transcript' }
+        'Complete'   { return 'Final Transcript Ready' }
+        'Failed'     { return 'Final Transcript Failed' }
+        'Cancelled'  { return 'Final Transcript Cancelled' }
     }
     return ''
 }
@@ -7230,12 +7295,12 @@ function Update-SourceSummary {
     if ($null -eq $lblSources -or $lblSources.IsDisposed) { return }
     $on = Get-SourceStates
     $dot = [string][char]0xB7
-    $mic = if ($on.Mic) { 'Mic' } else { 'Mic off' }
-    $spk = if ($on.Sys) { 'Speakers' } else { 'Speakers off' }
+    $mic = if ($on.Mic) { 'Mic' } else { 'Mic Off' }
+    $spk = if ($on.Sys) { 'Speakers' } else { 'Speakers Off' }
     $text = $mic + ' ' + $dot + ' ' + $spk
     if ($lblSources.Text -cne $text) { $lblSources.Text = $text }
     if ($null -ne $tipControlBar) {
-        $tip = 'Records: ' + $(if ($on.Mic -and $on.Sys) { 'Mic and Speakers' } elseif ($on.Mic) { 'Mic only (Speakers off)' } elseif ($on.Sys) { 'Speakers only (Mic off)' } else { 'nothing (Mic and Speakers off)' }) + '. Change in Settings > Audio.'
+        $tip = 'Records: ' + $(if ($on.Mic -and $on.Sys) { 'Mic and Speakers' } elseif ($on.Mic) { 'Mic Only (Speakers Off)' } elseif ($on.Sys) { 'Speakers Only (Mic Off)' } else { 'Nothing (Mic and Speakers Off)' }) + '. Change in Settings > Audio.'
         if ($tipControlBar.GetToolTip($lblSources) -cne $tip) { $tipControlBar.SetToolTip($lblSources, $tip) }
     }
     $lblSources.Invalidate()
@@ -7290,7 +7355,7 @@ function Get-ModelCatalog {
             }
             $pretty = ($base -replace '\.en$', '')
             $pretty = $pretty.Substring(0, 1).ToUpper() + $pretty.Substring(1)
-            $label = if ($isEn) { "$pretty (English only)" } else { "$pretty (Multilingual)" }
+            $label = if ($isEn) { "$pretty (English Only)" } else { "$pretty (Multilingual)" }
             $mb = [Math]::Round($f.Length / 1MB)
             $models += [pscustomobject]@{
                 File = $f.Name; Path = $f.FullName; IsEnglishOnly = $isEn
@@ -7440,7 +7505,7 @@ $tabStrip.Controls.AddRange(@($btnTabLive, $btnTabFile))
 # Spec 5.4: Settings (gear, MDL2 E713) opens $pnlSettings (Download / Manage Models is in its Models section).
 $btnSettings = New-AppButton -Text 'Settings' -X ($FormW - 320 - $M - 112) -Y 15 -W 112 -H 34 -Kind 'Subtle' -Radius 9 -Icon ([string][char]0xE713)
 $tabStrip.Controls.Add($btnSettings)
-$btnConnectAgent = New-AppButton -Text 'Connect AI agent' -X ($FormW - 320 - $M - 112 - 8 - 150) -Y 15 -W 150 -H 34 -Kind 'Subtle' -Radius 9
+$btnConnectAgent = New-AppButton -Text 'Connect AI Agent' -X ($FormW - 320 - $M - 112 - 8 - 150) -Y 15 -W 150 -H 34 -Kind 'Subtle' -Radius 9
 $tabStrip.Controls.Add($btnConnectAgent)
 # Spec 5.5 chip: "Finished meetings (N)", hidden while there are none (Update-DoneList).
 # Its menu lists the finished meetings; picking one shows it in the Finished panel.
@@ -7649,9 +7714,9 @@ $tipControlBar = New-Object System.Windows.Forms.ToolTip
 function Get-RecordTip {
     param([string]$Text)
     switch ($Text) {
-        'Record' { return 'Start recording' }
-        'Stop'   { return 'Stop and build the final transcript' }
-        'Finish' { return 'Capture stopped: finish the recording' }
+        'Record' { return 'Start Recording' }
+        'Stop'   { return 'Stop and Build the Final Transcript' }
+        'Finish' { return 'Capture Stopped: Finish the Recording' }
     }
     return $Text
 }
@@ -7679,8 +7744,8 @@ function Update-CaptureIcons {
     $screen = ($null -ne $chkScreenRec -and $chkScreenRec.Checked)
     $lblCaptureIcons.Text = (Get-CaptureIconParts $snap $screen) -join ' '
     $tips = @()
-    if ($snap) { $tips += 'Snapshots on' }
-    if ($screen) { $tips += 'Screen recording on' }
+    if ($snap) { $tips += 'Snapshots On' }
+    if ($screen) { $tips += 'Screen Recording On' }
     $tipControlBar.SetToolTip($lblCaptureIcons, ($tips -join ', '))
 }
 
@@ -7702,7 +7767,7 @@ $lblBanner.Location = [System.Drawing.Point]::new(12, 0)
 $lblBanner.Size = [System.Drawing.Size]::new($BannerW - 340, 40)
 $lblBanner.Anchor = 'Top,Left,Right'
 $lblBanner.TextAlign = 'MiddleLeft'
-$lblBanner.AutoEllipsis = $true
+$lblBanner.UseMnemonic = $false
 $lblBanner.Font = $FontUI
 $lblBanner.ForeColor = C 146 64 14
 $lblBanner.BackColor = $Theme.AmberSoft
@@ -7722,12 +7787,13 @@ $script:feedBannerOn = $false
 
 # Row 2, the note row: one line for short notes (copies, snapshots, screen recording), written only
 # by Show-Toast and hidden by Hide-Toast after 2.5 s. A note never touches the warning row above it.
+# Ruling 28: neither row cuts its text; a long text wraps and the row grows (Update-FeedLayout).
 $lblToast = New-Object System.Windows.Forms.Label
 $lblToast.Location = [System.Drawing.Point]::new(0, $CtrlH)
 $lblToast.Size = [System.Drawing.Size]::new($BannerW, 32)
 $lblToast.Anchor = 'Top,Left,Right'
 $lblToast.AutoSize = $false
-$lblToast.AutoEllipsis = $true
+$lblToast.UseMnemonic = $false
 $lblToast.TextAlign = 'MiddleLeft'
 $lblToast.Font = $FontUI
 $lblToast.ForeColor = $Theme.Ink
@@ -7735,19 +7801,23 @@ $lblToast.BackColor = $Theme.Surface
 $lblToast.Visible = $false
 $pnlLive.Controls.Add($lblToast)
 $script:toastOn = $false
+# A new text that needs another number of lines lays the rows out again (a same-height text does not).
+$lblBanner.Add_TextChanged({ param($s, $e) try { if ($script:feedBannerOn -and $pnlBanner.Height -ne (Get-BannerRowHeight $s.Width)) { Update-FeedLayout } } catch { } })
+$lblToast.Add_TextChanged({ param($s, $e) try { if ($script:toastOn -and $s.Height -ne (Get-NoteRowHeight $s.Width)) { Update-FeedLayout } } catch { } })
 
 # ---------------------------------------------------------------- transcript --
 $cardFeed = New-Card -X 0 -Y $CtrlH -W $CardW -H ($ContentH - $CtrlH - $ActH) -Title ''
 $cardFeed.Anchor = 'Top,Left,Right,Bottom'
 $pnlLive.Controls.Add($cardFeed)
 
-# One-line muted caption at the top of the transcript card (stream info, or 'Audio kept. ...').
+# One-line muted caption at the top of the transcript card (stream info, or 'Audio kept.' and the
+# failure). Set-FitText cuts a caption too long for the line at a word, with the whole text as its tooltip.
 $lblStreamInfo = New-Object System.Windows.Forms.Label
 $lblStreamInfo.Location = [System.Drawing.Point]::new(20, 12)
 $lblStreamInfo.Size = [System.Drawing.Size]::new($CardW - 45, 20)
 $lblStreamInfo.Anchor = 'Top,Left,Right'
 $lblStreamInfo.Font = $FontBrandSub
-$lblStreamInfo.AutoEllipsis = $true
+$lblStreamInfo.UseMnemonic = $false
 $lblStreamInfo.TextAlign = 'MiddleLeft'
 $lblStreamInfo.ForeColor = $Theme.InkMuted
 $lblStreamInfo.BackColor = $Theme.Surface
@@ -7774,7 +7844,7 @@ $cardFeed.Controls.Add($txtLiveFeed)
 # is scrolled up (a click goes to the end). The selection bar sits next to the selected lines and
 # offers Copy audio and Copy text; the right-click menu offers the same. Update-NewLinesPlace and
 # Update-FeedSelection place them at run time.
-$btnNewLines = New-AppButton -Text ([string][char]0x2193 + ' New lines') -X 0 -Y 0 -W 120 -H 28 -Kind 'Primary'
+$btnNewLines = New-AppButton -Text ([string][char]0x2193 + ' New Lines') -X 0 -Y 0 -W 120 -H 28 -Kind 'Primary'
 $btnNewLines.Visible = $false
 $cardFeed.Controls.Add($btnNewLines)
 $btnNewLines.BringToFront()
@@ -7782,14 +7852,14 @@ $pnlSelBar = New-Object System.Windows.Forms.Panel
 $pnlSelBar.BackColor = $Theme.Border
 $pnlSelBar.Size = [System.Drawing.Size]::new(314, 30)
 $pnlSelBar.Visible = $false
-$btnSelAudio = New-AppButton -Text 'Copy audio of selection (1 line)' -X 1 -Y 1 -W 220 -H 28 -Kind 'Primary'
-$btnSelText = New-AppButton -Text 'Copy text' -X 222 -Y 1 -W 91 -H 28 -Kind 'Subtle'
+$btnSelAudio = New-AppButton -Text 'Copy Audio of Selection (1 Line)' -X 1 -Y 1 -W 220 -H 28 -Kind 'Primary'
+$btnSelText = New-AppButton -Text 'Copy Text' -X 222 -Y 1 -W 91 -H 28 -Kind 'Subtle'
 $pnlSelBar.Controls.AddRange(@($btnSelAudio, $btnSelText))
 $cardFeed.Controls.Add($pnlSelBar)
 $pnlSelBar.BringToFront()
 $mnuFeed = New-Object System.Windows.Forms.ContextMenuStrip
-$mnuFeedAudio = New-Object System.Windows.Forms.ToolStripMenuItem('Copy audio of selection')
-$mnuFeedText = New-Object System.Windows.Forms.ToolStripMenuItem('Copy text')
+$mnuFeedAudio = New-Object System.Windows.Forms.ToolStripMenuItem('Copy Audio of Selection')
+$mnuFeedText = New-Object System.Windows.Forms.ToolStripMenuItem('Copy Text')
 [void]$mnuFeed.Items.Add($mnuFeedAudio)
 [void]$mnuFeed.Items.Add($mnuFeedText)
 $txtLiveFeed.ContextMenuStrip = $mnuFeed
@@ -7816,21 +7886,21 @@ $pnlDone.Anchor = 'Top,Left,Right'
 $pnlDone.BackColor = $Theme.SuccessSoft
 $pnlDone.Visible = $false
 $cardFeed.Controls.Add($pnlDone)
-$lblDoneTitle = New-Object System.Windows.Forms.Label
-$lblDoneTitle.AutoEllipsis = $true
+$lblDoneTitle = New-Object System.Windows.Forms.Label   # Ruling 28: never cut; Get-DoneMinWidth keeps room for the widest
+$lblDoneTitle.UseMnemonic = $false
 $lblDoneTitle.TextAlign = 'MiddleLeft'
 $lblDoneTitle.Font = $FontTitle
 $lblDoneTitle.ForeColor = C 4 120 87
 $lblDoneTitle.BackColor = $Theme.SuccessSoft
 $lblDoneCost = New-Object System.Windows.Forms.Label   # Task 25 fills it; shown only when cloud was used
-$lblDoneCost.AutoEllipsis = $true
+$lblDoneCost.UseMnemonic = $false
 $lblDoneCost.TextAlign = 'MiddleRight'
 $lblDoneCost.Font = $FontUI
 $lblDoneCost.ForeColor = $Theme.InkSoft
 $lblDoneCost.BackColor = $Theme.SuccessSoft
 $lblDoneCost.Visible = $false
-$lblDoneProgress = New-Object System.Windows.Forms.Label
-$lblDoneProgress.AutoEllipsis = $true
+$lblDoneProgress = New-Object System.Windows.Forms.Label   # wraps (a folder or a message can be long); never cut
+$lblDoneProgress.UseMnemonic = $false
 $lblDoneProgress.TextAlign = 'MiddleLeft'
 $lblDoneProgress.Font = $FontUI
 $lblDoneProgress.ForeColor = $Theme.InkSoft
@@ -7838,38 +7908,50 @@ $lblDoneProgress.BackColor = $Theme.SuccessSoft
 $lblDoneNameCap = New-Object System.Windows.Forms.Label
 $lblDoneNameCap.Text = 'Name:'
 $lblDoneFolderCap = New-Object System.Windows.Forms.Label
-$lblDoneFolderCap.Text = 'Save to:'
+$lblDoneFolderCap.Text = 'Save To:'
 foreach ($cap in @($lblDoneNameCap, $lblDoneFolderCap)) {
     $cap.TextAlign = 'MiddleLeft'; $cap.Font = $FontUISemi; $cap.ForeColor = $Theme.Ink; $cap.BackColor = $Theme.SuccessSoft
 }
 $txtDoneName = New-AppText -X 0 -Y 0 -W 260
 $txtDoneFolder = New-AppText -X 0 -Y 0 -W 300
 $txtDoneFolder.ReadOnly = $true
-$btnDoneBrowse = New-AppButton -Text ('Change' + [char]0x2026) -X 0 -Y 0 -W 90 -H 28 -Kind 'Subtle'
+$btnDoneBrowse = New-AppButton -Text 'Change' -X 0 -Y 0 -W 90 -H 28 -Kind 'Subtle'
 $lblDoneFiles = New-Object System.Windows.Forms.Label   # wraps between items (Format-DoneFilesText); never cut
 $lblDoneFiles.UseMnemonic = $false
 $lblDoneFiles.TextAlign = 'MiddleLeft'
 $lblDoneFiles.Font = $FontBrandSub
 $lblDoneFiles.ForeColor = $Theme.InkSoft
 $lblDoneFiles.BackColor = $Theme.SuccessSoft
-$btnDoneSave = New-AppButton -Text 'Save here' -X 0 -Y 0 -W 120 -H 32 -Kind 'Primary'
-$btnDoneOpen = New-AppButton -Text 'Open folder' -X 0 -Y 0 -W 150 -H 32 -Kind 'Subtle'
-$btnDoneNew = New-AppButton -Text 'New recording' -X 0 -Y 0 -W 150 -H 32 -Kind 'Ghost'
+$btnDoneSave = New-AppButton -Text 'Save Here' -X 0 -Y 0 -W 120 -H 32 -Kind 'Primary'
+$btnDoneOpen = New-AppButton -Text 'Open Folder' -X 0 -Y 0 -W 150 -H 32 -Kind 'Subtle'
+$btnDoneNew = New-AppButton -Text 'New Recording' -X 0 -Y 0 -W 150 -H 32 -Kind 'Ghost'
 $pnlDone.Controls.AddRange(@($lblDoneTitle, $lblDoneCost, $lblDoneProgress, $lblDoneNameCap, $txtDoneName, $lblDoneFolderCap,
                              $txtDoneFolder, $btnDoneBrowse, $lblDoneFiles, $btnDoneSave, $btnDoneOpen, $btnDoneNew))
 $script:donePanelOn = $false
 $script:feedGrowH = 0   # how much Update-FeedLayout grew the Live canvas so the transcript keeps its minimum under the panel
 
+# The widest title row texts (Ruling 28: the title and the cost are never cut): an hour-long
+# meeting's title and a cost of up to $99.99.
+function Get-DoneTitleRowWidths {
+    $title = [System.Windows.Forms.TextRenderer]::MeasureText(([string][char]0x2713 + ' Recording Finished ' + [char]0xB7 + ' 99:59:59'), $lblDoneTitle.Font).Width
+    $cost = [System.Windows.Forms.TextRenderer]::MeasureText('Cloud: ~$99.99 (Estimate)', $lblDoneCost.Font).Width
+    return @{ Title = [int]$title + 4; Cost = [int]$cost + 4 }
+}
+
 # The narrowest Finished panel whose name and folder row keeps the name field at 200 and the folder
-# field at 160 (Update-DoneLayout's row 3); Get-LiveMinWidth keeps the Live canvas wide enough.
+# field at 160 (Update-DoneLayout's row 3), and whose title row holds the widest title and cost;
+# Get-LiveMinWidth keeps the Live canvas wide enough.
 function Get-DoneMinWidth {
     param([double]$Scale)
     $s = $Scale
+    $tr = Get-DoneTitleRowWidths
+    $titleRow = [int]([Math]::Round(12 * $s) + $tr.Title + [Math]::Round(8 * $s) + $tr.Cost + [Math]::Round(16 * $s))
     $nameCapW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneNameCap.Text, $lblDoneNameCap.Font).Width + [int][Math]::Round(4 * $s)
     $folderCapW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneFolderCap.Text, $lblDoneFolderCap.Font).Width + [int][Math]::Round(4 * $s)
     $browseW = [Math]::Max([int][Math]::Round(80 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($btnDoneBrowse.Text, $btnDoneBrowse.Font).Width + [int][Math]::Round(24 * $s))
-    return [int]([Math]::Round(12 * $s) + $nameCapW + [Math]::Round(4 * $s) + [Math]::Round(200 * $s) + [Math]::Round(16 * $s) +
+    $fieldRow = [int]([Math]::Round(12 * $s) + $nameCapW + [Math]::Round(4 * $s) + [Math]::Round(200 * $s) + [Math]::Round(16 * $s) +
                  $folderCapW + [Math]::Round(4 * $s) + [Math]::Round(160 * $s) + [Math]::Round(8 * $s) + $browseW + [Math]::Round(16 * $s))
+    return [int][Math]::Max($titleRow, $fieldRow)
 }
 
 # Lays out the Finished panel's rows for a panel $Width wide at scale $Scale and returns its height.
@@ -7881,12 +7963,13 @@ function Update-DoneLayout {
     $padL = [int][Math]::Round(12 * $s); $padR = [int][Math]::Round(16 * $s); $gap = [int][Math]::Round(8 * $s)
     $inner = [Math]::Max(1, $Width - $padL - $padR)
     $y = [int][Math]::Round(10 * $s)
-    $costW = [int][Math]::Round(240 * $s)
+    $costW = (Get-DoneTitleRowWidths).Cost
     $titleH = [Math]::Max([int][Math]::Round(24 * $s), $lblDoneTitle.Font.Height + 4)
     $lblDoneTitle.Bounds = [System.Drawing.Rectangle]::new($padL, $y, [Math]::Max(1, $inner - $costW - $gap), $titleH)
     $lblDoneCost.Bounds = [System.Drawing.Rectangle]::new($Width - $padR - $costW, $y, $costW, $titleH)
     $y += $titleH + [int][Math]::Round(2 * $s)
-    $lineH = [Math]::Max([int][Math]::Round(20 * $s), $lblDoneProgress.Font.Height + 4)
+    # The progress line wraps (a folder path or a message can be long) and the panel grows by its lines.
+    $lineH = [Math]::Max([Math]::Max([int][Math]::Round(20 * $s), $lblDoneProgress.Font.Height + 4), (Get-WrapTextHeight $lblDoneProgress.Text $lblDoneProgress.Font $inner) + 4)
     $lblDoneProgress.Bounds = [System.Drawing.Rectangle]::new($padL, $y, $inner, $lineH)
     $y += $lineH + $gap
     $rowH = [Math]::Max([Math]::Max([int][Math]::Round(28 * $s), $txtDoneName.Height), $txtDoneFolder.Height)
@@ -7921,7 +8004,7 @@ function Update-DoneLayout {
     foreach ($b in @($btnDoneSave, $btnDoneOpen, $btnDoneNew)) {
         $tw = [System.Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width
         if ($b -eq $btnDoneNew) {   # its text is Hide while a recording runs; the width fits both
-            $tw = [Math]::Max([System.Windows.Forms.TextRenderer]::MeasureText('New recording', $b.Font).Width,
+            $tw = [Math]::Max([System.Windows.Forms.TextRenderer]::MeasureText('New Recording', $b.Font).Width,
                               [System.Windows.Forms.TextRenderer]::MeasureText('Hide', $b.Font).Width)
         }
         $w = [Math]::Max([int][Math]::Round(120 * $s), $tw + [int][Math]::Round(32 * $s))
@@ -7971,13 +8054,52 @@ function Reset-FeedGrowth {
 # card the panel stacks above the transcript, which keeps its bottom edge. The transcript keeps at
 # least 160 px (120 px under the panel): the Live canvas grows (the anchors move the bottom row
 # down) and the viewport scrolls.
+# Height of a wrapped label text at $Width px (Ruling 28: the banner rows wrap instead of cutting).
+function Get-WrapTextHeight {
+    param([string]$Text, [System.Drawing.Font]$Font, [int]$Width)
+    if ([string]::IsNullOrEmpty($Text) -or $null -eq $Font) { return 0 }
+    $flags = [System.Windows.Forms.TextFormatFlags]'WordBreak, TextBoxControl, NoPrefix'
+    return [int][System.Windows.Forms.TextRenderer]::MeasureText($Text, $Font, [System.Drawing.Size]::new([Math]::Max(1, $Width), [int]::MaxValue), $flags).Height
+}
+
+# The warning row's height for its text in a label $TextWidth px wide: 40 logical px, or the
+# wrapped text with 6 px above and below.
+function Get-BannerRowHeight {
+    param([int]$TextWidth)
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $need = (Get-WrapTextHeight $lblBanner.Text $lblBanner.Font $TextWidth) + [int][Math]::Round(12 * $s)
+    return [int][Math]::Max([Math]::Round(40 * $s), $need)
+}
+
+# The note row's height for its text in a row $RowWidth px wide (12 px padding at each side):
+# one line, or the wrapped text with 4 px above and below.
+function Get-NoteRowHeight {
+    param([int]$RowWidth)
+    $s = [Math]::Max(1.0, [double]$script:UiScale)
+    $one = [Math]::Max([int][Math]::Round(32 * $s), $lblToast.Font.Height + [int][Math]::Round(8 * $s))
+    $need = (Get-WrapTextHeight $lblToast.Text $lblToast.Font ($RowWidth - [int][Math]::Round(24 * $s))) + [int][Math]::Round(8 * $s)
+    return [int][Math]::Max($one, $need)
+}
+
 function Update-FeedLayout {
     if ($null -eq $pnlBanner -or $null -eq $txtLiveFeed -or $null -eq $cardFeed -or $null -eq $pnlControl) { return }
     Reset-FeedGrowth
     $s = [Math]::Max(1.0, [double]$script:UiScale)
     $stackGap = [int][Math]::Round(8 * $s)
-    $bannerH = [int][Math]::Round(40 * $s)
-    $toastH = [Math]::Max([int][Math]::Round(32 * $s), $lblToast.Font.Height + [int][Math]::Round(8 * $s))
+    # The warning row's buttons sit at its right; its text gets the rest and wraps.
+    $pad = [int][Math]::Round(8 * $s)
+    $bh = [int][Math]::Round(28 * $s)
+    $left = [int][Math]::Round(12 * $s)
+    $bx = $cardFeed.Width - $pad - $bh - $pad
+    $btnW = @{}
+    foreach ($b in @($btnBannerAction, $btnBannerAlt)) {
+        if (-not $b.Text) { continue }
+        $btnW[$b] = [Math]::Max([int][Math]::Round(72 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width + [int][Math]::Round(24 * $s))
+        $bx -= $btnW[$b] + $pad
+    }
+    $textW = [Math]::Max(1, $bx - $left)
+    $bannerH = Get-BannerRowHeight $textW
+    $toastH = Get-NoteRowHeight $cardFeed.Width
     $y = $pnlControl.Bottom
     $pnlBanner.Bounds = [System.Drawing.Rectangle]::new($cardFeed.Left, $y, $cardFeed.Width, $bannerH)
     if ($script:feedBannerOn) { $y += $bannerH + $stackGap }
@@ -8007,8 +8129,6 @@ function Update-FeedLayout {
     $bottom = $txtLiveFeed.Bottom   # the anchors moved it with the canvas and the card
     $txtLiveFeed.Bounds = [System.Drawing.Rectangle]::new($txtLiveFeed.Left, $top, $txtLiveFeed.Width, [Math]::Max(1, $bottom - $top))
     Update-ViewportExtent   # a grown Live canvas stays reachable
-    $pad = [int][Math]::Round(8 * $s)
-    $bh = [int][Math]::Round(28 * $s)
     $by = [int][Math]::Floor(($bannerH - $bh) / 2)
     $x = $pnlBanner.ClientSize.Width - $pad
     $btnBannerClose.Bounds = [System.Drawing.Rectangle]::new($x - $bh, $by, $bh, $bh)
@@ -8016,11 +8136,10 @@ function Update-FeedLayout {
     foreach ($b in @($btnBannerAction, $btnBannerAlt)) {
         $b.Visible = [bool]$b.Text
         if (-not $b.Text) { continue }
-        $w = [Math]::Max([int][Math]::Round(72 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width + [int][Math]::Round(24 * $s))
+        $w = $btnW[$b]
         $b.Bounds = [System.Drawing.Rectangle]::new($x - $w, $by, $w, $bh)
         $x = $b.Left - $pad
     }
-    $left = [int][Math]::Round(12 * $s)
     $lblBanner.Bounds = [System.Drawing.Rectangle]::new($left, 0, [Math]::Max(1, $x - $left), $bannerH)
     Update-NewLinesPlace
 }
@@ -8052,14 +8171,14 @@ $pnlLive.Controls.Add($pnlActions)
 
 $copyMin = 5
 try { if ($script:Settings['CopyMinutes'] -is [int]) { $copyMin = [int]$script:Settings['CopyMinutes'] } } catch { }
-$copyBtnText = if ($copyMin -le 0) { 'Copy for AI (whole meeting)' } else { 'Copy for AI ({0} min)' -f $copyMin }
+$copyBtnText = if ($copyMin -le 0) { 'Copy for AI (Whole Meeting)' } else { 'Copy for AI ({0} min)' -f $copyMin }
 $btnCopyAi = New-AppButton -Text $copyBtnText -X 0 -Y 10 -W 240 -H 46 -Kind 'Primary' -Radius 10
 $btnCopyAi.SplitArrow = $true
 $pnlActions.Controls.Add($btnCopyAi)
 
 # Spec 5.6 A: a split button. Its face shows the remembered choice ('Copy audio (5 min)'); that
 # text comes from Get-CopyAudioButtonText after STATE, so the shell starts with 'Copy audio'.
-$btnCopyAudio = New-AppButton -Text 'Copy audio' -X 248 -Y 10 -W 240 -H 46 -Kind 'Subtle' -Radius 10
+$btnCopyAudio = New-AppButton -Text 'Copy Audio' -X 248 -Y 10 -W 240 -H 46 -Kind 'Subtle' -Radius 10
 $btnCopyAudio.SplitArrow = $true
 $pnlActions.Controls.Add($btnCopyAudio)
 $mnuCopyAudio = New-CopyAudioMenu
@@ -8071,7 +8190,7 @@ $btnSnapshot.Enabled = $false
 $pnlActions.Controls.Add($btnSnapshot)
 
 $mnuCopyAi = New-Object System.Windows.Forms.ContextMenuStrip
-foreach ($opt in @(@('Whole meeting', 0), @('Last 5 min', 5), @('Last 15 min', 15))) {
+foreach ($opt in @(@('Whole Meeting', 0), @('Last 5 min', 5), @('Last 15 min', 15))) {
     $mi = New-Object System.Windows.Forms.ToolStripMenuItem($opt[0])
     $mi.Tag = [int]$opt[1]
     [void]$mnuCopyAi.Items.Add($mi)
@@ -8180,7 +8299,7 @@ function Get-ActionBarWidths {
     $w.CopyAi = [int][Math]::Max([Math]::Round(220 * $s), (Get-AppButtonContentWidth $btnCopyAi) + $zone + [Math]::Round(16 * $s))
     # Sized for the longest face, so a quick-menu pick never needs a relayout.
     $face = 0
-    foreach ($t in @([string]$btnCopyAudio.Text, 'Copy audio (whole meeting)', 'Copy audio (30 min)')) { $face = [Math]::Max($face, (Get-AppButtonContentWidth $btnCopyAudio $t)) }
+    foreach ($t in @([string]$btnCopyAudio.Text, 'Copy Audio (Whole Meeting)', 'Copy Audio (30 min)')) { $face = [Math]::Max($face, (Get-AppButtonContentWidth $btnCopyAudio $t)) }
     $w.CopyAudio = [int][Math]::Max([Math]::Round(220 * $s), $face + $zone + [Math]::Round(16 * $s))
     $w.Snapshot = [int][Math]::Max([Math]::Round(130 * $s), (Get-AppButtonContentWidth $btnSnapshot) + [Math]::Round(32 * $s))
     $w.Gap = [int][Math]::Round(8 * $s)
@@ -8250,7 +8369,7 @@ $cardFileSrc = New-Card -X 0 -Y 0 -W $CardW -H 190 -Title 'Source'
 $cardFileSrc.Anchor = 'Top,Left,Right'
 $pnlFile.Controls.Add($cardFileSrc)
 
-$cardFileSrc.Controls.Add((New-FieldLabel 'Audio or video file  -  you can also drag a file onto this window' 20 58))
+$cardFileSrc.Controls.Add((New-FieldLabel 'Audio or Video File  -  You Can Also Drag a File onto This Window' 20 58))
 $txtInput = New-AppText -X 20 -Y 76 -W ($CardW - 195)
 $txtInput.Anchor = 'Top,Left,Right'
 $cardFileSrc.Controls.Add($txtInput)
@@ -8258,7 +8377,7 @@ $btnInput = New-AppButton -Text 'Browse' -X ($CardW - 165) -Y 75 -W 140 -H 28 -K
 $btnInput.Anchor = 'Top,Right'
 $cardFileSrc.Controls.Add($btnInput)
 
-$cardFileSrc.Controls.Add((New-FieldLabel 'Destination folder' 20 118))
+$cardFileSrc.Controls.Add((New-FieldLabel 'Destination Folder' 20 118))
 $txtOutput = New-AppText -X 20 -Y 136 -W ($CardW - 195)
 $txtOutput.Anchor = 'Top,Left,Right'
 $cardFileSrc.Controls.Add($txtOutput)
@@ -8281,7 +8400,7 @@ $cmbFileLang = New-AppCombo -X (20 + $half + 12) -Y 76 -W $half
 $cmbFileLang.SelectedIndex = 0
 $cardFileAi.Controls.Add($cmbFileLang)
 
-$cardFileAi.Controls.Add((New-FieldLabel 'Vocabulary - names, jargon, acronyms (comma separated)' 20 112))
+$cardFileAi.Controls.Add((New-FieldLabel 'Vocabulary - Names, Jargon, Acronyms (Comma Separated)' 20 112))
 $txtContext = New-AppText -X 20 -Y 130 -W ($CardW - 45) -Value ([string]$script:Settings.FileVocabulary)
 $txtContext.Anchor = 'Top,Left,Right'
 $cardFileAi.Controls.Add($txtContext)
@@ -8376,7 +8495,7 @@ function New-SettingsSection {
 
 # ------------------------------------------------------------------ Audio --
 $secAudio = New-SettingsSection -Title 'Audio' -H 286
-$chkSys = New-AppCheck -Text 'Speakers (system audio)' -X 20 -Y 58 -Checked ([bool]$script:Settings.UseSystem)
+$chkSys = New-AppCheck -Text 'Speakers (System Audio)' -X 20 -Y 58 -Checked ([bool]$script:Settings.UseSystem)
 $secAudio.Controls.Add($chkSys)
 $cmbOutputDev = New-AppCombo -X 20 -Y 84 -W ($SettingsSecW - 143)
 $cmbOutputDev.Anchor = 'Top,Left,Right'
@@ -8387,7 +8506,7 @@ $secAudio.Controls.Add($btnRefreshDev)
 $vuSys = New-VuMeter -X 20 -Y 120 -W ($SettingsSecW - 45)
 $vuSys.Anchor = 'Top,Left,Right'
 $secAudio.Controls.Add($vuSys)
-$chkMic = New-AppCheck -Text 'Mic (your voice)' -X 20 -Y 160 -Checked ([bool]$script:Settings.UseMic)
+$chkMic = New-AppCheck -Text 'Mic (Your Voice)' -X 20 -Y 160 -Checked ([bool]$script:Settings.UseMic)
 $secAudio.Controls.Add($chkMic)
 Update-SourceSummary
 $cmbInputDev = New-AppCombo -X 20 -Y 186 -W ($SettingsSecW - 45)
@@ -8400,7 +8519,7 @@ $lblSrcHint = New-Object System.Windows.Forms.Label
 $lblSrcHint.Location = [System.Drawing.Point]::new(20, 254)
 $lblSrcHint.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 16)
 $lblSrcHint.Anchor = 'Top,Left,Right'
-$lblSrcHint.AutoEllipsis = $true
+$lblSrcHint.UseMnemonic = $false   # one line; an error too long for it is cut at a word (Set-FitText) with the whole text as tooltip
 $lblSrcHint.Font = $FontBrandSub
 $lblSrcHint.ForeColor = $Theme.InkMuted
 $lblSrcHint.BackColor = $Theme.Surface
@@ -8410,11 +8529,11 @@ $secAudio.Controls.Add($lblSrcHint)
 # Read-only while recording (spec 5.2): Set-EngineSectionLocked. Spec 5.3: Local / Cloud, the
 # Soniox key (masked, saved with DPAPI), its test and its removal. The choice starts at Local at
 # every start and is never saved; the status text is set after STATE (Update-CloudKeyStatus).
-$secEngine = New-SettingsSection -Title 'Live engine' -H 420
+$secEngine = New-SettingsSection -Title 'Live Engine' -H 420
 $rdoEngineLocal = New-Object System.Windows.Forms.RadioButton
-$rdoEngineLocal.Text = 'Local (free, on this PC)'
+$rdoEngineLocal.Text = 'Local (Free, on This PC)'
 $rdoEngineCloud = New-Object System.Windows.Forms.RadioButton
-$rdoEngineCloud.Text = 'Cloud ' + [char]0x2013 + ' Soniox (paid, faster)'
+$rdoEngineCloud.Text = 'Cloud ' + [char]0x2013 + ' Soniox (Paid, Faster)'
 $engineRadioY = 56
 foreach ($engineRadio in @($rdoEngineLocal, $rdoEngineCloud)) {
     $engineRadio.Location = [System.Drawing.Point]::new(20, $engineRadioY)
@@ -8427,7 +8546,7 @@ foreach ($engineRadio in @($rdoEngineLocal, $rdoEngineCloud)) {
     $engineRadioY += 28
 }
 $rdoEngineLocal.Checked = $true
-$secEngine.Controls.Add((New-FieldLabel 'Soniox API key' 20 116))
+$secEngine.Controls.Add((New-FieldLabel 'Soniox API Key' 20 116))
 $txtCloudKey = New-AppText -X 20 -Y 138 -W ($SettingsSecW - 133)
 Initialize-CloudKeyBox $txtCloudKey
 $txtCloudKey.Anchor = 'Top,Left,Right'
@@ -8437,13 +8556,13 @@ $btnCloudKeyShow.Anchor = 'Top,Right'
 $secEngine.Controls.Add($btnCloudKeyShow)
 $btnCloudKeyTest = New-AppButton -Text 'Test' -X 20 -Y 176 -W 90 -H 28 -Kind 'Subtle'
 $secEngine.Controls.Add($btnCloudKeyTest)
-$btnCloudKeyDelete = New-AppButton -Text 'Delete key' -X 118 -Y 176 -W 120 -H 28 -Kind 'Subtle'
+$btnCloudKeyDelete = New-AppButton -Text 'Delete Key' -X 118 -Y 176 -W 120 -H 28 -Kind 'Subtle'
 $secEngine.Controls.Add($btnCloudKeyDelete)
 # The terms open in the browser (spec 5.3); the app never fetches them.
 # Soniox's terms (spec 5.3): the Settings link and the first-enable Cloud notice's link open it.
 $script:SonioxTermsUrl = 'https://soniox.com/policies/terms-of-service'
 $lnkCloudTerms = New-Object System.Windows.Forms.LinkLabel
-$lnkCloudTerms.Text = 'Soniox terms'
+$lnkCloudTerms.Text = 'Soniox Terms'
 $lnkCloudTerms.AutoSize = $true
 $lnkCloudTerms.Location = [System.Drawing.Point]::new(20, 212)
 $lnkCloudTerms.Font = $FontUI
@@ -8458,11 +8577,11 @@ $lblCloudKeyStatus.Font = $FontBrandSub
 $lblCloudKeyStatus.ForeColor = $Theme.InkMuted
 $lblCloudKeyStatus.BackColor = $Theme.Surface
 $secEngine.Controls.Add($lblCloudKeyStatus)
-$secEngine.Controls.Add((New-FieldLabel 'Realtime model' 20 274))
+$secEngine.Controls.Add((New-FieldLabel 'Realtime Model' 20 274))
 $cmbLiveModel = New-AppCombo -X 20 -Y 296 -W ($SettingsSecW - 45)
 $cmbLiveModel.Anchor = 'Top,Left,Right'
 $secEngine.Controls.Add($cmbLiveModel)
-$secEngine.Controls.Add((New-FieldLabel 'Live threads' 20 332))
+$secEngine.Controls.Add((New-FieldLabel 'Live Threads' 20 332))
 # Settings.LiveThreads: 0 = Automatic (item 0), 4-12 = items 1-9 (Set-LiveThreadsSetting).
 $cmbLiveThreads = New-AppCombo -X 20 -Y 354 -W 140
 [void]$cmbLiveThreads.Items.AddRange(@('Automatic', '4', '5', '6', '7', '8', '9', '10', '11', '12'))
@@ -8471,11 +8590,10 @@ try { if ($script:Settings['LiveThreads'] -is [int]) { $liveThreadsSaved = [int]
 $cmbLiveThreads.SelectedIndex = if ($liveThreadsSaved -ge 4 -and $liveThreadsSaved -le 12) { $liveThreadsSaved - 3 } else { 0 }
 $secEngine.Controls.Add($cmbLiveThreads)
 $lblEngineLocked = New-Object System.Windows.Forms.Label
-$lblEngineLocked.Text = 'Can be changed after recording'
+$lblEngineLocked.Text = 'Can Be Changed After Recording'
 $lblEngineLocked.Location = [System.Drawing.Point]::new(20, 388)
 $lblEngineLocked.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 20)
 $lblEngineLocked.Anchor = 'Top,Left,Right'
-$lblEngineLocked.AutoEllipsis = $true
 $lblEngineLocked.TextAlign = 'MiddleLeft'
 $lblEngineLocked.Font = $FontUISemi
 $lblEngineLocked.ForeColor = C 146 64 14
@@ -8484,23 +8602,23 @@ $lblEngineLocked.Visible = $false
 $secEngine.Controls.Add($lblEngineLocked)
 
 # ------------------------------------------------------- Final transcript --
-$secFinal = New-SettingsSection -Title 'Final transcript' -H 122
-$secFinal.Controls.Add((New-FieldLabel 'Final pass model' 20 58))
+$secFinal = New-SettingsSection -Title 'Final Transcript' -H 122
+$secFinal.Controls.Add((New-FieldLabel 'Final Pass Model' 20 58))
 $cmbFinalModel = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
 $cmbFinalModel.Anchor = 'Top,Left,Right'
 $secFinal.Controls.Add($cmbFinalModel)
 
 # ------------------------------------------------ Language and vocabulary --
-$secLang = New-SettingsSection -Title 'Language and vocabulary' -H 180
-$secLang.Controls.Add((New-FieldLabel 'Default language' 20 58))
+$secLang = New-SettingsSection -Title 'Language and Vocabulary' -H 180
+$secLang.Controls.Add((New-FieldLabel 'Default Language' 20 58))
 # The v1 eight choices; Sync-LanguageCombos keeps it and the quick selector ($cmbLang) on one code.
 $cmbDefaultLang = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
 $cmbDefaultLang.Anchor = 'Top,Left,Right'
 $script:DefaultLangCodes = @('auto', 'taglish', 'tl', 'en', 'es', 'ja', 'zh', 'ko')   # same order as the items
-[void]$cmbDefaultLang.Items.AddRange(@('Auto detect (lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))
+[void]$cmbDefaultLang.Items.AddRange(@('Auto Detect (Lock)', 'Taglish (Tagalog + English)', 'Filipino / Tagalog', 'English', 'Spanish', 'Japanese', 'Chinese', 'Korean'))
 $cmbDefaultLang.SelectedIndex = 1
 $secLang.Controls.Add($cmbDefaultLang)
-$secLang.Controls.Add((New-FieldLabel 'Vocabulary (comma separated)' 20 116))
+$secLang.Controls.Add((New-FieldLabel 'Vocabulary (Comma Separated)' 20 116))
 $txtLiveKeywords = New-AppText -X 20 -Y 138 -W ($SettingsSecW - 45) -Value ([string]$script:Settings.Vocabulary)
 $txtLiveKeywords.Anchor = 'Top,Left,Right'
 $secLang.Controls.Add($txtLiveKeywords)
@@ -8512,10 +8630,10 @@ $chkSnap = New-AppCheck -Text 'Snapshots' -X 20 -Y 58 -Checked ($script:Settings
 $secCapture.Controls.Add($chkSnap)
 $cmbSnapTarget = New-AppCombo -X 20 -Y 84 -W ($SettingsSecW - 45)
 $cmbSnapTarget.Anchor = 'Top,Left,Right'
-[void]$cmbSnapTarget.Items.Add('Main monitor')
+[void]$cmbSnapTarget.Items.Add('Main Monitor')
 $cmbSnapTarget.SelectedIndex = 0
 $secCapture.Controls.Add($cmbSnapTarget)
-$chkScreenRec = New-AppCheck -Text 'Also record the screen (.mp4)' -X 20 -Y 120 -Checked ($script:Settings['RecordScreen'] -eq $true)
+$chkScreenRec = New-AppCheck -Text 'Also Record the Screen (.mp4)' -X 20 -Y 120 -Checked ($script:Settings['RecordScreen'] -eq $true)
 $secCapture.Controls.Add($chkScreenRec)
 # The control bar's capture icons follow these two checkboxes.
 $chkSnap.Add_CheckedChanged({ Update-CaptureIcons })
@@ -8524,7 +8642,7 @@ Update-CaptureIcons
 
 # ----------------------------------------------------------------- Saving --
 $secSaving = New-SettingsSection -Title 'Saving' -H 122
-$secSaving.Controls.Add((New-FieldLabel 'Save recordings to' 20 58))
+$secSaving.Controls.Add((New-FieldLabel 'Save Recordings To' 20 58))
 $txtLiveDest = New-AppText -X 20 -Y 80 -W ($SettingsSecW - 163) -Value ([string]$script:Settings.SaveFolder)
 $txtLiveDest.Anchor = 'Top,Left,Right'
 $secSaving.Controls.Add($txtLiveDest)
@@ -8541,7 +8659,6 @@ $lblEngine = New-Object System.Windows.Forms.Label
 $lblEngine.Location = [System.Drawing.Point]::new(20, 100)
 $lblEngine.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 20)
 $lblEngine.Anchor = 'Top,Left,Right'
-$lblEngine.AutoEllipsis = $true
 $lblEngine.TextAlign = 'MiddleLeft'
 $lblEngine.Font = $FontBrandSub
 $lblEngine.ForeColor = $Theme.InkMuted
@@ -9067,6 +9184,16 @@ function Get-LiveLanguageLabel {
     return "$name ($Mode)"
 }
 
+# The live language as the stream caption shows it (Ruling 28: Title Case). The store keeps the
+# engine's own label ('auto-detecting', 'Taglish (tl) . auto') for status.json, MCP and Copy for AI.
+function Get-LanguageCaption {
+    param([string]$Label)
+    $t = [string]$Label
+    if ($t -ceq 'auto-detecting') { return 'Auto-Detecting' }
+    if ($t.EndsWith(' auto')) { return $t.Substring(0, $t.Length - 4) + 'Auto' }
+    return $t
+}
+
 # $cmbLang changed: push it to the live engine (server mode), or to the chunk path (fallback).
 function Update-LiveLanguage {
     $mode = Get-LiveLanguageMode -Model $script:liveModel -Language (Get-LangCode $cmbLang)
@@ -9111,8 +9238,8 @@ function Get-LiveModelLabel {
     param($Model)
     if ($null -eq $Model) { return '' }
     $text = [string]$Model.Display
-    if ($Model.File -eq 'ggml-small.bin') { return $text + ' (recommended for live)' }
-    if ([int]$Model.Rank -ge 3) { return $text + ' (slow for live on this PC)' }
+    if ($Model.File -eq 'ggml-small.bin') { return $text + ' (Recommended for Live)' }
+    if ([int]$Model.Rank -ge 3) { return $text + ' (Slow for Live on This PC)' }
     return $text
 }
 
@@ -9141,7 +9268,7 @@ function Invoke-SmallSuggestion {
     if ($null -eq $small) { return }
     $final = Get-ModelPrettyName (Get-SelectedModel $cmbFinalModel)
     if (-not $final) { $final = Get-ModelPrettyName $live }
-    $text = '{0} is slow for live on this PC. Use Small for live? ({1} still makes the final transcript)' -f (Get-ModelPrettyName $live), $final
+    $text = '{0} is slow for live on this PC. Use Small for live? ({1} still makes the final transcript.)' -f (Get-ModelPrettyName $live), $final
     $answer = Show-AppPrompt -Id 'small-suggest' -Text $text -Buttons @('Yes', 'No')
     if ($answer -eq 'Yes') {
         $catalog = @($script:ModelCatalog); $catIndex = -1
@@ -9299,8 +9426,8 @@ function Get-LagPillText {
 # The lag pill's tooltip, which names the engine its caption leaves out.
 function Get-LagPillTip {
     param([ValidateSet('local', 'cloud')][string]$Engine)
-    if ($Engine -eq 'cloud') { return 'Cloud (Soniox): transcript lag and running cost estimate' }
-    return 'Live transcript lag'
+    if ($Engine -eq 'cloud') { return 'Cloud (Soniox): Transcript Lag and Running Cost Estimate' }
+    return 'Live Transcript Lag'
 }
 
 function Set-LagPillTip {
@@ -9323,13 +9450,13 @@ function Get-LagBannerText {
     $head = "Live is falling behind ($x s). "
     if ($ModelRank -gt 2) {
         $text = $head + 'The model is too heavy for this PC.'
-        if ($SmallInstalled) { return @{ Text = $text; Action = 'small'; ButtonText = 'Switch to Small now' } }
+        if ($SmallInstalled) { return @{ Text = $text; Action = 'small'; ButtonText = 'Switch to Small Now' } }
         return @{ Text = $text + ' Download Small in Models after the recording.'; Action = ''; ButtonText = '' }
     }
     if ($CloudKeyPresent) {
         return @{ Text = $head + 'You can use Cloud (paid) for the next recording.'; Action = 'settings'; ButtonText = 'Open Settings' }
     }
-    return @{ Text = $head + 'Close other heavy apps, or lower Live threads.'; Action = ''; ButtonText = '' }
+    return @{ Text = $head + 'Close other heavy apps, or lower Live Threads.'; Action = ''; ButtonText = '' }
 }
 
 function Update-LagPill {
@@ -9601,7 +9728,7 @@ function Set-LiveEngineReady {
         foreach ($n in @($script:livePendingNotes)) { if ($null -ne $n) { try { $t.NoteMetric([string]$n) } catch { } } }
         $script:livePendingNotes = @()
     }
-    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING') { Set-Pill $pillLive 'RECORDING' 'rec' }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'Loading') { Set-Pill $pillLive 'Recording' 'rec' }
 }
 
 # Spec 5.10: the per-chunk whisper-cli path in $liveTimer takes over.
@@ -9624,9 +9751,9 @@ function Switch-LiveFallback {
     $script:liveEngine = 'fallback'
     $script:liveEngineState = 'fallback'
     if ($null -ne $script:liveStore) { try { $script:liveStore.Info.Engine = 'fallback' } catch { } }
-    if ($null -ne $lblStreamInfo) { $lblStreamInfo.Text = 'Live engine: basic (slower)'; $lblStreamInfo.ForeColor = $Theme.InkMuted }
-    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING') { Set-Pill $pillLive 'RECORDING' 'rec' }
-    if ($Reason) { Add-Line $txtLiveFeed ('[warning] Live engine: basic (slower). ' + $Reason) }
+    if ($null -ne $lblStreamInfo) { Set-FitText $lblStreamInfo 'Live Engine: Basic (Slower)' $tipControlBar; $lblStreamInfo.ForeColor = $Theme.InkMuted }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'Loading') { Set-Pill $pillLive 'Recording' 'rec' }
+    if ($Reason) { Add-Line $txtLiveFeed ('[Warning] Live Engine: Basic (Slower). ' + $Reason) }
 }
 
 # Spec 5.3 connection loss: the Cloud engine has given up (3 failed reconnects, 20 s without a
@@ -9663,14 +9790,14 @@ function Switch-CloudToLocal {
         try { $script:liveStore.Info.Engine = 'server' } catch { }
         if ($null -ne $script:liveModel) { try { $script:liveStore.Info.Model = Get-LiveModelName $script:liveModel } catch { } }
     }
-    $tail = ' ' + [char]0x2014 + ' switched to Local'
+    $tail = ' This recording now uses Local.'
     $text = switch ($auth) {
         401 { [AudioEngine.CloudTranscriber]::ProbeBadKeyText + $tail }
         402 { [AudioEngine.CloudTranscriber]::ProbeNoBalanceText + $tail }
-        default { 'Cloud: connection lost' + $tail }
+        default { 'The Cloud connection was lost.' + $tail }
     }
     Show-Banner -Mode 'notice' -Text $text
-    Add-Line $txtLiveFeed ('[warning] ' + $text)
+    Add-Line $txtLiveFeed ('[Warning] ' + $text)
     $exe = Join-Path $WhisperDir 'whisper-server.exe'
     $vad = Join-Path $WhisperDir $script:LiveVadFile
     if ($null -eq $script:liveModel -or -not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $vad)) {
@@ -9678,7 +9805,7 @@ function Switch-CloudToLocal {
         return
     }
     Start-LiveServerAttempt
-    if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING' 'busy' }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'Recording') { Set-Pill $pillLive 'Loading' 'busy' }
     if ($null -ne $liveEngineTimer) { $liveEngineTimer.Start() }
 }
 
@@ -9709,7 +9836,7 @@ function Start-LiveEngine {
         try { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) } catch { $key = $null }
         if ([string]::IsNullOrEmpty($key)) {
             $key = $null; $Engine = 'local'
-            Add-Line $txtLiveFeed '[warning] Cloud: no Soniox key could be loaded; this recording uses the local engine.'
+            Add-Line $txtLiveFeed '[Warning] Cloud: no Soniox key could be loaded; this recording uses the local engine.'
         }
     }
     $cloud = ($Engine -eq 'cloud')
@@ -9729,7 +9856,7 @@ function Start-LiveEngine {
         $script:liveStore = New-Object AudioEngine.LiveStore($SessionDir, $info, [string]$script:LivePointerPath)
     } catch {
         $script:liveStore = $null
-        Add-Line $txtLiveFeed ('[warning] Live transcript files could not be created in ' + $SessionDir + ': ' + $_.Exception.Message)
+        Add-Line $txtLiveFeed ('[Warning] Live transcript files could not be created in ' + $SessionDir + ': ' + $_.Exception.Message)
     }
     if ($null -eq $script:liveStore) { $key = $null; Switch-LiveFallback ''; return $false }
     if ($cloud) {
@@ -9807,10 +9934,10 @@ function Step-LiveEngine {
             $script:liveServerRestarts++
             # Requests wait at the gate (instead of failing) until the new server is ready.
             if ($null -ne $script:liveGate) { $script:liveGate.SetInner($null) }
-            Add-Line $txtLiveFeed ('[warning] The live engine stopped; restarting it.' + (Get-LiveServerLogTail))
+            Add-Line $txtLiveFeed ('[Warning] The live engine stopped; restarting it.' + (Get-LiveServerLogTail))
             $script:liveServerAttemptsLeft = 1
             Start-LiveServerAttempt
-            if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING' 'busy' }
+            if ($null -ne $pillLive -and $pillLive.Caption -eq 'Recording') { Set-Pill $pillLive 'Loading' 'busy' }
             return
         }
         Switch-LiveFallback ('whisper-server stopped twice.' + (Get-LiveServerLogTail))
@@ -9840,7 +9967,7 @@ function Switch-LiveModelNow {
     $script:liveServerAttemptsLeft = 2
     Start-LiveServerAttempt
     if ($null -ne $script:liveStore) { try { $script:liveStore.Info.Model = Get-LiveModelName $small } catch { } }
-    Set-Pill $pillLive 'LOADING' 'busy'
+    Set-Pill $pillLive 'Loading' 'busy'
     if ($null -ne $cmbLiveModel) {
         $pos = if ($cmbLiveModel.Tag -is [int[]]) { [Array]::IndexOf($cmbLiveModel.Tag, $catIndex) } else { $catIndex }
         if ($pos -ge 0 -and $pos -lt $cmbLiveModel.Items.Count) { $cmbLiveModel.SelectedIndex = $pos }
@@ -9915,13 +10042,13 @@ function Add-LiveChunkLine {
 # ---- Copy for AI / Copy audio / toast ---------------------------------------
 function Get-CopyRangeLabel {
     param([int]$Minutes)
-    if ($Minutes -le 0) { return 'whole meeting' }
-    return 'last {0} min' -f $Minutes
+    if ($Minutes -le 0) { return 'Whole Meeting' }
+    return 'Last {0} min' -f $Minutes
 }
 
 function Get-CopyButtonText {
     param([int]$Minutes)
-    $r = if ($Minutes -le 0) { 'whole meeting' } else { '{0} min' -f $Minutes }
+    $r = if ($Minutes -le 0) { 'Whole Meeting' } else { '{0} min' -f $Minutes }
     return 'Copy for AI (' + $r + ')'   # the arrow is drawn by the button itself
 }
 
@@ -9971,7 +10098,7 @@ function Test-ClipboardBusy {
 function Copy-ForAi {
     param([int]$Minutes = 5, $Now = $null)
     $store = $script:liveStore
-    if ($null -eq $store) { return 'No live transcript yet' }
+    if ($null -eq $store) { return 'No Live Transcript Yet' }
     $bitmap = $null
     try {
         $nowLocal = if ($null -ne $Now) { [DateTime]$Now } else { [DateTime]::Now }
@@ -10001,11 +10128,11 @@ function Copy-ForAi {
         }
         [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
         $msg = 'Copied: ' + (Get-CopyRangeLabel $Minutes)
-        if ($withImage) { $msg += ' + snapshot' }
+        if ($withImage) { $msg += ' + Snapshot' }
         return $msg
     } catch {
-        if (Test-ClipboardBusy $_) { return 'Clipboard busy, try again' }
-        return 'Could not copy: ' + $_.Exception.Message
+        if (Test-ClipboardBusy $_) { return 'Clipboard Busy, Try Again' }
+        return 'Could Not Copy: ' + $_.Exception.Message
     } finally { if ($null -ne $bitmap) { $bitmap.Dispose() } }
 }
 
@@ -10021,8 +10148,8 @@ function Get-CopyAudioMinutes {
 # Set-CopyAudioMinutes.
 function Get-CopyAudioButtonText {
     param([int]$Minutes)
-    if ($Minutes -le 0) { return 'Copy audio (whole meeting)' }
-    return 'Copy audio ({0} min)' -f $Minutes
+    if ($Minutes -le 0) { return 'Copy Audio (Whole Meeting)' }
+    return 'Copy Audio ({0} min)' -f $Minutes
 }
 
 # Spec 5.6 mechanics: writes [From, To) of the current session into its folder on a C# worker
@@ -10033,10 +10160,10 @@ function Get-CopyAudioButtonText {
 function Start-CopyAudio {
     param([long]$From, [long]$To, [ValidateSet('full', 'last', 'range', 'lines')][string]$Kind = 'full', [int]$Minutes = 0)
     $dir = [string]$script:liveSessionDir
-    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { return 'No live recording yet' }
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { return 'No Live Recording Yet' }
     $total = [long][AudioEngine.CoreAudio]::RecordedSamples
-    if ($total -le 0) { return 'No audio yet' }
-    if ($null -ne $script:copyAudioJob) { return ('Writing audio' + [char]0x2026) }   # one clip at a time
+    if ($total -le 0) { return 'No Audio Yet' }
+    if ($null -ne $script:copyAudioJob) { return 'Writing Audio' }   # one clip at a time
     $from = [Math]::Max([long]0, [Math]::Min([long]$From, $total))
     $to = [Math]::Max($from, [Math]::Min([long]$To, $total))
     $stamp = Get-Date -Format 'HHmmss'
@@ -10072,13 +10199,13 @@ function Step-CopyAudio {
     if (-not $job.Done) {
         if ($job.Total -gt 16000 * 60) {
             $pct = [int][Math]::Floor(100.0 * $job.Written / [Math]::Max([long]1, $job.Total))
-            Show-Toast (('Writing audio' + [char]0x2026 + ' {0}%') -f $pct)
+            Show-Toast ('Writing Audio {0}%' -f $pct)
         }
         return
     }
     if (-not $job.Ok) {
         Write-AppLog ('Copy audio failed: ' + [string]$job.Error)
-        Complete-CopyAudio 'Could not copy the audio'
+        Complete-CopyAudio 'Could Not Copy the Audio'
         return
     }
     $st.Tries++
@@ -10088,14 +10215,14 @@ function Step-CopyAudio {
         $data = New-Object System.Windows.Forms.DataObject
         $data.SetFileDropList($list)
         [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 1, 0)
-        Complete-CopyAudio ('Copied audio (' + [IO.Path]::GetFileName($job.Path) + ')')
+        Complete-CopyAudio ('Copied Audio (' + [IO.Path]::GetFileName($job.Path) + ')')
     } catch {
         $err = $_
         $busy = Test-ClipboardBusy $err
         if ($busy -and $st.Tries -lt 3) { return }   # try again on the next tick
         try { [IO.File]::Delete($job.Path) } catch { }   # no orphan wav (only our own file)
-        if ($busy) { Complete-CopyAudio 'Clipboard busy, try again' }
-        else { Complete-CopyAudio ('Could not copy the audio: ' + $err.Exception.Message) }
+        if ($busy) { Complete-CopyAudio 'Clipboard Busy, Try Again' }
+        else { Complete-CopyAudio ('Could Not Copy the Audio: ' + $err.Exception.Message) }
     }
 }
 
@@ -10110,7 +10237,7 @@ function Wait-CopyAudio {
         Start-Sleep -Milliseconds 10
         if ($sw.ElapsedMilliseconds -ge $next) { Step-CopyAudio; $next = $sw.ElapsedMilliseconds + 100 }
     }
-    if ($null -ne $script:copyAudioJob) { if ($null -ne $copyAudioTimer) { $copyAudioTimer.Start() }; return ('Writing audio' + [char]0x2026) }
+    if ($null -ne $script:copyAudioJob) { if ($null -ne $copyAudioTimer) { $copyAudioTimer.Start() }; return 'Writing Audio' }
     return [string]$script:copyAudioLast.Message
 }
 
@@ -10144,7 +10271,7 @@ function Invoke-CopyAudio {
 }
 
 # A quick-menu pick is remembered and copies at once, as Copy for AI's menu does.
-# -1 is "Choose a time range..." (spec 5.6 B): the range dialog, which leaves the remembered choice alone.
+# -1 is "Choose a Time Range" (spec 5.6 B): the range dialog, which leaves the remembered choice alone.
 function Invoke-CopyAudioMenuItem {
     param([int]$Tag)
     if ($Tag -lt 0) { Show-AudioRangeDialog; return }
@@ -10191,8 +10318,8 @@ function Get-FeedSelectionLines {
 
 function Get-FeedSelectionLabel {
     param([int]$Count)
-    if ($Count -eq 1) { return 'Copy audio of selection (1 line)' }
-    return 'Copy audio of selection ({0} lines)' -f $Count
+    if ($Count -eq 1) { return 'Copy Audio of Selection (1 Line)' }
+    return 'Copy Audio of Selection ({0} Lines)' -f $Count
 }
 
 # The selected lines as '[HH:mm:ss] text', joined with "`n": the Copy for AI line format, no header.
@@ -10215,7 +10342,7 @@ function Update-FeedSelection {
         $sel = @(Get-FeedSelectionLines)
         if ($sel.Count -eq 0 -or $null -eq $script:liveStore) { if ($pnlSelBar.Visible) { $pnlSelBar.Visible = $false }; return }
         $btnSelAudio.Text = Get-FeedSelectionLabel $sel.Count
-        $btnSelText.Text = 'Copy text'
+        $btnSelText.Text = 'Copy Text'
         $s = [Math]::Max(1.0, [double]$script:UiScale)
         $h = [int][Math]::Round(28 * $s)
         $wa = [System.Windows.Forms.TextRenderer]::MeasureText($btnSelAudio.Text, $btnSelAudio.Font).Width + [int][Math]::Round(24 * $s)
@@ -10249,9 +10376,9 @@ function Invoke-FeedCaretPick {
 function Update-FeedMenu {
     $n = 0
     try { if ($null -ne $script:liveStore) { $n = @(Get-FeedSelectionLines).Count } } catch { $n = 0 }
-    $mnuFeedAudio.Text = if ($n -gt 0) { Get-FeedSelectionLabel $n } else { 'Copy audio of selection' }
+    $mnuFeedAudio.Text = if ($n -gt 0) { Get-FeedSelectionLabel $n } else { 'Copy Audio of Selection' }
     $mnuFeedAudio.Enabled = $n -gt 0
-    $mnuFeedText.Text = 'Copy text'
+    $mnuFeedText.Text = 'Copy Text'
     $mnuFeedText.Enabled = $n -gt 0
 }
 
@@ -10259,16 +10386,16 @@ function Update-FeedMenu {
 # Returns the note text; never throws.
 function Copy-SelectedText {
     $sel = @(Get-FeedSelectionLines)
-    if ($sel.Count -eq 0 -or $null -eq $script:liveStore) { return 'No transcript lines selected' }
+    if ($sel.Count -eq 0 -or $null -eq $script:liveStore) { return 'No Transcript Lines Selected' }
     try {
         $data = New-Object System.Windows.Forms.DataObject
         $data.SetText((Get-FeedSelectionText $sel), [System.Windows.Forms.TextDataFormat]::UnicodeText)
         [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
-        if ($sel.Count -eq 1) { return 'Copied 1 line' }
-        return 'Copied {0} lines' -f $sel.Count
+        if ($sel.Count -eq 1) { return 'Copied 1 Line' }
+        return 'Copied {0} Lines' -f $sel.Count
     } catch {
-        if (Test-ClipboardBusy $_) { return 'Clipboard busy, try again' }
-        return 'Could not copy: ' + $_.Exception.Message
+        if (Test-ClipboardBusy $_) { return 'Clipboard Busy, Try Again' }
+        return 'Could Not Copy: ' + $_.Exception.Message
     }
 }
 
@@ -10281,12 +10408,12 @@ function Invoke-FeedCopyText {
 function Invoke-FeedCopyAudio {
     $sel = @(Get-FeedSelectionLines)
     $store = $script:liveStore
-    if ($sel.Count -eq 0 -or $null -eq $store) { Show-Toast 'No transcript lines selected'; return }
+    if ($sel.Count -eq 0 -or $null -eq $store) { Show-Toast 'No Transcript Lines Selected'; return }
     try {
         $total = [long][AudioEngine.CoreAudio]::RecordedSamples
         $r = [AudioEngine.ClipRange]::FromLines($store.Lines(), [int]$sel[0], [int]$sel[$sel.Count - 1], $total)
         Show-Toast (Start-CopyAudio -Kind lines -From $r[0] -To $r[1])
-    } catch { Show-Toast ('Could not copy the audio: ' + $_.Exception.Message) }
+    } catch { Show-Toast ('Could Not Copy the Audio: ' + $_.Exception.Message) }
 }
 
 # "New lines" click: show the end of the transcript and hide the button.
@@ -10345,8 +10472,8 @@ function Copy-AgentConnectText {
         [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 5, 100)
         return 'Copied'
     } catch {
-        if (Test-ClipboardBusy $_) { return 'Clipboard busy, try again' }
-        return 'Could not copy: ' + $_.Exception.Message
+        if (Test-ClipboardBusy $_) { return 'Clipboard Busy, Try Again' }
+        return 'Could Not Copy: ' + $_.Exception.Message
     }
 }
 
@@ -10357,7 +10484,7 @@ function New-ConnectAgentDialog {
     $dlg.SuspendLayout()
     $dlg.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
     $dlg.AutoScaleMode = 'Dpi'
-    $dlg.Text = 'Connect AI agent'
+    $dlg.Text = 'Connect AI Agent'
     $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
     $dlg.ClientSize = [System.Drawing.Size]::new(800, 332)
@@ -10370,8 +10497,8 @@ function New-ConnectAgentDialog {
     $lblStatus.Bounds = [System.Drawing.Rectangle]::new(14, 262, 600, 22)
     $lblStatus.Text = ''
     $rows = @(
-        @{ Label = 'Claude Code: run this once in a terminal'; Text = $t.Claude; Top = 56; Height = 26 },
-        @{ Label = 'Codex: add this to %USERPROFILE%\.codex\config.toml'; Text = $t.Codex; Top = 122; Height = 78 }
+        @{ Label = 'Claude Code: Run This Once in a Terminal'; Text = $t.Claude; Top = 56; Height = 26 },
+        @{ Label = 'Codex: Add This to %USERPROFILE%\.codex\config.toml'; Text = $t.Codex; Top = 122; Height = 78 }
     )
     foreach ($row in $rows) {
         $lbl = New-Object System.Windows.Forms.Label
@@ -10413,7 +10540,7 @@ function Show-ConnectAgentDialog {
 # ==============================================================================
 #  COPY AUDIO RANGE DIALOG
 # ==============================================================================
-# Spec 5.6 B ("Choose a time range..."): a timeline of the whole recording with two handles, the From and
+# Spec 5.6 B ("Choose a Time Range"): a timeline of the whole recording with two handles, the From and
 # To fields (HH:mm:ss wall clock, as the transcript shows it) kept in sync with the handles, the
 # duration, a preview of the first and last line inside the range, and [Whole meeting] / [Copy].
 # While recording, the end can be "now": the live end at the moment of copying. The dialog's state
@@ -10475,7 +10602,10 @@ function New-AudioRangeDialog {
     $dlg.SuspendLayout()
     $dlg.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
     $dlg.AutoScaleMode = 'Dpi'
-    $dlg.Text = 'Choose a time range'
+    $dlg.Text = 'Choose a Time Range'
+    # The line previews are cut at a word to fit (Ruling 28: no ellipsis); this holds the whole line.
+    $dlg | Add-Member -NotePropertyName RangeTip -NotePropertyValue (New-Object System.Windows.Forms.ToolTip) -Force
+    $dlg.Add_Disposed({ param($s, $e) try { $s.RangeTip.Dispose() } catch { } })
     $dlg.FormBorderStyle = 'Sizable'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
     $dlg.ClientSize = [System.Drawing.Size]::new(640, 300)
@@ -10509,7 +10639,7 @@ function New-AudioRangeDialog {
     $txtRangeTo.Bounds = [System.Drawing.Rectangle]::new(246, 86, 90, 24)
     $chkRangeNow = New-Object System.Windows.Forms.CheckBox
     $chkRangeNow.Name = 'chkRangeNow'
-    $chkRangeNow.Text = 'now'
+    $chkRangeNow.Text = 'Now'
     $chkRangeNow.Bounds = [System.Drawing.Rectangle]::new(346, 86, 90, 24)
     $chkRangeNow.Visible = $Recording
     $chkRangeNow.Checked = $Recording
@@ -10522,7 +10652,7 @@ function New-AudioRangeDialog {
     foreach ($p in @(@('lblRangeFirst', 124), @('lblRangeLast', 148))) {
         $l = New-Object System.Windows.Forms.Label
         $l.Name = $p[0]
-        $l.UseMnemonic = $false; $l.AutoEllipsis = $true
+        $l.UseMnemonic = $false
         $l.Bounds = [System.Drawing.Rectangle]::new(14, $p[1], 612, 22)
         $l.Anchor = 'Top, Left, Right'
         if ($Theme) { $l.ForeColor = $Theme.InkSoft }
@@ -10536,7 +10666,7 @@ function New-AudioRangeDialog {
 
     $btnRangeAll = New-Object System.Windows.Forms.Button
     $btnRangeAll.Name = 'btnRangeAll'
-    $btnRangeAll.Text = 'Whole meeting'
+    $btnRangeAll.Text = 'Whole Meeting'
     $btnRangeAll.Bounds = [System.Drawing.Rectangle]::new(14, 254, 150, 32)
     $btnRangeAll.Anchor = 'Bottom, Left'
     $btnRangeCopy = New-Object System.Windows.Forms.Button
@@ -10594,8 +10724,9 @@ function Update-RangeDialog {
             if ($j -gt $i) { $last = '[' + $lines[$j].WallClock.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + '] ' + [string]$lines[$j].Text }
         }
     }
-    $c['lblRangeFirst'].Text = $first
-    $c['lblRangeLast'].Text = $last
+    $tip = if ($null -ne $Dialog.PSObject.Properties['RangeTip']) { $Dialog.RangeTip } else { $null }
+    Set-FitText $c['lblRangeFirst'] $first $tip
+    Set-FitText $c['lblRangeLast'] $last $tip
     $c['rangeBar'].Invalidate()
 }
 
@@ -10743,21 +10874,21 @@ function Invoke-RangeBarPaint {
         $ty = $cy + [int]($hh / 2) + [int][Math]::Round(4 * $s)
         $flags = [System.Windows.Forms.TextFormatFlags]::NoPadding
         $startText = Get-RangeTimeText -StartLocal $st.StartLocal -Sample 0
-        $endText = if ($st.Now) { 'now' } else { Get-RangeTimeText -StartLocal $st.StartLocal -Sample $st.Total }
+        $endText = if ($st.Now) { 'Now' } else { Get-RangeTimeText -StartLocal $st.StartLocal -Sample $st.Total }
         [System.Windows.Forms.TextRenderer]::DrawText($g, $startText, $Bar.Font, [System.Drawing.Point]::new(0, $ty), $Theme.InkSoft, $flags)
         $endW = [System.Windows.Forms.TextRenderer]::MeasureText($g, $endText, $Bar.Font, [System.Drawing.Size]::Empty, $flags).Width
         [System.Windows.Forms.TextRenderer]::DrawText($g, $endText, $Bar.Font, [System.Drawing.Point]::new([Math]::Max(0, $w - $endW), $ty), $Theme.InkSoft, $flags)
     } catch { }
 }
 
-# "Choose a time range..." (spec 5.6 B), opened by the owner (so not a Show-AppPrompt): the range of the
+# "Choose a Time Range" (spec 5.6 B), opened by the owner (so not a Show-AppPrompt): the range of the
 # current session, while recording or after Stop until the next Record. "now" copies up to the
 # samples recorded at the moment of copying.
 function Show-AudioRangeDialog {
     $dir = [string]$script:liveSessionDir
-    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-Toast 'No live recording yet'; return }
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-Toast 'No Live Recording Yet'; return }
     $total = [long][AudioEngine.CoreAudio]::RecordedSamples
-    if ($total -le 0) { Show-Toast 'No audio yet'; return }
+    if ($total -le 0) { Show-Toast 'No Audio Yet'; return }
     $store = $script:liveStore
     $startLocal = if ($null -ne $store) { [DateTime]$store.Info.StartLocal } else { [AudioEngine.CoreAudio]::RecordingStartUtc.ToLocalTime() }
     $lines = if ($null -ne $store) { [object[]]$store.Lines() } else { [object[]]@() }
@@ -10808,7 +10939,7 @@ function Get-ScreenFfmpeg {
     return $script:FfmpegPath
 }
 
-function Get-ScreenNoEncoderText { return ('No working video encoder ' + [char]0x2014 + ' recording audio only') }
+function Get-ScreenNoEncoderText { return ('No Working Video Encoder ' + [char]0x2014 + ' Recording Audio Only') }
 
 # One argument line per encoder, in the Global Constraints order: 0.1 s of black to the null muxer.
 function New-ScreenEncoderProbe {
@@ -10910,7 +11041,7 @@ function Join-ScreenAndAudio {
 
 function New-ScreenJob {
     param($Target, [string]$Dest, [string]$Stamp, [string]$Wav, [DateTime]$AudioStartUtc)
-    $label = if ($Target.Short) { [string]$Target.Short } else { 'Main monitor' }
+    $label = if ($Target.Short) { [string]$Target.Short } else { 'Main Monitor' }
     return @{
         State = 'new'; Target = $Target; Label = $label; Wav = $Wav; AudioStartUtc = $AudioStartUtc
         Mkv = (Join-Path $Dest ('Recording_' + $Stamp + '_screen.mkv'))
@@ -11021,20 +11152,20 @@ function Start-ScreenCapture {
             $target = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = [string]$target.Exe; Title = [string]$target.Title; Hwnd = $Job.Hwnd; Key = [string]$target.Key; Label = [string]$target.Label; Short = [string]$target.Short }
         }
         $argLine = Get-ScreenRecordArgs -Target $target -Encoder $script:screenEncoder -OutPath $Job.Mkv
-        if ($script:screenArgsNote) { Add-Line $txtLiveFeed ('[warning] ' + $script:screenArgsNote) }
+        if ($script:screenArgsNote) { Add-Line $txtLiveFeed ('[Warning] ' + $script:screenArgsNote) }
         $r = New-Object AudioEngine.ProcRunner
         if (-not $r.StartWithInput((Get-ScreenFfmpeg), $argLine, [IO.Path]::GetDirectoryName($Job.Mkv))) { throw $r.Error }
     } catch {
         if ($null -ne $r) { $r.Dispose() }
         Remove-ScreenJob $Job
-        Show-Toast 'Could not record the screen'
-        Add-Line $txtLiveFeed ('[warning] Screen recording could not start: ' + $_.Exception.Message)
+        Show-Toast 'Could Not Record the Screen'
+        Add-Line $txtLiveFeed ('[Warning] Screen recording could not start: ' + $_.Exception.Message)
         return
     }
     $Job.Runner = $r
     $Job.LaunchUtc = [DateTime]::UtcNow
     $Job.State = 'recording'
-    Add-Line $txtLiveFeed ('Screen recording: {0}, 5 fps ({1})' -f $Job.Label, $script:screenEncoder)
+    Add-Line $txtLiveFeed ('Screen Recording: {0}, 5 fps ({1})' -f $Job.Label, $script:screenEncoder)
 }
 
 # Stop: send 'q' and return. The 5 s grace, the kill and the mux run on $screenTimer.
@@ -11065,17 +11196,17 @@ function Start-ScreenMux {
     param($Job)
     if (Test-ScreenMkvEmpty $Job.Mkv) {
         Remove-Item -LiteralPath $Job.Mkv -Force -ErrorAction SilentlyContinue
-        Add-Line $txtLiveFeed '[warning] The screen recording produced no video.'
+        Add-Line $txtLiveFeed '[Warning] The screen recording produced no video.'
         Remove-ScreenJob $Job; return
     }
     if (-not [IO.File]::Exists($Job.Wav)) {
-        Add-Line $txtLiveFeed ('[warning] No master audio to join. The screen recording is kept: ' + $Job.Mkv)
+        Add-Line $txtLiveFeed ('[Warning] No master audio to join. The screen recording is kept: ' + $Job.Mkv)
         Remove-ScreenJob $Job; return
     }
     $start = $Job.StartUtc
     if ($null -eq $start) {
         $start = $Job.LaunchUtc
-        Add-Line $txtLiveFeed '[warning] Screen start time not reported by ffmpeg; aligned to the launch time.'
+        Add-Line $txtLiveFeed '[Warning] Screen start time not reported by ffmpeg; aligned to the launch time.'
     }
     $Job.Offset = if ($Job.AudioStartUtc.Ticks -gt 0 -and $start.Ticks -gt 0) { ($start - $Job.AudioStartUtc).TotalSeconds } else { 0.0 }
     Remove-Item -LiteralPath $Job.Part -Force -ErrorAction SilentlyContinue
@@ -11083,7 +11214,7 @@ function Start-ScreenMux {
         $Job.Mux = Join-ScreenAndAudio -Video $Job.Mkv -Audio $Job.Wav -OffsetSeconds $Job.Offset -OutPath $Job.Part
         $Job.State = 'muxing'
     } catch {
-        Add-Line $txtLiveFeed ('[warning] Could not join screen and audio (' + $_.Exception.Message + '). The screen recording is kept: ' + $Job.Mkv)
+        Add-Line $txtLiveFeed ('[Warning] Could not join screen and audio (' + $_.Exception.Message + '). The screen recording is kept: ' + $Job.Mkv)
         Remove-ScreenJob $Job
     }
 }
@@ -11103,11 +11234,11 @@ function Complete-ScreenMux {
     }
     if ($ok) {
         Remove-Item -LiteralPath $Job.Mkv -Force -ErrorAction SilentlyContinue
-        Add-Line $txtLiveFeed ('Screen recording saved: ' + $Job.Mp4)
+        Add-Line $txtLiveFeed ('Screen Recording Saved: ' + $Job.Mp4)
     } else {
         Remove-Item -LiteralPath $Job.Part -Force -ErrorAction SilentlyContinue
         $tail = (@(($err -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' / ')
-        Add-Line $txtLiveFeed ('[warning] Could not join screen and audio (exit ' + $code + ': ' + $tail + '). The screen recording is kept: ' + $Job.Mkv)
+        Add-Line $txtLiveFeed ('[Warning] Could not join screen and audio (exit ' + $code + ': ' + $tail + '). The screen recording is kept: ' + $Job.Mkv)
     }
     Remove-ScreenJob $Job
 }
@@ -11130,7 +11261,7 @@ function Step-ScreenJobs {
             else {
                 Remove-ScreenJob $job
                 Show-Toast (Get-ScreenNoEncoderText)
-                Add-Line $txtLiveFeed '[warning] No video encoder worked (h264_qsv, h264_nvenc, h264_amf, h264_mf, libx264); recording audio only.'
+                Add-Line $txtLiveFeed '[Warning] No video encoder worked (h264_qsv, h264_nvenc, h264_amf, h264_mf, libx264); recording audio only.'
             }
         }
     }
@@ -11143,11 +11274,11 @@ function Step-ScreenJobs {
                 # the launch time when ffmpeg never printed its start.
                 if (-not (Test-ScreenMkvEmpty $job.Mkv)) {
                     $job.State = 'exited'
-                    Add-Line $txtLiveFeed ('[warning] Screen recording stopped early (ffmpeg exit {0}); what was recorded is kept.' -f $job.ExitCode)
+                    Add-Line $txtLiveFeed ('[Warning] Screen recording stopped early (ffmpeg exit {0}); what was recorded is kept.' -f $job.ExitCode)
                 } else {
                     Remove-Item -LiteralPath $job.Mkv -Force -ErrorAction SilentlyContinue
-                    Show-Toast 'Could not record the screen'
-                    Add-Line $txtLiveFeed ('[warning] Screen recording failed: ' + (Get-ScreenLogTail $job))
+                    Show-Toast 'Could Not Record the Screen'
+                    Add-Line $txtLiveFeed ('[Warning] Screen recording failed: ' + (Get-ScreenLogTail $job))
                     Remove-ScreenJob $job
                 }
             } else { Step-ScreenKeepalive $job 5 }
@@ -11157,8 +11288,8 @@ function Step-ScreenJobs {
             elseif (-not $job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 5) {
                 $job.Runner.Kill(); $job.Killed = $true
                 if ($job.Target.Kind -eq 'window') {
-                    Add-Line $txtLiveFeed ('[warning] The window did not respond ' + [char]0x2014 + ' the end of the screen recording may be missing')
-                } else { Add-Line $txtLiveFeed '[warning] Screen recorder did not stop within 5 s; it was ended.' }
+                    Add-Line $txtLiveFeed ('[Warning] The window did not respond ' + [char]0x2014 + ' the end of the screen recording may be missing.')
+                } else { Add-Line $txtLiveFeed '[Warning] Screen recorder did not stop within 5 s; it was ended.' }
             } elseif (-not $job.Killed) { Step-ScreenKeepalive $job 0.5 }
             elseif ($job.Killed -and $job.StopClock.Elapsed.TotalSeconds -ge 8) { Complete-ScreenCapture $job; $job.State = 'waitmux' }
         } elseif ($job.State -eq 'waitmux') {
@@ -11235,15 +11366,16 @@ function Update-SnapTargets {
     # monitor:<n> is the ordinal in primary-first order (0 = primary screen), not the AllScreens index.
     $screens = @([System.Windows.Forms.Screen]::AllScreens)
     $order = [ScreenTools.ScreenCapture]::PrimaryFirstOrder([bool[]]@($screens | ForEach-Object { [bool]$_.Primary }))
-    [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = [int]$order[0]; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main monitor'; Short = 'Main monitor' })
+    [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = [int]$order[0]; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:0'; Label = 'Main Monitor'; Short = 'Main Monitor' })
     for ($i = 1; $i -lt $order.Count; $i++) {
         [void]$entries.Add([pscustomobject]@{ Kind = 'monitor'; Index = [int]$order[$i]; Exe = ''; Title = ''; Hwnd = [IntPtr]::Zero; Key = 'monitor:' + $i; Label = ('Monitor {0}' -f ($i + 1)); Short = ('Monitor {0}' -f ($i + 1)) })
     }
     try {
         foreach ($w in [ScreenTools.ScreenCapture]::ListWindows()) {
             $title = [string]$w.Title
-            $shown = if ($title.Length -gt 70) { $title.Substring(0, 70) + [char]0x2026 } else { $title }
-            $short = if ($title.Length -gt 40) { $title.Substring(0, 40) + [char]0x2026 } else { $title }
+            # Ruling 28: a long title is cut at a word with no glyph; the selected one's whole title is the tooltip.
+            $shown = Get-WordCut $title 70
+            $short = Get-WordCut $title 40
             $e = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = [string]$w.ExeName; Title = $title; Hwnd = $w.Handle; Key = ''; Label = ($shown + ' ' + [char]0x2014 + ' ' + $w.ExeName); Short = $short }
             $e.Key = Get-SnapKey $e
             [void]$entries.Add($e)
@@ -11279,6 +11411,16 @@ function Update-SnapTargets {
         $cmbSnapTarget.EndUpdate()
         $cmbSnapTarget.DropDownWidth = [Math]::Max($cmbSnapTarget.Width, 520)
     } finally { $script:snapRebuilding = $false }
+    Update-SnapTargetTip
+}
+
+# The snapshot target box's tooltip: the selected window's whole title when its entry is cut.
+function Update-SnapTargetTip {
+    if ($null -eq $tipControlBar -or $null -eq $cmbSnapTarget) { return }
+    $e = Get-SnapEntry
+    $tip = ''
+    if ($null -ne $e -and $e.Kind -eq 'window' -and [string]$e.Short -cne [string]$e.Title) { $tip = [string]$e.Title + ' ' + [char]0x2014 + ' ' + [string]$e.Exe }
+    if ($tipControlBar.GetToolTip($cmbSnapTarget) -cne $tip) { $tipControlBar.SetToolTip($cmbSnapTarget, $tip) }
 }
 
 # $cmbSnapTarget.SelectedIndexChanged outside a rebuild: the user picked a target.
@@ -11288,6 +11430,7 @@ function Save-SnapPick {
     if ($null -eq $e) { return }
     $script:snapSavedKey = [string]$e.Key
     if ($null -ne $script:Settings) { $script:Settings.SnapshotTarget = $script:snapSavedKey }
+    Update-SnapTargetTip
 }
 
 # Record start: look for the saved window again before snapshots and screen recording
@@ -11301,7 +11444,7 @@ function Resolve-SnapTargetForRecording {
     if ($null -ne $e -and $e.Kind -eq 'window') { return $null }
     $rest = $key.Substring(7); $bar = $rest.IndexOf('|')
     $name = if ($bar -ge 0 -and $bar -lt $rest.Length - 1) { $rest.Substring($bar + 1) } elseif ($bar -ge 0) { $rest.Substring(0, $bar) } else { $rest }
-    return 'Cannot find ' + $name + ' ' + [char]0x2014 + ' capturing the main monitor for now'
+    return 'Cannot find ' + $name + '; capturing the main monitor for now.'
 }
 
 function Get-SnapEntry {
@@ -11312,7 +11455,7 @@ function Get-SnapEntry {
 
 function Get-SnapLabel {
     $e = Get-SnapEntry
-    if ($null -eq $e) { return 'Main monitor' }
+    if ($null -eq $e) { return 'Main Monitor' }
     return [string]$e.Short
 }
 
@@ -11371,7 +11514,7 @@ function Register-SnapFailure {
     $script:snapFails++
     if ($script:snapFails -ge 3 -and -not $script:snapToastShown) {
         $script:snapToastShown = $true
-        Show-Toast ('Could not capture ' + (Get-SnapLabel))
+        Show-Toast ('Could Not Capture ' + (Get-SnapLabel))
     }
 }
 function Register-SnapSuccess { $script:snapFails = 0; $script:snapToastShown = $false }
@@ -11432,7 +11575,7 @@ function Receive-SnapFallback {
             if (-not [ScreenTools.ScreenCapture]::IsMostlyBlack($bmp)) {
                 $path = Save-Snapshot -Bitmap $bmp -Force $job.Force
                 $ok = $true
-                if ($job.Clipboard -and $path) { Show-Toast $(if (Set-SnapshotClipboard $path) { 'Snapshot saved and copied' } else { 'Clipboard busy, try again' }) }
+                if ($job.Clipboard -and $path) { Show-Toast $(if (Set-SnapshotClipboard $path) { 'Snapshot Saved and Copied' } else { 'Clipboard Busy, Try Again' }) }
             }
         } catch { } finally { if ($null -ne $bmp) { $bmp.Dispose() } }
     }
@@ -11450,7 +11593,7 @@ function Invoke-SnapshotTick {
     param([switch]$Manual)
     if (-not $script:recordingSessionActive -or [string]::IsNullOrEmpty($script:liveSessionDir)) { return }
     if ($script:snapJob) {
-        if (Receive-SnapFallback) { if ($Manual) { Show-Toast 'One moment, still taking the snapshot' }; return }
+        if (Receive-SnapFallback) { if ($Manual) { Show-Toast 'One Moment, Still Taking the Snapshot' }; return }
     }
     $e = Get-SnapEntry
     if ($null -eq $e) { return }
@@ -11459,20 +11602,20 @@ function Invoke-SnapshotTick {
         if ($null -eq $bmp) {
             # Gone or minimized: skip quietly; one toast after three misses in a row.
             Register-SnapFailure
-            if ($Manual) { Show-Toast ('Could not capture ' + (Get-SnapLabel)) }
+            if ($Manual) { Show-Toast ('Could Not Capture ' + (Get-SnapLabel)) }
             return
         }
         if ($e.Kind -eq 'window' -and [ScreenTools.ScreenCapture]::IsMostlyBlack($bmp)) {
             if (-not $Manual -and [DateTime]::Now -lt $script:snapBackoffUntil) { return }   # backing off after repeated black results
             if (-not (Start-SnapFallback -Entry $e -Force ([bool]$Manual) -Clipboard ([bool]$Manual))) {
                 Register-SnapFailure
-                if ($Manual) { Show-Toast ('Could not capture ' + (Get-SnapLabel)) }
+                if ($Manual) { Show-Toast ('Could Not Capture ' + (Get-SnapLabel)) }
             }
             return
         }
         Register-SnapSuccess
         $path = Save-Snapshot -Bitmap $bmp -Force ([bool]$Manual)
-        if ($Manual -and $path) { Show-Toast $(if (Set-SnapshotClipboard $path) { 'Snapshot saved and copied' } else { 'Snapshot saved (clipboard busy)' }) }
+        if ($Manual -and $path) { Show-Toast $(if (Set-SnapshotClipboard $path) { 'Snapshot Saved and Copied' } else { 'Snapshot Saved (Clipboard Busy)' }) }
     } finally { if ($null -ne $bmp) { $bmp.Dispose() } }
 }
 
@@ -11575,19 +11718,20 @@ function Update-LiveFeed {
     }
 
     if ($null -eq $lblStreamInfo) { return }
-    $snapText = if ($script:snapActive) { ' ' + [char]0xB7 + ' capturing ' + (Get-SnapLabel) } else { '' }
+    $snapText = if ($script:snapActive) { ' ' + [char]0xB7 + ' Capturing ' + (Get-SnapLabel) } else { '' }
+    $langText = Get-LanguageCaption ([string]$store.Info.LanguageLabel)
     # The lag pill and the banner own the delay now (spec 5.2); the label shows engine and language only.
     $color = $Theme.InkMuted
-    if ($script:liveEngine -eq 'fallback') { $text = 'Live engine: basic (slower)' + $snapText }
+    if ($script:liveEngine -eq 'fallback') { $text = 'Live Engine: Basic (Slower)' + $snapText }
     elseif ($script:liveEngine -eq 'server') {
-        $text = '{0} {1} {2} lang: {3}' -f [char]0x25CF, $script:liveEngine, [char]0xB7, $store.Info.LanguageLabel
+        $text = '{0} Local {1} Language: {2}' -f [char]0x25CF, [char]0xB7, $langText
         $text += $snapText
     } elseif ($script:liveEngine -eq 'cloud') {
         # Spec 5.3: the paid engine is named on screen for the whole recording, not only in a tooltip.
-        $text = '{0} Cloud (Soniox) {1} lang: {2}' -f [char]0x25CF, [char]0xB7, $store.Info.LanguageLabel
+        $text = '{0} Cloud (Soniox) {1} Language: {2}' -f [char]0x25CF, [char]0xB7, $langText
         $text += $snapText
     } else { return }
-    if ($lblStreamInfo.Text -ne $text) { $lblStreamInfo.Text = $text }
+    Set-FitText $lblStreamInfo $text $tipControlBar
     if ($lblStreamInfo.ForeColor -ne $color) { $lblStreamInfo.ForeColor = $color }
 }
 
@@ -11833,7 +11977,7 @@ function Convert-ForWhisper {
     $gain = Get-GainDb -Stderr $log
     if ($gain -gt 0) {
         $maxVol = if ($log -match 'max_volume:\s*(-?\d+(\.\d+)?)\s*dB') { [double]$matches[1] } else { 0 }
-        Add-Line $StatusBox ("   quiet source ({0} dB peak) - applying +{1} dB" -f $maxVol, $gain)
+        Add-Line $StatusBox ("   Quiet Source ({0} dB Peak) - Applying +{1} dB" -f $maxVol, $gain)
         $tmp = $OutputPath + '.gain.wav'
         $ga = Get-GainArgs -InputPath $OutputPath -OutputPath $tmp -Db $gain
         $gp = Start-Child -FilePath $script:FfmpegPath -Arguments $ga -Redirect
@@ -11879,13 +12023,13 @@ function Update-DeviceLists {
     $err = [AudioEngine.CoreAudio]::LastError
     if ($outs.Count -eq 0 -and $ins.Count -eq 0) {
         $lblSrcHint.ForeColor = $Theme.Danger
-        $lblSrcHint.Text = if ($err) { "No audio devices found - $err" } else { 'No active audio devices found. Check Windows Sound settings.' }
+        Set-FitText $lblSrcHint $(if ($err) { "No audio devices were found: $err" } else { 'No active audio devices were found. Check the Windows Sound settings.' }) $tipControlBar
     } else {
         $lblSrcHint.ForeColor = $Theme.InkMuted
-        $lblSrcHint.Text = "$($outs.Count) Playback and $($ins.Count) Recording Device(s) Detected."
+        Set-FitText $lblSrcHint "$($outs.Count) Playback and $($ins.Count) Recording Device(s) Detected" $tipControlBar
     }
-    $lblEngine.Text = "$($script:ModelCatalog.Count) Models  |  $($script:Threads) Threads  |  FFMPEG: " +
-                      $(if ($script:FfmpegPath) { 'Ready' } else { 'not found' })
+    $lblEngine.Text = "$($script:ModelCatalog.Count) Models  |  $($script:Threads) Threads  |  FFmpeg: " +
+                      $(if ($script:FfmpegPath) { 'Ready' } else { 'Not Found' })
 }
 
 # The capture endpoint meter reads 0 unless a stream is open on the device, so
@@ -12015,8 +12159,8 @@ function Get-CloudKeyPresent {
 }
 
 function Get-CloudKeyStatusText {
-    if (Get-CloudKeyPresent) { return 'Key saved' }
-    return 'No key'
+    if (Get-CloudKeyPresent) { return 'Key Saved' }
+    return 'No Key'
 }
 
 function Update-CloudKeyStatus {
@@ -12054,8 +12198,8 @@ function Get-CloudNoticeText {
 function Resolve-RecordEngine {
     $script:recordKeyNote = ''
     if ($script:liveEngineChoice -ne 'cloud') { return 'local' }
-    $answer = Show-AppPrompt -Id 'cloud-record' -Text 'Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')
-    if ($answer -eq 'Local instead') { return 'local' }
+    $answer = Show-AppPrompt -Id 'cloud-record' -Text 'Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.' -Buttons @('Yes, Cloud', 'Local Instead', 'Cancel')
+    if ($answer -eq 'Local Instead') { return 'local' }
     if ($answer -ne 'Yes, Cloud') { return $null }
     # A key typed while Cloud was already selected (say after a wrong-key fallback) is the one to use.
     $saveFailed = $false
@@ -12071,14 +12215,14 @@ function Resolve-RecordEngine {
         }
         return 'cloud'
     }
-    [void](Show-AppPrompt -Id 'cloud-nokey' -Text 'No Soniox key is saved. Enter it in Settings, Live engine.' -Buttons @('OK'))
+    [void](Show-AppPrompt -Id 'cloud-nokey' -Text 'No Soniox key is saved. Enter it in Settings, Live Engine.' -Buttons @('OK'))
     return $null
 }
 
 # Spec 5.3 cost display: the streamed seconds x $0.12 / 3600, labelled an estimate.
 function Get-CloudCostText {
     param([double]$Seconds)
-    return 'Cloud: ~$' + ($Seconds * 0.12 / 3600).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture) + ' (estimate)'
+    return 'Cloud: ~$' + ($Seconds * 0.12 / 3600).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture) + ' (Estimate)'
 }
 
 # The radios show $script:liveEngineChoice; their CheckedChanged handlers skip while this runs.
@@ -12137,7 +12281,7 @@ function Invoke-CloudKeyTest {
     $script:cloudProbe = [AudioEngine.CloudTranscriber]::BeginTest((Get-CloudEndpoint), [string]$key)
     $key = $null
     if ($script:cloudProbeTyped) { $txtCloudKey.ReadOnly = $true }
-    if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Testing the key' + [char]0x2026 }
+    if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Testing the Key' }
     if ($null -ne $btnCloudKeyTest) { $btnCloudKeyTest.Enabled = $false }
     if ($null -ne $cloudProbeTimer) { $cloudProbeTimer.Start() }
 }
@@ -12225,7 +12369,7 @@ function Refresh-InstalledModels {
     }
     $script:ModelCatalog = @(Get-ModelCatalog)
     Update-ModelCombos
-    $lblEngine.Text = "$($script:ModelCatalog.Count) Models  |  $($script:Threads) Threads  |  FFMPEG: " + $(if ($script:FfmpegPath) { 'Ready' } else { 'not found' })
+    $lblEngine.Text = "$($script:ModelCatalog.Count) Models  |  $($script:Threads) Threads  |  FFmpeg: " + $(if ($script:FfmpegPath) { 'Ready' } else { 'Not Found' })
 }
 $modelManagerTimer = New-Object System.Windows.Forms.Timer
 $modelManagerTimer.Interval = 500
@@ -12267,10 +12411,10 @@ $vuTimer.Add_Tick({
 
         if ($script:recordingSessionActive -and -not $recording -and -not $script:recordErrorShown) {
             $script:recordErrorShown = $true
-            Add-Line $txtLiveFeed ('[warning] Capture stopped. ' + [AudioEngine.CoreAudio]::RecordError)
+            Add-Line $txtLiveFeed ('[Warning] Capture stopped. ' + [AudioEngine.CoreAudio]::RecordError)
             $liveTimer.Stop()
             $btnRecord.Text = 'Finish'
-            Set-Pill $pillLive 'STOPPED' 'error'
+            Set-Pill $pillLive 'Stopped' 'error'
         }
 
         if ($recording -and $pillLive.Tone -eq 'rec') { $pillLive.Pulse = $script:pulse; $pillLive.Invalidate() }
@@ -12587,7 +12731,7 @@ function Receive-FinalPassRunner {
         if ($Job.State -eq 'transcribing' -and $m.Count -gt 0) {
             $Job.Progress = [int]$m[$m.Count - 1].Groups[1].Value
             # The pill stays one word (Ruling 19); the progress is in its tooltip and the Finished panel.
-            if (Test-FinalPassShown $Job) { Set-Pill $pillLive 'FINALIZING' 'busy' -Tip ('Making the final transcript' + [char]0x2026 + ' ' + $Job.Progress + '%') }
+            if (Test-FinalPassShown $Job) { Set-Pill $pillLive 'Finalizing' 'busy' -Tip ('Making the Final Transcript ' + $Job.Progress + '%') }
         }
     }
     if ($Job.Log.Length -gt 1048576) { [void]$Job.Log.Remove(0, $Job.Log.Length - 1048576) }
@@ -12645,19 +12789,19 @@ function Set-FinalPassFailed {
     param($Job, [string]$Message)
     $Job.Error = $Message
     $shown = Test-FinalPassShown $Job
-    if ($shown) { Add-Line $txtLiveFeed "[error] $Message" }
+    if ($shown) { Add-Line $txtLiveFeed "[Error] $Message" }
     $log = $Job.MasterWav + '.transcription.log'
     try {
         [IO.File]::WriteAllText($log, ((Get-Date -Format s) + "`r`n" + $Message + "`r`nAudio: " + $Job.MasterWav), (New-Object Text.UTF8Encoding($true)))
-        if ($shown) { Add-Line $txtLiveFeed "Diagnostic log: $log" }
+        if ($shown) { Add-Line $txtLiveFeed "Diagnostic Log: $log" }
     } catch { }
     Close-FinalPassJob $Job
     Complete-FinalPassStore $Job '' $Job.Note
     Close-FinalPassStore $Job
     $Job.State = 'failed'
     if ($shown) {
-        Set-Pill $pillLive 'FAILED' 'error'
-        if ($null -ne $lblStreamInfo) { $lblStreamInfo.Text = 'Audio kept. ' + $Message }
+        Set-Pill $pillLive 'Failed' 'error'
+        if ($null -ne $lblStreamInfo) { Set-FitText $lblStreamInfo ('Audio kept. ' + $Message) $tipControlBar }
     }
 }
 
@@ -12680,7 +12824,7 @@ function Step-FinalPassJobs {
                 Complete-FinalPassStore $job '' $job.Note
                 Close-FinalPassStore $job
                 $job.State = 'cancelled'
-                if (Test-FinalPassShown $job) { Set-Pill $pillLive 'CANCELLED' 'error' }
+                if (Test-FinalPassShown $job) { Set-Pill $pillLive 'Cancelled' 'error' }
                 return
             }
             if ($null -ne $job.Runner -and -not (Receive-FinalPassRunner $job)) { return }
@@ -12695,9 +12839,9 @@ function Step-FinalPassJobs {
                     if (-not (Test-Path -LiteralPath $job.Model.Path)) { throw "Model is missing: $($job.Model.File)" }
                     if ($shown) {
                         $sizeMb = [Math]::Round((Get-Item -LiteralPath $job.MasterWav).Length / 1MB, 2)
-                        Add-Line $txtLiveFeed "Master audio saved ($sizeMb MB): $($job.MasterWav)"
+                        Add-Line $txtLiveFeed "Master Audio Saved ($sizeMb MB): $($job.MasterWav)"
                         Add-Line $txtLiveFeed "Running final pass with $($job.Model.Display)."
-                        Set-Pill $pillLive 'FINALIZING' 'busy'
+                        Set-Pill $pillLive 'Finalizing' 'busy'
                     }
                     if ($job.FfmpegPath) {
                         Start-FinalPassRunner $job $job.FfmpegPath (Get-ConvertArgs -InputPath $job.MasterWav -OutputPath $job.TempWav) 'converting'
@@ -12711,7 +12855,7 @@ function Step-FinalPassJobs {
                         $gain = Get-GainDb -Stderr $job.Log.ToString()
                     }
                     if ($gain -gt 0) {
-                        if ($shown) { Add-Line $txtLiveFeed ("   quiet source - applying +{0} dB" -f $gain) }
+                        if ($shown) { Add-Line $txtLiveFeed ("   Quiet Source - Applying +{0} dB" -f $gain) }
                         Start-FinalPassRunner $job $job.FfmpegPath (Get-GainArgs -InputPath $job.TempWav -OutputPath ($job.TempWav + '.gain.wav') -Db $gain) 'gain'
                     } else { Start-FinalPassWhisper $job }
                 }
@@ -12750,14 +12894,14 @@ function Step-FinalPassJobs {
                     $job.FinalTranscript = $txtPath
                     if ($shown) {
                         Add-Line $txtLiveFeed ''
-                        Add-Line $txtLiveFeed "Transcript saved: $txtPath"
-                        Add-Line $txtLiveFeed ("   {0} segments, average confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
+                        Add-Line $txtLiveFeed "Transcript Saved: $txtPath"
+                        Add-Line $txtLiveFeed ("   {0} Segments, Average Confidence {1}" -f $res.Lines.Count, $res.AvgConfidence)
                     }
                     Complete-FinalPassStore $job $job.FinalTranscript $job.Note
                     $job.State = 'done'
                     Close-FinalPassJob $job
                     Close-FinalPassStore $job
-                    if ($shown) { Set-Pill $pillLive 'COMPLETE' 'ok' }
+                    if ($shown) { Set-Pill $pillLive 'Complete' 'ok' }
                 }
             }
         } catch {
@@ -12774,7 +12918,7 @@ function Confirm-CloseWithJobs {
     $n = @(Get-ActiveFinalPassJobs).Count
     if ($n -eq 0) { return $true }
     $text = 'A final transcript is still being made ({0}). Close anyway? The audio and live notes are saved; the final transcript will not finish.' -f $n
-    return ((Show-AppPrompt -Id 'close-jobs' -Text $text -Buttons @('Close', 'Keep open')) -eq 'Close')
+    return ((Show-AppPrompt -Id 'close-jobs' -Text $text -Buttons @('Close', 'Keep Open')) -eq 'Close')
 }
 
 # Cancels every unfinished job: kills its child, frees its files, and finishes its
@@ -12958,7 +13102,7 @@ function Get-DoneTitleText {
         $h = [int][Math]::Floor($ts.TotalHours)
         $d = if ($h -gt 0) { '{0}:{1:00}:{2:00}' -f $h, $ts.Minutes, $ts.Seconds } else { '{0:00}:{1:00}' -f $ts.Minutes, $ts.Seconds }
     }
-    return ([string][char]0x2713 + ' Recording finished ' + [char]0xB7 + ' ' + $d)
+    return ([string][char]0x2713 + ' Recording Finished ' + [char]0xB7 + ' ' + $d)
 }
 
 # The panel's "what moves" lines.
@@ -12966,8 +13110,8 @@ function Get-DoneFileList {
     param($Entry)
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add('Audio (.wav)')
-    [void]$lines.Add('Final transcript (.txt)')
-    [void]$lines.Add('Live notes (transcript.md + status + metrics)')
+    [void]$lines.Add('Final Transcript (.txt)')
+    [void]$lines.Add('Live Notes (transcript.md + Status + Metrics)')
     $dir = [string]$Entry.Session.SessionDir
     try {
         $snaps = [IO.Path]::Combine($dir, 'snapshots')
@@ -12980,7 +13124,7 @@ function Get-DoneFileList {
     } elseif ($Entry.Session.MasterWav) {
         try { $mp4 = [IO.File]::Exists([IO.Path]::ChangeExtension([string]$Entry.Session.MasterWav, '.mp4')) } catch { }
     }
-    if ($mp4) { [void]$lines.Add('Screen recording (.mp4)') }
+    if ($mp4) { [void]$lines.Add('Screen Recording (.mp4)') }
     return ,$lines.ToArray()
 }
 
@@ -13022,23 +13166,22 @@ function Get-DoneMoveItems {
 # Chip item text (spec table, first match wins).
 function Get-DoneStateText {
     param($Entry)
-    $ell = [string][char]0x2026
     switch ([string]$Entry.State) {
         'saved'  {
-            if ($Entry.Warning) { return 'Saved, with a warning' }   # moved, but the app could not follow it everywhere
+            if ($Entry.Warning) { return 'Saved with a Warning' }   # moved, but the app could not follow it everywhere
             return ([string][char]0x2713 + ' Saved')
         }
-        'moving' { return ('Moving' + $ell) }
-        'error'  { return 'Not saved' }
+        'moving' { return 'Moving' }
+        'error'  { return 'Not Saved' }
     }
     $job = $Entry.Job
     if ($null -ne $job) {
-        if ($job.Paused) { return 'Paused while recording' }
+        if ($job.Paused) { return 'Paused While Recording' }
         $st = [string]$job.State
         if ($st -eq 'queued') { return 'Waiting' }
-        if (@('converting', 'gain', 'transcribing', 'formatting') -contains $st) { return ('Working' + $ell + ' ' + [int]$job.Progress + '%') }
-        if (@('failed', 'cancelled') -contains $st) { return 'No final transcript' }
-    } elseif (-not (Test-DoneTranscriptExists $Entry)) { return 'No final transcript' }
+        if (@('converting', 'gain', 'transcribing', 'formatting') -contains $st) { return ('Working ' + [int]$job.Progress + '%') }
+        if (@('failed', 'cancelled') -contains $st) { return 'No Final Transcript' }
+    } elseif (-not (Test-DoneTranscriptExists $Entry)) { return 'No Final Transcript' }
     return ([string][char]0x2713 + ' Ready')
 }
 
@@ -13065,7 +13208,6 @@ function Get-DoneProgressText {
 
 function Get-DoneProgressCore {
     param($Entry)
-    $ell = [string][char]0x2026
     switch ([string]$Entry.State) {
         'saved'  {
             if ($Entry.Warning) {
@@ -13077,21 +13219,21 @@ function Get-DoneProgressCore {
             if ($Entry.Message) { $t += ' ' + [string]$Entry.Message }   # a leftover old copy
             return $t
         }
-        'moving' { return ('Moving the files' + $ell) }
+        'moving' { return 'Moving the Files' }
         'error'  { return [string]$Entry.Message }
     }
     $job = $Entry.Job
     if ($null -ne $job) {
-        if ($job.Paused) { return 'Paused while recording' }
+        if ($job.Paused) { return 'Paused While Recording' }
         $st = [string]$job.State
-        if ($st -eq 'queued') { return 'Waiting for the final transcript' }
+        if ($st -eq 'queued') { return 'Waiting for the Final Transcript' }
         if (@('converting', 'gain', 'transcribing', 'formatting') -contains $st) {
-            if ($Entry.State -eq 'waiting') { return 'Will save after the final transcript' }
-            return ('Making the final transcript' + $ell + ' ' + [int]$job.Progress + '%')
+            if ($Entry.State -eq 'waiting') { return 'Will Save After the Final Transcript' }
+            return ('Making the Final Transcript ' + [int]$job.Progress + '%')
         }
         if (@('failed', 'cancelled') -contains $st) { return 'The final transcript did not finish.' }
     } elseif (-not (Test-DoneTranscriptExists $Entry)) { return 'The final transcript did not finish.' }
-    return ([string][char]0x2713 + ' Final transcript ready')
+    return ([string][char]0x2713 + ' Final Transcript Ready')
 }
 
 # A failed move whose journal is still on disk: the set may be split between the folders, and
@@ -13145,11 +13287,21 @@ function Update-DonePanel {
     $e = $script:doneShown
     if ($null -eq $e) { return }
     $lblDoneTitle.Text = Get-DoneTitleText $e
-    $lblDoneProgress.Text = Get-DoneProgressText $e
+    # The progress line wraps (Ruling 28); a text that needs another number of lines lays the panel out again.
+    $progText = Get-DoneProgressText $e
+    $progRelayout = $false
+    if ($lblDoneProgress.Text -cne $progText) {
+        $lblDoneProgress.Text = $progText
+        if ($lblDoneProgress.Width -gt 1) {
+            $ps = [Math]::Max(1.0, [double]$script:UiScale)
+            $needH = [Math]::Max([Math]::Max([int][Math]::Round(20 * $ps), $lblDoneProgress.Font.Height + 4), (Get-WrapTextHeight $progText $lblDoneProgress.Font $lblDoneProgress.Width) + 4)
+            $progRelayout = ($needH -ne $lblDoneProgress.Height)
+        }
+    }
     $cloudSeconds = [double]$e.Session.CloudSeconds
     $lblDoneCost.Text = if ($cloudSeconds -gt 0) { Get-CloudCostText $cloudSeconds } else { '' }
     $lblDoneCost.Visible = ($cloudSeconds -gt 0)
-    $prefix = if ($e.State -eq 'saved') { 'Moved: ' } else { 'Will move: ' }
+    $prefix = if ($e.State -eq 'saved') { 'Moved: ' } else { 'Will Move: ' }
     [string[]]$files = Get-DoneFileList $e   # one array (it returns ,array): @() would nest it
     $filesText = Format-DoneFilesText $prefix $files
     $filesChanged = ($lblDoneFiles.Text -cne $filesText)
@@ -13160,12 +13312,12 @@ function Update-DonePanel {
         if ($tipControlBar.GetToolTip($lblDoneFiles) -cne $tip) { $tipControlBar.SetToolTip($lblDoneFiles, $tip) }
     }
     # A list with more or fewer items can take another line: the panel and the transcript follow.
-    if ($filesChanged -and $script:donePanelOn) { Update-FeedLayout }
+    if (($filesChanged -or $progRelayout) -and $script:donePanelOn) { Update-FeedLayout }
     $locked = (@('moving', 'saved') -contains [string]$e.State) -or (Test-DoneJournalKept $e)
     $txtDoneName.ReadOnly = $locked
     $btnDoneBrowse.Enabled = -not $locked
     $btnDoneSave.Enabled = -not $locked -and [string]$e.State -ne 'waiting'   # already asked; edits re-target it
-    $btnDoneNew.Text = if ($script:recordingSessionActive) { 'Hide' } else { 'New recording' }
+    $btnDoneNew.Text = if ($script:recordingSessionActive) { 'Hide' } else { 'New Recording' }
 }
 
 function Show-DoneEntry {
@@ -13200,7 +13352,7 @@ function Invoke-DoneNew {
     if ($busy) { return }
     $txtLiveFeed.Clear()
     Reset-LiveFeed
-    Set-Pill $pillLive 'IDLE' 'idle'
+    Set-Pill $pillLive 'Idle' 'idle'
 }
 
 # $btnDoneOpen Click: the saved folder, else the folder the WAV is in now.
@@ -13208,14 +13360,14 @@ function Invoke-DoneOpen {
     $e = $script:doneShown
     if ($null -eq $e) { return }
     $dir = if ($e.State -eq 'saved') { [string]$e.Folder } else { [IO.Path]::GetDirectoryName([string]$e.Session.MasterWav) }
-    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-Toast 'The folder no longer exists'; return }
+    if (-not $dir -or -not [IO.Directory]::Exists($dir)) { Show-Toast 'The folder no longer exists.'; return }
     [void][Diagnostics.Process]::Start((Join-Path $env:WINDIR 'explorer.exe'), ('"' + $dir + '"'))
 }
 
 # The chip: text, visibility, and its menu rebuilt (oldest first; each item's Tag is the entry Id).
 function Update-DoneList {
     $n = @($script:doneEntries).Count
-    $btnDoneList.Text = 'Finished meetings (' + $n + ')'
+    $btnDoneList.Text = 'Finished Meetings (' + $n + ')'
     $on = $n -gt 0
     $btnDoneList.Visible = $on
     $mnuDoneList.Items.Clear()
@@ -13288,7 +13440,7 @@ function Set-PendingSaveError {
     $script:pendingSaveError = [string]$Message
     if ($Message -and $Message -cne $was) {
         Write-AppLog ('Could not write ' + $Path + ' (pending saves are lost if the app closes now): ' + $Message)
-        if (-not $was) { try { Show-Toast 'Could not write pending-save.json (details in app.log)' } catch { } }
+        if (-not $was) { try { Show-Toast 'Could Not Write pending-save.json (Details in app.log)' } catch { } }
     } elseif (-not $Message -and $was) {
         Write-AppLog ('Wrote ' + $Path + ' again.')
     }
@@ -13535,7 +13687,7 @@ function Complete-SessionMove {
     $recording = [bool]$script:recordingSessionActive
     try { if ([AudioEngine.CoreAudio]::IsRecording) { $recording = $true } } catch { }
     if ($current -and -not $recording) {
-        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { $why['Copy audio'] = $_.Exception.Message; [void]$failed.Add('Copy audio') }
+        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { $why['Copy Audio'] = $_.Exception.Message; [void]$failed.Add('Copy Audio') }
         $script:masterWav = $newWav
         if ($oldDir) { $script:liveSessionDir = $newDir }
         $snapNow = [string]$script:liveLatestSnapshot
@@ -13568,8 +13720,8 @@ function Complete-JoblessStop {
     param([string]$note, [string]$Message)
     $failureMessage = if ($Message) { $Message } else { 'The final transcript could not be started.' }
     $diagnosticLog = $script:masterWav + '.transcription.log'
-    Add-Line $txtLiveFeed "[error] $failureMessage"
-    try { [IO.File]::WriteAllText($diagnosticLog, ((Get-Date -Format s)+"`r`n"+$failureMessage+"`r`nAudio: "+$script:masterWav), (New-Object Text.UTF8Encoding($true))); Add-Line $txtLiveFeed "Diagnostic log: $diagnosticLog" } catch { }
+    Add-Line $txtLiveFeed "[Error] $failureMessage"
+    try { [IO.File]::WriteAllText($diagnosticLog, ((Get-Date -Format s)+"`r`n"+$failureMessage+"`r`nAudio: "+$script:masterWav), (New-Object Text.UTF8Encoding($true))); Add-Line $txtLiveFeed "Diagnostic Log: $diagnosticLog" } catch { }
     $feedTimer.Stop()
     if ($null -ne $script:liveStore) {
         try { Update-LiveFeed -Force } catch { }
@@ -13577,8 +13729,8 @@ function Complete-JoblessStop {
         try { Update-LiveFeed -Force } catch { }
         try { $script:liveStore.Dispose() } catch { }
     }
-    Set-Pill $pillLive 'FAILED' 'error'
-    $lblStreamInfo.Text = 'Audio kept. ' + $failureMessage
+    Set-Pill $pillLive 'Failed' 'error'
+    Set-FitText $lblStreamInfo ('Audio kept. ' + $failureMessage) $tipControlBar
 }
 
 # The Stop part's finally: Record and the device controls are usable again, whatever happened
@@ -13989,17 +14141,17 @@ $btnRecord.Add_Click({
     if (-not $script:recordingSessionActive) {
         # ---------------- start ----------------
         if (-not $chkSys.Checked -and -not $chkMic.Checked) {
-            [void][System.Windows.Forms.MessageBox]::Show('Select at least one audio source.', 'Nothing to record',
+            [void][System.Windows.Forms.MessageBox]::Show('Select at least one audio source.', 'Nothing to Record',
                 'OK', 'Warning'); return
         }
         $dest = $txtLiveDest.Text.Trim()
         if (-not (Test-Path -LiteralPath $dest)) {
-            [void][System.Windows.Forms.MessageBox]::Show("Destination folder not found:`n$dest", 'Folder missing',
+            [void][System.Windows.Forms.MessageBox]::Show("The destination folder was not found:`n$dest", 'Folder Missing',
                 'OK', 'Error'); return
         }
         if ($script:ModelCatalog.Count -eq 0) {
-            [void][System.Windows.Forms.MessageBox]::Show("No Whisper models (ggml-*.bin) found in:`n$WhisperDir",
-                'No models', 'OK', 'Error'); return
+            [void][System.Windows.Forms.MessageBox]::Show("No Whisper models (ggml-*.bin) were found in:`n$WhisperDir",
+                'No Models', 'OK', 'Error'); return
         }
         # Spec 5.3: while Cloud is selected, every Record asks first (Cancel or a missing key: no recording).
         $engine = Resolve-RecordEngine
@@ -14028,24 +14180,24 @@ $btnRecord.Add_Click({
                                                     1.0, 1.0, $script:masterWav)
         } catch {
             Exit-RecordStop
-            [void][System.Windows.Forms.MessageBox]::Show("Could not start recording:`n$($_.Exception.Message)",
-                'Recording failed', 'OK', 'Error'); return
+            [void][System.Windows.Forms.MessageBox]::Show("The recording could not start:`n$($_.Exception.Message)",
+                'Recording Failed', 'OK', 'Error'); return
         }
 
         Start-Sleep -Milliseconds 350   # let the engine report device errors
         $err = [AudioEngine.CoreAudio]::RecordError
         if ($err) {
-            Add-Line $txtLiveFeed "[warning] $err"
+            Add-Line $txtLiveFeed "[Warning] $err"
             if (-not [AudioEngine.CoreAudio]::IsRecording -or -not [AudioEngine.CoreAudio]::StreamInfo) {
                 Exit-RecordStop
                 [AudioEngine.CoreAudio]::StopRecording()
                 [void][System.Windows.Forms.MessageBox]::Show("Could not open any audio device.`n`n$err",
-                    'Recording failed', 'OK', 'Error')
+                    'Recording Failed', 'OK', 'Error')
                 Sync-MicMonitor
                 return
             }
         }
-        $lblStreamInfo.Text = [AudioEngine.CoreAudio]::StreamInfo
+        Set-FitText $lblStreamInfo ([string][AudioEngine.CoreAudio]::StreamInfo) $tipControlBar
         $script:recordingSessionActive = $true
         $script:recordErrorShown = $false
         $script:cancelRequested = $false
@@ -14066,8 +14218,8 @@ $btnRecord.Add_Click({
         $txtLiveFeed.Clear()
         Reset-LiveFeed
         Reset-LagWarning
-        Add-Line $txtLiveFeed ('Session started {0}' -f (Get-Date -Format 'dddd, MMMM d yyyy  h:mm tt'))
-        if ($script:recordKeyNote) { Add-Line $txtLiveFeed ('[warning] ' + $script:recordKeyNote) }
+        Add-Line $txtLiveFeed ('Session Started {0}' -f (Get-Date -Format 'dddd, MMMM d yyyy  h:mm tt'))
+        if ($script:recordKeyNote) { Add-Line $txtLiveFeed ('[Warning] ' + $script:recordKeyNote) }
         $script:recordKeyNote = ''
         Add-Line $txtLiveFeed ('Audio: ' + [AudioEngine.CoreAudio]::StreamInfo)
         Add-Line $txtLiveFeed ('-' * 70)
@@ -14088,11 +14240,11 @@ $btnRecord.Add_Click({
         Start-Snapshots
         try {
             Start-ScreenRecording -Target (Get-SnapEntry) -Dest $dest -Stamp $stamp -Wav $script:masterWav -AudioStartUtc ([AudioEngine.CoreAudio]::RecordingStartUtc)
-        } catch { Add-Line $txtLiveFeed ('[warning] Screen recording: ' + $_.Exception.Message) }
+        } catch { Add-Line $txtLiveFeed ('[Warning] Screen Recording: ' + $_.Exception.Message) }
         $chkScreenRec.Enabled = $false
         Update-LiveFeed -Force
-        if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'LOADING' 'busy' }
-        else { Set-Pill $pillLive 'RECORDING' 'rec' }
+        if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'Loading' 'busy' }
+        else { Set-Pill $pillLive 'Recording' 'rec' }
         return
     }
 
@@ -14105,11 +14257,11 @@ $btnRecord.Add_Click({
     # 'q' to the screen recorder now; its 5 s grace and the mux run on $screenTimer
     # while the live drain and the final pass pump the UI.
     try { Request-ScreenStop } catch { }
-    Set-Pill $pillLive 'FINALIZING' 'busy'
+    Set-Pill $pillLive 'Finalizing' 'busy'
     Add-Line $txtLiveFeed ('-' * 70)
     Add-Line $txtLiveFeed 'Stopping Capture and Writing Master Audio'
     try { [AudioEngine.CoreAudio]::StopRecording(); $script:recordingSessionActive = $false }
-    catch { Add-Line $txtLiveFeed "[error] $($_.Exception.Message)"; $btnRecord.Enabled = $true; return }
+    catch { Add-Line $txtLiveFeed "[Error] $($_.Exception.Message)"; $btnRecord.Enabled = $true; return }
     try { Stop-LagWarning } catch { }
     try { Update-LiveFeed -Force } catch { }   # status.json: recording false (MCP and Copy for AI say so)
     [System.Windows.Forms.Application]::DoEvents()
@@ -14123,7 +14275,7 @@ $btnRecord.Add_Click({
     $finalLocked = $script:liveLockedLanguage
     $liveT = $script:liveTranscriber
     try { $liveDrained = [bool](Stop-LiveEngine -DrainMs 10000) }
-    catch { $liveDrained = $false; Add-Line $txtLiveFeed "[warning] Live engine: $($_.Exception.Message)" }
+    catch { $liveDrained = $false; Add-Line $txtLiveFeed "[Warning] Live Engine: $($_.Exception.Message)" }
     if ($null -ne $liveT) { try { $l = $liveT.LockedLanguage; if ($l) { $finalLocked = [string]$l } } catch { } }
     $liveLabel = ''
     if ($null -ne $script:liveStore) { try { $liveLabel = [string]$script:liveStore.Info.LanguageLabel } catch { } }
@@ -14134,7 +14286,7 @@ $btnRecord.Add_Click({
     # already stopped, so nothing else will collect it; give it a moment, then
     # take the result or kill it so it cannot compete with the final pass for CPU.
     if ($script:chunkBusy -and $null -ne $script:chunkRunner) {
-        try { $null = Wait-ForProcess -Runner $script:chunkRunner -TimeoutSeconds 3 } catch { Add-Line $txtLiveFeed "[warning] $($_.Exception.Message)" }
+        try { $null = Wait-ForProcess -Runner $script:chunkRunner -TimeoutSeconds 3 } catch { Add-Line $txtLiveFeed "[Warning] $($_.Exception.Message)" }
         try {
             $txt = $script:chunkBase + '.txt'
             if (Test-Path -LiteralPath $txt) {
@@ -14196,7 +14348,7 @@ $btnRecord.Add_Click({
             # Queued before the failure: it runs; only say what went wrong.
             $doneJob = $job
             try { $feedTimer.Stop() } catch { }
-            try { Add-Line $txtLiveFeed ('[warning] ' + $jobError) } catch { }
+            try { Add-Line $txtLiveFeed ('[Warning] ' + $jobError) } catch { }
         } else {
             Complete-JoblessStop -Note $note -Message ('The final transcript could not be started: ' + $jobError)
         }
@@ -14217,7 +14369,7 @@ $btnRecord.Add_Click({
         # Anything else that threw: the finally still gives Record back; the owner and app.log hear why.
         $stopError = $_.Exception.Message
         Write-AppLog ('Stop failed: ' + $stopError)
-        Add-Line $txtLiveFeed ('[error] Stop: ' + $stopError)
+        Add-Line $txtLiveFeed ('[Error] Stop: ' + $stopError)
         try { Show-Toast 'Stop did not finish cleanly; see the transcript area.' } catch { }
     } finally {
         Restore-RecordControls   # Record, the devices and the File tab, on every path (not while still recording)
@@ -14238,10 +14390,10 @@ $btnStart.Add_Click({
     $outDir    = $txtOutput.Text.Trim()
     $model     = Get-SelectedModel $cmbModel
 
-    if (-not (Test-Path -LiteralPath $inputFile)) { Add-Line $txtStatus '[error] Input file not found.'; return }
-    if (-not (Test-Path -LiteralPath $outDir))    { Add-Line $txtStatus '[error] Destination folder not found.'; return }
-    if ($null -eq $model)                          { Add-Line $txtStatus '[error] No model selected.'; return }
-    if (-not (Test-Path -LiteralPath $WhisperExe)) { Add-Line $txtStatus "[error] whisper-cli.exe not found at $WhisperExe"; return }
+    if (-not (Test-Path -LiteralPath $inputFile)) { Add-Line $txtStatus '[Error] Input file not found.'; return }
+    if (-not (Test-Path -LiteralPath $outDir))    { Add-Line $txtStatus '[Error] Destination folder not found.'; return }
+    if ($null -eq $model)                          { Add-Line $txtStatus '[Error] No model selected.'; return }
+    if (-not (Test-Path -LiteralPath $WhisperExe)) { Add-Line $txtStatus "[Error] whisper-cli.exe not found at $WhisperExe"; return }
 
     $script:fileBusy = $true
     $script:cancelRequested = $false
@@ -14249,7 +14401,7 @@ $btnStart.Add_Click({
     Suspend-FinalPassJobs
     $btnStart.Enabled = $false; $btnCancel.Enabled = $true; $btnTabLive.Enabled = $false
     $txtStatus.Clear()
-    Set-Pill $pillFile 'PREPARING' 'busy'
+    Set-Pill $pillFile 'Preparing' 'busy'
     $progressBar.Indeterminate = $true
     $lblProgress.Text = 'Extracting Audio, Please Wait!'
 
@@ -14270,23 +14422,23 @@ $btnStart.Add_Click({
         $conv = Convert-ForWhisper -InputPath $inputFile -OutputPath $tempWav -StatusBox $txtStatus
         if ($script:cancelRequested) { throw 'Cancelled by user.' }
         if (-not $conv.Ok -or -not (Test-Path -LiteralPath $tempWav)) {
-            Add-Line $txtStatus '[error] Could not extract audio.'
+            Add-Line $txtStatus '[Error] Could not extract audio.'
             if (-not $script:FfmpegPath) {
                 Add-Line $txtStatus '   FFmpeg was not found. Install it with:  winget install Gyan.FFmpeg'
             } elseif ($conv.Log) {
                 $tail = ($conv.Log -split "`n" | Select-Object -Last 6) -join "`r`n"
-                Add-Line $txtStatus "   ffmpeg said:`r`n$tail"
+                Add-Line $txtStatus "   FFmpeg Said:`r`n$tail"
             }
             throw 'audio extraction failed'
         }
         $total = [Math]::Max(1, $conv.DurationSeconds)
-        Add-Line $txtStatus "   duration $([TimeSpan]::FromSeconds($total).ToString('hh\:mm\:ss'))"
+        Add-Line $txtStatus "   Duration $([TimeSpan]::FromSeconds($total).ToString('hh\:mm\:ss'))"
         Add-Line $txtStatus ''
         Add-Line $txtStatus '2. Transcribing, Please Wait!'
 
         $progressBar.Indeterminate = $false
         $progressBar.Value = 0; $progressBar.Invalidate()
-        Set-Pill $pillFile 'TRANSCRIBING' 'busy'
+        Set-Pill $pillFile 'Transcribing' 'busy'
 
         $lang = Resolve-Language -Model $model -Requested (Get-LangCode $cmbFileLang)
         $args = Build-WhisperArgs -ModelPath $model.Path -AudioPath $tempWav -OutBase $outBase `
@@ -14311,7 +14463,7 @@ $btnStart.Add_Click({
                     $g = $m[$m.Count - 1].Groups
                     $secs = ([int]$g[1].Value * 3600) + ([int]$g[2].Value * 60) + [int]$g[3].Value
                     if ($progressBar.Value -lt 0.01) {
-                        $lblProgress.Text = "$([TimeSpan]::FromSeconds($secs).ToString('hh\:mm\:ss')) processed"
+                        $lblProgress.Text = "$([TimeSpan]::FromSeconds($secs).ToString('hh\:mm\:ss')) Processed"
                     }
                 }
             }
@@ -14324,7 +14476,7 @@ $btnStart.Add_Click({
         Add-Line $txtStatus '3. Formatting Transcript, Please Wait!'
 
         $jsonPath = $outBase + '.json'
-        if (-not (Test-Path -LiteralPath $jsonPath)) { Add-Line $txtStatus '[error] Whisper produced no JSON output.'; throw 'no json' }
+        if (-not (Test-Path -LiteralPath $jsonPath)) { Add-Line $txtStatus '[Error] Whisper produced no JSON output.'; throw 'no json' }
 
         $vocab = @()
         if (-not [string]::IsNullOrWhiteSpace($txtContext.Text)) {
@@ -14352,7 +14504,7 @@ $btnStart.Add_Click({
     } catch {
         if ($script:cancelRequested) { Add-Line $txtStatus 'Cancelled.' }
         elseif ("$($_.Exception.Message)" -notin @('audio extraction failed', 'no json')) {
-            Add-Line $txtStatus "[error] $($_.Exception.Message)"
+            Add-Line $txtStatus "[Error] $($_.Exception.Message)"
         }
     } finally {
         try { Resume-FinalPassJobs } catch { }
@@ -14361,7 +14513,7 @@ $btnStart.Add_Click({
         Remove-Item -LiteralPath $tempWav -Force -ErrorAction SilentlyContinue
         $progressBar.Indeterminate = $false
         if (-not $done) { $progressBar.Value = 0; $progressBar.Invalidate(); $lblProgress.Text = '' }
-        Set-Pill $pillFile $(if ($done) { 'COMPLETE' } elseif ($script:cancelRequested) { 'CANCELLED' } else { 'FAILED' }) `
+        Set-Pill $pillFile $(if ($done) { 'Complete' } elseif ($script:cancelRequested) { 'Cancelled' } else { 'Failed' }) `
                  $(if ($done) { 'ok' } else { 'idle' })
         $btnStart.Enabled = $true; $btnCancel.Enabled = $false; $btnTabLive.Enabled = $true
         $script:fileBusy = $false
@@ -14371,7 +14523,7 @@ $btnStart.Add_Click({
 })
 
 $btnCancel.Add_Click({
-    if ($script:fileBusy) { $script:cancelRequested = $true; Set-Pill $pillFile 'CANCELLING' 'busy' }
+    if ($script:fileBusy) { $script:cancelRequested = $true; Set-Pill $pillFile 'Cancelling' 'busy' }
 })
 
 # ==============================================================================
@@ -14387,8 +14539,8 @@ $btnLiveBrowse.Add_Click({
 
 $btnInput.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Filter = 'Media files|*.mp4;*.mkv;*.avi;*.mov;*.webm;*.mp3;*.wav;*.m4a;*.flac;*.ogg;*.aac;*.wma|All files|*.*'
-    $dlg.Title = 'Select an audio or video file'
+    $dlg.Filter = 'Media Files|*.mp4;*.mkv;*.avi;*.mov;*.webm;*.mp3;*.wav;*.m4a;*.flac;*.ogg;*.aac;*.wma|All Files|*.*'
+    $dlg.Title = 'Select an Audio or Video File'
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         $txtInput.Text = $dlg.FileName
         if ([string]::IsNullOrWhiteSpace($txtOutput.Text)) {
@@ -14400,7 +14552,7 @@ $btnInput.Add_Click({
 
 $btnOutput.Add_Click({
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Select destination folder'
+    $dlg.Description = 'Select Destination Folder'
     if (Test-Path -LiteralPath $txtOutput.Text) { $dlg.SelectedPath = $txtOutput.Text }
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtOutput.Text = $dlg.SelectedPath }
     $dlg.Dispose()
@@ -14441,7 +14593,7 @@ $lnkCloudTerms.Add_LinkClicked({ try { Open-AppLink $script:SonioxTermsUrl } cat
 $cloudProbeTimer = New-Object System.Windows.Forms.Timer
 $cloudProbeTimer.Interval = 200
 $cloudProbeTimer.Add_Tick({ try { Step-CloudKeyTest } catch { $script:cloudProbe = $null; $cloudProbeTimer.Stop() } })
-$btnSnapshot.Add_Click({ try { Invoke-SnapshotTick -Manual } catch { Show-Toast 'Could not capture the snapshot' } })
+$btnSnapshot.Add_Click({ try { Invoke-SnapshotTick -Manual } catch { Show-Toast 'Could Not Capture the Snapshot' } })
 $chkSnap.Add_CheckedChanged({
     if (-not $script:recordingSessionActive) { return }
     if ($chkSnap.Checked) { Start-Snapshots } else { $snapTimer.Stop(); $script:snapActive = $false; Clear-SnapJob }
@@ -14462,15 +14614,22 @@ $cmbSnapTarget.Add_SelectedIndexChanged({
 # pumps messages, re-entering this handler. Without the latch that recursion
 # runs until the stack overflows and the process dies with no diagnostics.
 $script:inErrorDialog = $false
+# The box's text: a long error is cut at a word (Ruling 28: no ellipsis) and points to app.log,
+# where Show-AppError writes the whole error.
+function Get-AppErrorText {
+    param([string]$Message)
+    $msg = if ($Message) { $Message } else { 'Unknown error' }
+    $head = "Something went wrong, but the app is still running.`n`n"
+    if ($msg.Length -le 900) { return $head + $msg }
+    return $head + (Get-WordCut $msg 900) + "`n`nThe full error is in app.log."
+}
 function Show-AppError($ex) {
     if ($script:inErrorDialog) { return }
     $script:inErrorDialog = $true
     try {
-        $msg = if ($ex) { "$ex" } else { 'Unknown error' }
-        if ($msg.Length -gt 900) { $msg = $msg.Substring(0, 900) + '...' }
-        [void][System.Windows.Forms.MessageBox]::Show(
-            "Something went wrong, but the app is still running.`n`n$msg",
-            'AI Transcriber Studio', 'OK', 'Warning')
+        $msg = if ($ex) { "$ex" } else { '' }
+        if ($msg.Length -gt 900) { try { Write-AppLog ('Unhandled error: ' + $msg) } catch { } }
+        [void][System.Windows.Forms.MessageBox]::Show((Get-AppErrorText $msg), 'AI Transcriber Studio', 'OK', 'Warning')
     } catch { }
     finally { $script:inErrorDialog = $false }
 }
@@ -14489,15 +14648,15 @@ $form.Add_Shown({
     Show-Tab 'live'
     $vuTimer.Start()
     Sync-MicMonitor
-    Set-Pill $pillLive 'IDLE' 'idle'
-    Set-Pill $pillFile 'READY' 'idle'
+    Set-Pill $pillLive 'Idle' 'idle'
+    Set-Pill $pillFile 'Ready' 'idle'
     Add-Line $txtLiveFeed 'Ready. Choose your sources and press Record.'
     Add-Line $txtStatus 'Ready. Select a media file, or drag one onto this window.'
     if ($script:ModelCatalog.Count -eq 0) {
-        Add-Line $txtLiveFeed "[warning] No ggml-*.bin models found in $WhisperDir"
+        Add-Line $txtLiveFeed "[Warning] No ggml-*.bin models were found in $WhisperDir."
     }
     if (-not $script:FfmpegPath) {
-        Add-Line $txtStatus '[warning] FFmpeg not found - only WAV input will work. Install: winget install Gyan.FFmpeg'
+        Add-Line $txtStatus '[Warning] FFmpeg was not found, so only WAV input will work. Install it with: winget install Gyan.FFmpeg'
     }
     # Spec 5.5/5.7: finish interrupted saves, re-queue pending ones, offer missing final transcripts
     # (on the banner; never a modal).
@@ -14511,10 +14670,10 @@ $form.Add_FormClosing({
     if (-not (Confirm-CloseWithJobs)) { $e.Cancel = $true; return }
     if ($script:recordingSessionActive -or [AudioEngine.CoreAudio]::IsRecording) {
         $r = [System.Windows.Forms.MessageBox]::Show(
-            'A recording is still running. Stop it and close?', 'Recording in progress', 'YesNo', 'Warning')
+            'A recording is still running. Stop it and close?', 'Recording in Progress', 'YesNo', 'Warning')
         if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { $e.Cancel = $true; return }
         try { [AudioEngine.CoreAudio]::StopRecording(); $script:recordingSessionActive = $false }
-        catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[warning] ' + $_.Exception.Message); return }
+        catch { $e.Cancel = $true; Add-Line $txtLiveFeed ('[Warning] ' + $_.Exception.Message); return }
     }
     if ($script:fileBusy) { $script:cancelRequested = $true }
     try { $vuTimer.Stop(); $liveTimer.Stop(); $modelManagerTimer.Stop(); $liveEngineTimer.Stop(); $feedTimer.Stop(); $hotkeyTimer.Stop(); $finalPassTimer.Stop(); Stop-Snapshots; $snapJobTimer.Stop() } catch { }
@@ -14573,7 +14732,7 @@ $form.Add_Shown({
     try {
         $script:hotkeyWindow = New-Object ScreenTools.HotkeyWindow
         # MOD_ALT 1 | MOD_CONTROL 2, virtual key 'C'
-        if (-not $script:hotkeyWindow.Register(1, 3, 0x43)) { Show-Toast 'Ctrl+Alt+C is already used by another app' }
+        if (-not $script:hotkeyWindow.Register(1, 3, 0x43)) { Show-Toast 'Ctrl+Alt+C is already used by another app.' }
     } catch { }
     $hotkeyTimer.Start()
 })

@@ -181,6 +181,10 @@ $snapJobTimer = New-Object System.Windows.Forms.Timer
 $snapJobTimer.Interval = 200
 $snapJobTimer.Add_Tick({ try { if (-not (Receive-SnapFallback)) { $snapJobTimer.Stop() } } catch { $snapJobTimer.Stop() } })
 . ([scriptblock]::Create($funcText))
+# The target list cuts long window titles with the drawing helper Get-WordCut (Ruling 28: no ellipsis).
+$wc = [regex]::Match($source, '(?ms)^function Get-WordCut \{.*?^\}')
+if (-not $wc.Success) { throw 'Get-WordCut not found' }
+. ([scriptblock]::Create($wc.Value))
 
 $tf = New-Object System.Windows.Forms.Form
 $tf.Text = 'ATS-SNAP-UI (test) [1]'; $tf.StartPosition = 'Manual'; $tf.Location = New-Object System.Drawing.Point(120, 120)
@@ -193,7 +197,7 @@ $script:snapThumb = $null; $script:snapLastSave = [DateTime]::MinValue; $script:
 try {
     Check 'target list: Main monitor first, saved window re-matched, unknown falls back to Main monitor' {
         Update-SnapTargets 'window:powershell.exe|ATS-SNAP-UI (test) [1]'
-        Require ($script:snapTargets[0].Label -eq 'Main monitor') 'first entry is Main monitor'
+        Require ($script:snapTargets[0].Label -eq 'Main Monitor') 'first entry is Main monitor'
         $screens = [System.Windows.Forms.Screen]::AllScreens.Count
         $mon = @($script:snapTargets | Where-Object Kind -eq 'monitor').Count
         Require ($mon -eq $screens) ("monitor entries $mon vs screens $screens (Monitor 2... only when more than one)")
@@ -216,7 +220,7 @@ try {
             Update-SnapTargets $script:snapSavedKey   # Form.Shown: the meeting app is not running yet
             Require ((Get-SnapEntry).Key -eq 'monitor:0') 'a missing window shows Main monitor'
             Require ($script:snapSavedKey -eq $key -and $script:Settings.SnapshotTarget -eq $key) 'the fallback replaced the saved choice'
-            Require ((Resolve-SnapTargetForRecording) -ceq ('Cannot find ATS-SNAP-LATER ' + [char]0x2014 + ' capturing the main monitor for now')) 'Record start note while the window is missing'
+            Require ((Resolve-SnapTargetForRecording) -ceq ('Cannot find ATS-SNAP-LATER; capturing the main monitor for now.')) 'Record start note while the window is missing'
             $lf = New-Object System.Windows.Forms.Form
             $lf.Text = 'ATS-SNAP-LATER'; $lf.StartPosition = 'Manual'; $lf.Location = New-Object System.Drawing.Point(600, 140); $lf.Size = New-Object System.Drawing.Size(300, 200)
             $lf.Show(); 1..10 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
@@ -260,7 +264,7 @@ try {
             1..5 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
             $script:recordingSessionActive = $true   # Record start: capture has already begun
             $note = Resolve-SnapTargetForRecording
-            Require ($note -ceq ('Cannot find ATS-SNAP-GONE ' + [char]0x2014 + ' capturing the main monitor for now')) "Record start note for a closed window (got '$note')"
+            Require ($note -ceq ('Cannot find ATS-SNAP-GONE; capturing the main monitor for now.')) "Record start note for a closed window (got '$note')"
             Require ((Get-SnapEntry).Key -eq 'monitor:0') 'Record start kept the closed window as the target'
             Require ($script:snapSavedKey -eq $key -and $script:Settings.SnapshotTarget -eq $key) 'the fallback replaced the saved choice'
             # Mid-recording a DropDown refresh still keeps a chosen window that is alive but not listed.
@@ -306,7 +310,7 @@ try {
         Invoke-SnapshotTick; Invoke-SnapshotTick
         Require ($script:toasts.Count -eq 0) 'no toast after 2 misses'
         Invoke-SnapshotTick; Invoke-SnapshotTick; Invoke-SnapshotTick
-        Require ($script:toasts.Count -eq 1 -and $script:toasts[0] -eq ('Could not capture ' + $tf.Text)) ('toasts: ' + ($script:toasts -join '|'))
+        Require ($script:toasts.Count -eq 1 -and $script:toasts[0] -eq ('Could Not Capture ' + $tf.Text)) ('toasts: ' + ($script:toasts -join '|'))
         $tf.WindowState = 'Normal'; 1..8 | ForEach-Object { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
         Invoke-SnapshotTick
         Require ($script:snapFails -eq 0) 'a good capture resets the failure count'
@@ -334,7 +338,7 @@ try {
         $limit = [Diagnostics.Stopwatch]::StartNew()
         while ($null -ne $script:snapJob) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100; if ($limit.Elapsed.TotalSeconds -gt 30) { throw 'job never completed on the job timer' } }
         Require (@(Get-ChildItem -LiteralPath $dir -Filter 'snap_*.jpg').Count -eq $before + 1) 'no file arrived'
-        Require ($script:toasts -contains 'Snapshot saved and copied') ('toasts: ' + ($script:toasts -join '|'))
+        Require ($script:toasts -contains 'Snapshot Saved and Copied') ('toasts: ' + ($script:toasts -join '|'))
         Require (-not $snapJobTimer.Enabled) 'job timer stops when the job ends'
         Require ($script:childProcs.Count -eq 0) 'runner left in childProcs'
         $gone = $false; 1..30 | ForEach-Object { if (-not $gone) { if (-not (Get-Process -Id $pid1 -ErrorAction SilentlyContinue)) { $gone = $true } else { Start-Sleep -Milliseconds 100 } } }
@@ -362,7 +366,7 @@ try {
                 Require ($null -ne $script:snapJob) ('black capture must start the fallback (round ' + $n + ')')
                 if ($n -eq 1) {
                     Invoke-SnapshotTick -Manual
-                    Require ($script:toasts -contains 'One moment, still taking the snapshot') 'manual while pending must toast, not drop'
+                    Require ($script:toasts -contains 'One Moment, Still Taking the Snapshot') 'manual while pending must toast, not drop'
                 }
                 $limit = [Diagnostics.Stopwatch]::StartNew()
                 while ($null -ne $script:snapJob) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100; if ($limit.Elapsed.TotalSeconds -gt 30) { throw 'job never completed' } }

@@ -87,6 +87,63 @@ function Assert-LayoutBody($Body, $RunCard, $Log, $Action, [double]$Scale) {
     Require-Layout ($contentViewport.AutoScrollMinSize.Width -ge $Body.Width + [Math]::Floor(40 * $Scale)) 'Right edge is not reachable with side margins'
 }
 
+# Ruling 28 (owner, 2026-12-15): label-style text is Title Case. Every word is capitalised except
+# a/an/the, and/but/or/nor/so/yet and the short prepositions, which stay lower case unless first
+# or last (or first after a ':' or ' - '). Units, codes, file names and product names keep their
+# own form. Returns '' when $Text conforms, else the first offending word.
+$script:TitleMinor = @('a','an','the','and','but','or','nor','so','yet','as','at','by','for','from','in','into','of','off','on','onto','out','over','per','to','up','via','with')
+$script:TitleKeepForm = @('min','s','ms','fps','dB','kHz','x','vs')
+function Get-TitleCaseError([string]$Text) {
+    $words = @([regex]::Matches($Text, "[^\s]+") | ForEach-Object { $_.Value })
+    $clean = @($words | ForEach-Object { $_.Trim('(', ')', '[', ']', ',', ';', ':', '"', "'", '!', '?', '.', [char]0xB7, [char]0x2014, [char]0x2013, [char]0x2713, [char]0x2193) })
+    $idx = @(); for ($i = 0; $i -lt $clean.Count; $i++) { if ($clean[$i] -match '[A-Za-z]') { $idx += $i } }
+    if ($idx.Count -eq 0) { return '' }
+    for ($k = 0; $k -lt $idx.Count; $k++) {
+        $i = $idx[$k]; $w = $clean[$i]
+        if (($w -match '[0-9\\/%*~$+]') -or $w.StartsWith('.') -or ($w -match '\.[a-z0-9]+$')) { continue }   # codes, file names, figures
+        if ($script:TitleKeepForm -ccontains $w) { continue }
+        $first = ($k -eq 0); $last = ($k -eq $idx.Count - 1)
+        $prev = if ($i -gt 0) { $words[$i - 1] } else { '' }
+        $starts = $first -or $prev.EndsWith(':') -or $prev -eq '-' -or $prev -eq [string][char]0x2014 -or $words[$i].StartsWith('(')
+        foreach ($part in $w.Split('-')) {
+            if (-not $part) { continue }
+            $isMinor = $script:TitleMinor -contains $part.ToLowerInvariant()
+            if ([char]::IsLower($part[0])) {
+                if (-not $isMinor -or $first -or $last -or $w.Contains('-')) { return $w }
+            } elseif ($isMinor -and -not $starts -and -not $last -and -not $w.Contains('-') -and $part -cne $part.ToUpperInvariant()) { return $w }
+        }
+    }
+    return ''
+}
+Check-Layout 'Title Case checker accepts the house style and rejects sentence case' {
+    foreach ($ok in @('Copy for AI (Whole Meeting)','Save To:','Local (Free, on This PC)','Copy Audio (30 min)','Live Notes (transcript.md + Status + Metrics)',
+                      'Capture Stopped: Finish the Recording','Built-In','Switch to Small Now','Mic Off','Audio or Video File  -  You Can Also Drag a File onto This Window',
+                      ([string][char]0x2713 + ' Recording Finished ' + [char]0xB7 + ' 12:34'),'Taglish (Tagalog + English)','Vocabulary (Comma Separated)')) {
+        Require-Layout ((Get-TitleCaseError $ok) -eq '') ('Rejected a Title Case text: ' + $ok + ' at ' + (Get-TitleCaseError $ok))
+    }
+    foreach ($bad in @('Copy audio','Save here','Choose a time range','Copy For AI','Built-in','Reading settings and master data','now')) {
+        Require-Layout ((Get-TitleCaseError $bad) -ne '') ('Accepted a text that is not Title Case: ' + $bad)
+    }
+}
+# Ruling 28: no ellipsis anywhere in user-facing text, and no text the app cuts with one.
+Check-Layout 'source has no ellipsis glyph, no user-facing ... and no AutoEllipsis (Ruling 28)' {
+    Require-Layout ($source -notmatch '\[char\]0x2026') 'The script still builds an ellipsis with [char]0x2026'
+    Require-Layout ($source -notmatch 'AutoEllipsis\s*=\s*\$true') 'A label still sets AutoEllipsis = $true'
+    Require-Layout ($source -notmatch 'EndEllipsis|PathEllipsis|WordEllipsis|EllipsisCharacter') 'A text draw still asks for an ellipsis'
+    $kinds = @([Management.Automation.Language.TokenKind]::StringLiteral, [Management.Automation.Language.TokenKind]::StringExpandable)
+    foreach ($t in $tokens) {
+        if ($kinds -notcontains $t.Kind) { continue }
+        Require-Layout (-not $t.Text.Contains('...') -and -not $t.Text.Contains([string][char]0x2026)) ('A string still has an ellipsis at line ' + $t.Extent.StartLineNumber + ': ' + $t.Text)
+    }
+    # The C# blocks: no string literal with one either (the word-punctuation set is a character class, not text).
+    foreach ($m in [regex]::Matches($source, '"(?:[^"\\\r\n]|\\.)*"')) {
+        if (-not ($m.Value.Contains('...') -or $m.Value.Contains([string][char]0x2026))) { continue }
+        $line = $source.Substring(0, $m.Index).Split("`n").Count
+        $text = $source.Split("`n")[$line - 1]
+        Require-Layout ($text.Contains('WordPunct')) ('A C# string still has an ellipsis at line ' + $line + ': ' + $m.Value)
+    }
+}
+
 # These exercise the same WinForms DPI scale operation without changing the
 # user's monitor configuration. Fonts remain rendered at the host monitor DPI;
 # this suite verifies geometry, not high-DPI raster/text rendering.
@@ -110,6 +167,33 @@ foreach ($targetDpi in @(96,120,144,192)) {
             }
             if (-not (Get-Command Update-AppLayout -ErrorAction SilentlyContinue)) { throw 'Missing Update-AppLayout scroll and workarea helper' }
             Update-AppLayout -WorkingArea $area -ConstrainWindow
+            Check-Layout ($label + ' label-style texts are Title Case and nothing cuts with an ellipsis (Ruling 28)') {
+                $texts = New-Object Collections.ArrayList
+                $walk = New-Object Collections.Stack
+                $walk.Push($form)
+                while ($walk.Count -gt 0) {
+                    $c = $walk.Pop()
+                    foreach ($child in $c.Controls) { $walk.Push($child) }
+                    if (($c -is [Windows.Forms.Label] -or $c -is [Windows.Forms.ButtonBase]) -and $c.AutoEllipsis) { throw ('A control still cuts its text with an ellipsis: ' + $c.GetType().Name + ' ' + $c.Text) }
+                    if ($c.PSObject.Properties['CardTitle'] -and $c.CardTitle) { [void]$texts.Add([string]$c.CardTitle) }
+                    $isField = ($c -is [Windows.Forms.Label] -and -not ($c -is [Windows.Forms.LinkLabel]) -and [object]::ReferenceEquals($c.Font, $FontLabel))
+                    if ($isField) { Require-Layout ($c.Text -cne $c.Text.ToUpperInvariant()) ('A field label is painted in capitals: ' + $c.Text) }
+                    if ($c -is [Windows.Forms.ButtonBase] -or $c -is [Windows.Forms.LinkLabel] -or $isField) {
+                        if ($c.Text -match '[A-Za-z]') { [void]$texts.Add([string]$c.Text) }
+                    }
+                }
+                foreach ($l in @($lblDoneNameCap, $lblDoneFolderCap, $lblEngineLocked, $lblSettingsTitle)) { [void]$texts.Add([string]$l.Text) }
+                foreach ($m in @($mnuCopyAudio, $mnuCopyAi, $mnuFeed)) { foreach ($mi in $m.Items) { [void]$texts.Add([string]$mi.Text) } }
+                foreach ($cb in @($cmbDefaultLang, $cmbFileLang, $cmbLang, $cmbLiveThreads, $cmbSnapTarget)) { foreach ($it in $cb.Items) { if ([string]$it -match '[A-Za-z]') { [void]$texts.Add([string]$it) } } }
+                foreach ($cap in (Get-StatePillCaptions)) { [void]$texts.Add($cap); $tip = Get-StatePillTip $cap; if ($tip) { [void]$texts.Add($tip) } }
+                foreach ($face in @('Record','Stop','Finish')) { [void]$texts.Add((Get-RecordTip $face)) }
+                Require-Layout ($texts.Count -gt 60) ('Too few label texts found to check: ' + $texts.Count)
+                foreach ($t in $texts) {
+                    $why = Get-TitleCaseError $t
+                    Require-Layout ($why -eq '') ('Label text is not Title Case: [' + $t + '] at [' + $why + ']')
+                    Require-Layout (-not $t.Contains('...') -and -not $t.Contains([string][char]0x2026)) ('Label text has an ellipsis: ' + $t)
+                }
+            }
             Check-Layout ($label + ' startup fills width and fits workarea') {
                 Require-Layout ($header.Width -eq $form.ClientSize.Width) ('Header leaves blank width: header=' + $header.Width + ', client=' + $form.ClientSize.Width)
                 Require-Layout ($tabStrip.Parent -eq $header -and $tabStrip.Right -eq $header.ClientSize.Width) ('Tab strip is not the right part of the header: ' + $tabStrip.Bounds + ' in ' + $header.ClientSize)
@@ -151,7 +235,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $sizeLabel = $label + (' / client {0}x{1}' -f $form.ClientSize.Width,$form.ClientSize.Height)
                 Check-Layout ($sizeLabel + ' header is one row and every header button is reachable') {
                     $agentBefore = $btnConnectAgent.Bounds; $settingsBefore = $btnSettings.Bounds
-                    $btnDoneList.Text = 'Finished meetings (99)'
+                    $btnDoneList.Text = 'Finished Meetings (99)'
                     $script:doneListOn = $true   # the chip is made visible for the check
                     Update-AppLayout -WorkingArea $area
                     try {
@@ -197,8 +281,8 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($btnRecord.Kind -eq 'Danger' -and $btnRecord.Radius -eq 14 -and $btnRecord.StateGlyph) 'Record is not the round red state-glyph button'
                     # Ruling 19: short Record faces (glyph + one word); the long meaning is the tooltip.
                     Require-Layout ($btnRecord.Text -ceq 'Record') ('Record text: ' + $btnRecord.Text)
-                    Require-Layout ($tipControlBar.GetToolTip($btnRecord) -ceq 'Start recording') ('Record tooltip: ' + $tipControlBar.GetToolTip($btnRecord))
-                    $recTips = @{ 'Record' = 'Start recording'; 'Stop' = 'Stop and build the final transcript'; 'Finish' = 'Capture stopped: finish the recording' }
+                    Require-Layout ($tipControlBar.GetToolTip($btnRecord) -ceq 'Start Recording') ('Record tooltip: ' + $tipControlBar.GetToolTip($btnRecord))
+                    $recTips = @{ 'Record' = 'Start Recording'; 'Stop' = 'Stop and Build the Final Transcript'; 'Finish' = 'Capture Stopped: Finish the Recording' }
                     try {
                         foreach ($t in @('Stop','Finish','Record')) {
                             $btnRecord.Text = $t
@@ -216,7 +300,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($tw.Width -le $lblDuration.Width -and $tw.Height -le $lblDuration.Height + 4) ('Timer does not fit: ' + $tw + ' in ' + $lblDuration.Size)
                     # Ruling 19 fix round 1: one-word state captions, each with its long meaning as the tooltip.
                     $stateCaps = @(Get-StatePillCaptions)
-                    foreach ($cap in @('IDLE','RECORDING','LOADING','STOPPED','FINALIZING','COMPLETE','FAILED','CANCELLED')) {
+                    foreach ($cap in @('Idle','Recording','Loading','Stopped','Finalizing','Complete','Failed','Cancelled')) {
                         Require-Layout ($stateCaps -ccontains $cap) ('State pill caption missing from Get-StatePillCaptions: ' + $cap)
                     }
                     foreach ($cap in $stateCaps) {
@@ -232,13 +316,13 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         foreach ($cap in $stateCaps) {
                             Set-Pill $pillLive $cap 'busy'
                             $tip = $tipControlBar.GetToolTip($pillLive)
-                            if ($cap -ceq 'IDLE') { Require-Layout ($tip -ceq '') ('IDLE pill has a tooltip: ' + $tip) }
+                            if ($cap -ceq 'Idle') { Require-Layout ($tip -ceq '') ('IDLE pill has a tooltip: ' + $tip) }
                             else { Require-Layout ($tip.Length -gt $cap.Length) ('State pill tooltip missing for ' + $cap + ': [' + $tip + ']') }
                         }
-                        $pTip = 'Making the final transcript' + [char]0x2026 + ' 63%'
-                        Set-Pill $pillLive 'FINALIZING' 'busy' -Tip $pTip
-                        Require-Layout ($pillLive.Caption -ceq 'FINALIZING' -and $tipControlBar.GetToolTip($pillLive) -ceq $pTip) ('Finalizing progress tooltip: ' + $tipControlBar.GetToolTip($pillLive))
-                        Set-Pill $pillLag 'FINALIZING' 'busy'
+                        $pTip = 'Making the Final Transcript 63%'
+                        Set-Pill $pillLive 'Finalizing' 'busy' -Tip $pTip
+                        Require-Layout ($pillLive.Caption -ceq 'Finalizing' -and $tipControlBar.GetToolTip($pillLive) -ceq $pTip) ('Finalizing progress tooltip: ' + $tipControlBar.GetToolTip($pillLive))
+                        Set-Pill $pillLag 'Finalizing' 'busy'
                         Require-Layout ($tipControlBar.GetToolTip($pillLag) -ceq $lagTip) ('Set-Pill changed the lag pill tooltip: ' + $tipControlBar.GetToolTip($pillLag))
                     } finally { Set-Pill $pillLive $oldCap $oldTone; $pillLag.Caption = $oldLag; $pillLag.Tone = $oldLagTone }
                     # Every Set-Pill call on the Live state pill in the app uses one of those captions.
@@ -266,8 +350,8 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     $srcDot = ' ' + [char]0xB7 + ' '
                     $srcSaved = @($chkMic.Checked, $chkSys.Checked)
                     try {
-                        foreach ($srcCase in @(@($true,$true,('Mic' + $srcDot + 'Speakers')), @($false,$true,('Mic off' + $srcDot + 'Speakers')),
-                                               @($true,$false,('Mic' + $srcDot + 'Speakers off')), @($false,$false,('Mic off' + $srcDot + 'Speakers off')))) {
+                        foreach ($srcCase in @(@($true,$true,('Mic' + $srcDot + 'Speakers')), @($false,$true,('Mic Off' + $srcDot + 'Speakers')),
+                                               @($true,$false,('Mic' + $srcDot + 'Speakers Off')), @($false,$false,('Mic Off' + $srcDot + 'Speakers Off')))) {
                             $chkMic.Checked = $srcCase[0]; $chkSys.Checked = $srcCase[1]
                             Update-SourceSummary
                             Require-Layout ($lblSources.Text -ceq $srcCase[2]) ('Sources text: ' + $lblSources.Text + ', want ' + $srcCase[2])
@@ -325,7 +409,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         # Review I1: the Finished panel (and the lag banner) after Stop make the canvas taller
                         # than a short viewport, so a vertical scroll bar takes its width; the canvas minimum
                         # must still fit beside it. The harness form is never shown, so the bar is counted here.
-                        $btnBannerAction.Text = 'Switch to Small now'; $btnBannerAlt.Text = ''
+                        $btnBannerAction.Text = 'Switch to Small Now'; $btnBannerAlt.Text = ''
                         Set-DonePanel $true; Set-FeedBanner $true
                         try {
                             $vertical = ($contentViewport.AutoScrollMinSize.Height -gt $contentViewport.ClientSize.Height)
@@ -380,7 +464,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($btnCopyAi.Right -le $btnCopyAudio.Left -and $btnCopyAudio.Right -le $btnSnapshot.Left) 'Action bar buttons overlap or are out of order'
                     Require-Layout ($btnCopyAi.Width -ge [Math]::Floor(220 * $scale) -and $btnCopyAudio.Width -ge [Math]::Floor(220 * $scale)) ('Copy buttons are narrower than 220: ' + $btnCopyAi.Width + ' / ' + $btnCopyAudio.Width)
                     $zone = Get-SplitArrowZone $btnCopyAi.Width $btnCopyAi.Height
-                    foreach ($lbl in @('Copy for AI (5 min)','Copy for AI (15 min)','Copy for AI (whole meeting)')) {
+                    foreach ($lbl in @('Copy for AI (5 min)','Copy for AI (15 min)','Copy for AI (Whole Meeting)')) {
                         $glyph = Get-SplitArrowGlyphBounds $btnCopyAi.Width $btnCopyAi.Height $btnCopyAi.Font
                         Require-Layout ($zone.Contains($glyph)) ('Arrow glyph is outside the arrow hit zone for ' + $lbl)
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($lbl, $btnCopyAi.Font).Width
@@ -399,7 +483,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     # Task 19: the face follows the remembered choice. The button is sized for the longest
                     # face, so a menu pick needs no relayout; a relayout with that face keeps it fitting.
                     $oldFace = $btnCopyAudio.Text
-                    $faces = @('Copy audio (whole meeting)','Copy audio (30 min)','Copy audio (10 min)','Copy audio (5 min)','Copy audio (1 min)')
+                    $faces = @('Copy Audio (Whole Meeting)','Copy Audio (30 min)','Copy Audio (10 min)','Copy Audio (5 min)','Copy Audio (1 min)')
                     $assertFace = {
                         $zoneA = Get-SplitArrowZone $btnCopyAudio.Width $btnCopyAudio.Height
                         foreach ($face in $faces) {
@@ -409,10 +493,10 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($btnCopyAudio.Right -le $btnSnapshot.Left -and $btnSnapshot.Right -le $pnlActions.ClientSize.Width) ('Action bar does not fit the Copy audio face: ' + $btnCopyAudio.Bounds + ' / ' + $btnSnapshot.Bounds + ' in ' + $pnlActions.ClientSize)
                     }
                     try {
-                        $btnCopyAudio.Text = 'Copy audio (whole meeting)'
+                        $btnCopyAudio.Text = 'Copy Audio (Whole Meeting)'
                         & $assertFace
                         Update-AppLayout -WorkingArea $area
-                        Require-Layout ($btnCopyAudio.Text -eq 'Copy audio (whole meeting)') 'The relayout changed the face'
+                        Require-Layout ($btnCopyAudio.Text -eq 'Copy Audio (Whole Meeting)') 'The relayout changed the face'
                         & $assertFace
                     } finally { $btnCopyAudio.Text = $oldFace; Update-AppLayout -WorkingArea $area }
                 }
@@ -454,6 +538,19 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($lblStreamInfo.Bottom -le $txtLiveFeed.Top -and -not $lblStreamInfo.Bounds.IntersectsWith($txtLiveFeed.Bounds)) ('Stream info overlaps the transcript: ' + $lblStreamInfo.Bounds + ' vs ' + $txtLiveFeed.Bounds)
                     Require-Layout ($lblStreamInfo.Width -ge [Math]::Floor(240 * $scale)) ('Stream info too narrow: ' + $lblStreamInfo.Width)
                     Require-Layout ($lblStreamInfo.Height -ge $lblStreamInfo.Font.Height) ('Stream info is not one full line: ' + $lblStreamInfo.Height)
+                    # Ruling 28: a caption too long for the line is cut at a word with no glyph; the whole text is the tooltip.
+                    Require-Layout (-not $lblStreamInfo.AutoEllipsis) 'The stream info still cuts its text with an ellipsis'
+                    $longInfo = 'Audio kept. ' + ('The final transcript could not be started because C:\Users\Someone\Videos\Captures\A Long Meeting Folder Name could not be read. ' * 3).Trim()
+                    try {
+                        Set-FitText $lblStreamInfo $longInfo $tipControlBar
+                        $shown = $lblStreamInfo.Text
+                        Require-Layout ($shown.Length -lt $longInfo.Length -and $longInfo.StartsWith($shown) -and $longInfo[$shown.Length] -eq ' ') ('The long caption is not cut at a word: [' + $shown + ']')
+                        Require-Layout (-not $shown.EndsWith('...') -and -not $shown.EndsWith([string][char]0x2026)) ('The cut caption ends in an ellipsis: ' + $shown)
+                        Require-Layout ([Windows.Forms.TextRenderer]::MeasureText($shown, $lblStreamInfo.Font).Width -le $lblStreamInfo.ClientSize.Width) ('The cut caption does not fit: ' + $shown)
+                        Require-Layout ($tipControlBar.GetToolTip($lblStreamInfo) -ceq $longInfo) 'The cut caption has no tooltip with the whole text'
+                        Set-FitText $lblStreamInfo 'Live Engine: Basic (Slower)' $tipControlBar
+                        Require-Layout ($lblStreamInfo.Text -ceq 'Live Engine: Basic (Slower)' -and $tipControlBar.GetToolTip($lblStreamInfo) -ceq '') ('A caption that fits is changed or keeps a tooltip: ' + $lblStreamInfo.Text)
+                    } finally { Set-FitText $lblStreamInfo '' $tipControlBar }
                 }
                 Check-Layout ($sizeLabel + ' banner area sits between the control bar and the transcript') {
                     # Task 19 (replaces the banner part of Task 7's check): the warning row and the note
@@ -478,10 +575,10 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($txtLiveFeed.Height -ge [Math]::Floor(160 * $scale)) ('Transcript collapsed under the banner area: ' + $txtLiveFeed.Bounds)
                         Require-Layout ($contentViewport.AutoScrollMinSize.Height -ge $pnlLive.Height + [Math]::Floor(20 * $scale)) 'The Live canvas is not reachable with a lower margin under the banner area'
                     }
-                    $btnBannerAction.Text = 'Switch to Small now'; $btnBannerAlt.Text = 'No'
+                    $btnBannerAction.Text = 'Switch to Small Now'; $btnBannerAlt.Text = 'No'
                     try {
                         Set-FeedBanner $true
-                        Show-Toast ('Writing the audio' + [char]0x2026 + ' 40%')
+                        Show-Toast 'Writing Audio 40%'
                         & $assertArea -Rows @($pnlBanner, $lblToast)
                         $inner = @($lblBanner,$btnBannerAlt,$btnBannerAction,$btnBannerClose)
                         foreach ($c in $inner) {
@@ -497,7 +594,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         }
                         Require-Layout ($lblBanner.Width -ge [Math]::Floor(240 * $scale)) ('Banner text area too narrow: ' + $lblBanner.Width)
                         $lineH = [Math]::Max([Math]::Round(32 * $scale), $lblToast.Font.Height + [Math]::Round(8 * $scale))
-                        Require-Layout ($lblToast.AutoEllipsis -and $lblToast.Height -ge $lblToast.Font.Height -and $lblToast.Height -le $lineH) ('Note row is not one line: ' + $lblToast.Bounds)
+                        Require-Layout (-not $lblToast.AutoEllipsis -and $lblToast.Height -ge $lblToast.Font.Height -and $lblToast.Height -le $lineH) ('A short note is not one line: ' + $lblToast.Bounds)
                         Require-Layout ($lblToast.Width -ge [Math]::Floor(240 * $scale)) ('Note row too narrow: ' + $lblToast.Width)
                         Set-FeedBanner $false
                         & $assertArea -Rows @($lblToast)
@@ -505,6 +602,41 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($cardFeed.Top -eq $pnlControl.Bottom -and $cardFeed.Bounds -eq $oldCard) ('Transcript card did not move back: ' + $cardFeed.Bounds + ' vs ' + $oldCard)
                     Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed) ('Transcript did not move back: ' + $txtLiveFeed.Bounds + ' vs ' + $oldFeed)
                     Require-Layout ($pnlLive.Height -eq $oldCanvas -and $pnlActions.Bounds -eq $oldActions) ('Canvas did not shrink back: ' + $pnlLive.Height + ' vs ' + $oldCanvas)
+                }
+                Check-Layout ($sizeLabel + ' banner and note wrap a long text whole (Ruling 28)') {
+                    $wrap = [Windows.Forms.TextFormatFlags]'WordBreak,TextBoxControl,NoPrefix'
+                    $longOffer = 'Make the final transcript for ' + ('Quarterly planning review with the regional sales and operations teams ' * 5).Trim() + '?'
+                    $longNote = 'Could Not Copy the Audio: ' + ('The process cannot access the file because it is being used by another process. ' * 4).Trim()
+                    $oldCard = $cardFeed.Bounds; $oldFeed = $txtLiveFeed.Bounds
+                    try {
+                        $lblBanner.Text = $longOffer; $btnBannerAction.Text = 'Yes'; $btnBannerAlt.Text = 'No'
+                        Set-FeedBanner $true
+                        Show-Toast $longNote
+                        foreach ($l in @($lblBanner, $lblToast)) {
+                            Require-Layout (-not $l.AutoEllipsis) ('A banner row still cuts its text with an ellipsis: ' + $l.Name)
+                            $room = $l.ClientSize.Width - $l.Padding.Horizontal
+                            $need = [Windows.Forms.TextRenderer]::MeasureText($l.Text, $l.Font, [Drawing.Size]::new($room, [int]::MaxValue), $wrap)
+                            Require-Layout ($need.Height -le $l.ClientSize.Height - $l.Padding.Vertical) ('A long banner row text is clipped: needs ' + $need + ' in ' + $l.ClientSize)
+                        }
+                        Require-Layout ($lblBanner.Text -ceq $longOffer -and $lblToast.Text -ceq $longNote) 'A long banner row text was changed'
+                        # The long offer needs more than one line, and the banner keeps room for all of them
+                        # (it grows past 40 px when they need more).
+                        $needB = [Windows.Forms.TextRenderer]::MeasureText($lblBanner.Text, $lblBanner.Font, [Drawing.Size]::new($lblBanner.ClientSize.Width, [int]::MaxValue), $wrap)
+                        Require-Layout ($needB.Height -gt $lblBanner.Font.Height) ('The long offer is not wrapped: ' + $needB + ' at ' + $lblBanner.ClientSize)
+                        Require-Layout ($pnlBanner.Height -ge [Math]::Max([Math]::Round(40 * $scale), $needB.Height + [Math]::Round(12 * $scale))) ('The banner did not grow for a long text: ' + $pnlBanner.Bounds + ' needs ' + $needB)
+                        foreach ($b in @($btnBannerAction, $btnBannerAlt, $btnBannerClose)) {
+                            Require-Layout ($b.Top -ge 0 -and $b.Bottom -le $pnlBanner.ClientSize.Height -and -not $b.Bounds.IntersectsWith($lblBanner.Bounds)) ('A banner button is clipped or covers the text: ' + $b.Bounds)
+                        }
+                        Require-Layout ($pnlBanner.Bottom -le $lblToast.Top -and $lblToast.Bottom -le $cardFeed.Top) ('The grown rows overlap: ' + $pnlBanner.Bounds + ' / ' + $lblToast.Bounds + ' / ' + $cardFeed.Bounds)
+                        Require-Layout ($txtLiveFeed.Height -ge [Math]::Floor(160 * $scale)) ('Transcript collapsed under the grown rows: ' + $txtLiveFeed.Bounds)
+                        # A short text brings the rows back to one line.
+                        $lblBanner.Text = 'Live is falling behind (16 s).'
+                        Show-Toast 'Copied: Last 5 min'
+                        Require-Layout ($pnlBanner.Height -eq [Math]::Round(40 * $scale)) ('The banner kept its grown height: ' + $pnlBanner.Bounds)
+                        $lineH = [Math]::Max([Math]::Round(32 * $scale), $lblToast.Font.Height + [Math]::Round(8 * $scale))
+                        Require-Layout ($lblToast.Height -le $lineH) ('The note kept its grown height: ' + $lblToast.Bounds)
+                    } finally { Hide-Toast; Set-FeedBanner $false; $lblBanner.Text = ''; $btnBannerAction.Text = ''; $btnBannerAlt.Text = '' }
+                    Require-Layout ($cardFeed.Bounds -eq $oldCard -and $txtLiveFeed.Bounds -eq $oldFeed) ('The transcript did not move back: ' + $cardFeed.Bounds + ' ' + $txtLiveFeed.Bounds)
                 }
                 Check-Layout ($sizeLabel + ' toast never covers the transcript') {
                     try {
@@ -527,11 +659,11 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 Check-Layout ($sizeLabel + ' Finished panel fits') {
                     $gap = [Math]::Floor(8 * $scale)
                     $oldFeed = $txtLiveFeed.Bounds; $oldCanvas = $pnlLive.Height; $oldActions = $pnlActions.Bounds
-                    $lblDoneTitle.Text = [string][char]0x2713 + ' Recording finished ' + [char]0xB7 + ' 42:10'
-                    $lblDoneProgress.Text = 'Making the final transcript' + [char]0x2026 + ' 63%'
+                    $lblDoneTitle.Text = [string][char]0x2713 + ' Recording Finished ' + [char]0xB7 + ' 42:10'
+                    $lblDoneProgress.Text = 'Making the Final Transcript 63%'
                     # Residual ui M2: the longest list (every item, the longer prefix), built the way Update-DonePanel builds it.
-                    $doneItems = @('Audio (.wav)','Final transcript (.txt)','Live notes (transcript.md + status + metrics)','Snapshots','Screen recording (.mp4)')
-                    $lblDoneFiles.Text = Format-DoneFilesText 'Will move: ' $doneItems
+                    $doneItems = @('Audio (.wav)','Final Transcript (.txt)','Live Notes (transcript.md + Status + Metrics)','Snapshots','Screen Recording (.mp4)')
+                    $lblDoneFiles.Text = Format-DoneFilesText 'Will Move: ' $doneItems
                     $inner = @($lblDoneTitle,$lblDoneCost,$lblDoneProgress,$lblDoneNameCap,$txtDoneName,$lblDoneFolderCap,$txtDoneFolder,$btnDoneBrowse,$lblDoneFiles,$btnDoneSave,$btnDoneOpen,$btnDoneNew)
                     $assertPanel = {
                         Require-Layout ($pnlDone.Parent -eq $cardFeed) 'Finished panel is not in the feed card'
@@ -566,6 +698,16 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($txtDoneName.Width -ge [Math]::Floor(200 * $scale)) ('Name field too narrow: ' + $txtDoneName.Width)
                         Require-Layout ($txtDoneFolder.Width -ge [Math]::Floor(160 * $scale)) ('Folder field too narrow: ' + $txtDoneFolder.Width)
                         Require-Layout ($lblDoneTitle.Width -ge [Math]::Floor(240 * $scale)) ('Panel title too narrow: ' + $lblDoneTitle.Width)
+                        # Ruling 28: the title, the cost and the progress line are never cut (no ellipsis): the title
+                        # row holds the widest title and cost, and the progress line wraps.
+                        foreach ($c in @($lblDoneTitle, $lblDoneCost, $lblDoneProgress)) { Require-Layout (-not $c.AutoEllipsis) ('A panel label still cuts with an ellipsis: ' + $c.Text) }
+                        foreach ($c in @($lblDoneTitle, $lblDoneCost)) {
+                            if (-not $c.Text) { continue }
+                            $tw = [Windows.Forms.TextRenderer]::MeasureText($c.Text, $c.Font).Width
+                            Require-Layout ($tw -le $c.ClientSize.Width) ('Panel title row text does not fit: ' + $c.Text + ' ' + $tw + ' in ' + $c.ClientSize.Width)
+                        }
+                        $progNeed = [Windows.Forms.TextRenderer]::MeasureText($lblDoneProgress.Text, $lblDoneProgress.Font, [Drawing.Size]::new($lblDoneProgress.ClientSize.Width, [int]::MaxValue), [Windows.Forms.TextFormatFlags]'WordBreak,TextBoxControl,NoPrefix')
+                        Require-Layout ($progNeed.Height -le $lblDoneProgress.ClientSize.Height) ('The progress line is clipped: needs ' + $progNeed + ' in ' + $lblDoneProgress.ClientSize)
                         # Spec 5.4 and Ruling 28: the file list is never cut and never ends in an ellipsis. It wraps
                         # between items (each item whole on one line) and the panel grows to hold every line.
                         Require-Layout (-not $lblDoneFiles.AutoEllipsis) 'The file list still cuts its text with an ellipsis'
@@ -582,7 +724,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         & $assertPanel
                         # With the lag banner too (Task 19): the banner sits in the Live canvas between the
                         # control bar and the transcript card; inside the card the panel sits above the transcript.
-                        $btnBannerAction.Text = 'Switch to Small now'; $btnBannerAlt.Text = ''
+                        $btnBannerAction.Text = 'Switch to Small Now'; $btnBannerAlt.Text = ''
                         Set-FeedBanner $true
                         try {
                             & $assertPanel
@@ -609,10 +751,18 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         try { & $assertPanel } finally { Set-DonePanel $false }
                     } finally { $lblDoneFiles.Font = $hostFilesFont; $realFilesFont.Dispose() }
                     Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed -and $pnlLive.Height -eq $oldCanvas) ('The larger list text left the transcript moved: ' + $txtLiveFeed.Bounds)
+                    # The widest title (an hour-long meeting), the widest cost, and a long progress sentence.
+                    $lblDoneTitle.Text = [string][char]0x2713 + ' Recording Finished ' + [char]0xB7 + ' 10:42:10'
+                    $lblDoneCost.Text = 'Cloud: ~$99.99 (Estimate)'; $lblDoneCost.Visible = $true
+                    $lblDoneProgress.Text = 'The move did not finish: the file is in use by another process. It will be finished or undone the next time the app opens; do not touch the files in C:\Users\Someone\Videos\Captures\Transcript\December\12142026\WEEKLY METRICS REVIEW until then.'
+                    try {
+                        Set-DonePanel $true
+                        try { & $assertPanel } finally { Set-DonePanel $false }
+                    } finally { $lblDoneCost.Text = ''; $lblDoneCost.Visible = $false }
                 }
                 Check-Layout ($sizeLabel + ' finished meetings chip fits the tab strip') {
                     $agentBefore = $btnConnectAgent.Bounds; $settingsBefore = $btnSettings.Bounds
-                    $btnDoneList.Text = 'Finished meetings (99)'
+                    $btnDoneList.Text = 'Finished Meetings (99)'
                     $script:doneListOn = $true
                     Update-AppLayout -WorkingArea $area
                     try {
@@ -705,24 +855,37 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         }
                     }
                     Require-Layout (@($cmbLiveThreads.Items) -join ',' -ceq 'Automatic,4,5,6,7,8,9,10,11,12') ('Live threads items: ' + (@($cmbLiveThreads.Items) -join ','))
-                    Require-Layout ($lblEngineLocked.Text -ceq 'Can be changed after recording') ('Locked label text: ' + $lblEngineLocked.Text)
+                    Require-Layout ($lblEngineLocked.Text -ceq 'Can Be Changed After Recording') ('Locked label text: ' + $lblEngineLocked.Text)
+                    # Ruling 28: the one-line Settings labels fit whole (their longest text) and never cut with a glyph.
+                    $oldEngine = $lblEngine.Text
+                    try {
+                        $lblEngine.Text = '99 Models  |  99 Threads  |  FFmpeg: Not Found'
+                        foreach ($l in @($lblEngineLocked, $lblEngine, $lblSrcHint)) {
+                            Require-Layout (-not $l.AutoEllipsis) ('A Settings label still cuts with an ellipsis: ' + $l.Text)
+                            if (-not $l.Text) { continue }
+                            $tw = [Windows.Forms.TextRenderer]::MeasureText($l.Text, $l.Font).Width
+                            Require-Layout ($tw -le $l.ClientSize.Width) ('A Settings label does not fit: ' + $l.Text + ' ' + $tw + ' in ' + $l.ClientSize.Width)
+                        }
+                    } finally { $lblEngine.Text = $oldEngine }
+                    $hint = '2 Playback and 3 Recording Device(s) Detected'
+                    Require-Layout ([Windows.Forms.TextRenderer]::MeasureText($hint, $lblSrcHint.Font).Width -le $lblSrcHint.ClientSize.Width) ('The device count does not fit: ' + $lblSrcHint.ClientSize.Width)
                     # Task 24: the cloud controls of the Live engine section, their text whole and in order.
-                    Require-Layout ($rdoEngineLocal.Text -ceq 'Local (free, on this PC)' -and $rdoEngineLocal.Checked) ('Local radio: ' + $rdoEngineLocal.Text)
-                    Require-Layout ($rdoEngineCloud.Text -ceq ('Cloud ' + [char]0x2013 + ' Soniox (paid, faster)') -and -not $rdoEngineCloud.Checked) ('Cloud radio: ' + $rdoEngineCloud.Text)
+                    Require-Layout ($rdoEngineLocal.Text -ceq 'Local (Free, on This PC)' -and $rdoEngineLocal.Checked) ('Local radio: ' + $rdoEngineLocal.Text)
+                    Require-Layout ($rdoEngineCloud.Text -ceq ('Cloud ' + [char]0x2013 + ' Soniox (Paid, Faster)') -and -not $rdoEngineCloud.Checked) ('Cloud radio: ' + $rdoEngineCloud.Text)
                     Require-Layout ($txtCloudKey.UseSystemPasswordChar -and $txtCloudKey.ShortcutsEnabled) 'The key field is not masked with shortcuts on'
-                    Require-Layout ($lnkCloudTerms -is [Windows.Forms.LinkLabel] -and $lnkCloudTerms.Text -ceq 'Soniox terms') ('Terms link: ' + $lnkCloudTerms.Text)
+                    Require-Layout ($lnkCloudTerms -is [Windows.Forms.LinkLabel] -and $lnkCloudTerms.Text -ceq 'Soniox Terms') ('Terms link: ' + $lnkCloudTerms.Text)
                     Require-Layout ($lblCloudKeyStatus.Text -eq '') ('Key status is set in the shell: ' + $lblCloudKeyStatus.Text)
                     foreach ($r in @($rdoEngineLocal, $rdoEngineCloud, $lnkCloudTerms)) {
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($r.Text, $r.Font).Width
                         Require-Layout ($tw -le $r.Width) ('Text does not fit: ' + $r.Text + ' needs ' + $tw + ' in ' + $r.Width)
                     }
-                    foreach ($pair in @(@($btnCloudKeyShow, 'Show'), @($btnCloudKeyShow, 'Hide'), @($btnCloudKeyTest, 'Test'), @($btnCloudKeyDelete, 'Delete key'))) {
+                    foreach ($pair in @(@($btnCloudKeyShow, 'Show'), @($btnCloudKeyShow, 'Hide'), @($btnCloudKeyTest, 'Test'), @($btnCloudKeyDelete, 'Delete Key'))) {
                         $tw = Get-AppButtonContentWidth $pair[0] $pair[1]
                         Require-Layout ($tw -le $pair[0].Width - [Math]::Floor(12 * $scale)) ('Button text does not fit: ' + $pair[1] + ' needs ' + $tw + ' in ' + $pair[0].Width)
                     }
                     Require-Layout ($rdoEngineLocal.Bottom -le $rdoEngineCloud.Top -and $rdoEngineCloud.Bottom -le $txtCloudKey.Top -and $txtCloudKey.Bottom -le $btnCloudKeyTest.Top -and $btnCloudKeyTest.Bottom -le $lnkCloudTerms.Top -and $lnkCloudTerms.Bottom -le $lblCloudKeyStatus.Top -and $lblCloudKeyStatus.Bottom -le $cmbLiveModel.Top) 'Live engine rows are out of order'
                     Require-Layout ($txtCloudKey.Right -le $btnCloudKeyShow.Left -and $btnCloudKeyTest.Right -le $btnCloudKeyDelete.Left) 'Live engine row items are out of order'
-                    Require-Layout ($secLang.CardTitle -ceq 'Language and vocabulary') ('Language section title: ' + $secLang.CardTitle)
+                    Require-Layout ($secLang.CardTitle -ceq 'Language and Vocabulary') ('Language section title: ' + $secLang.CardTitle)
                     Require-Layout ($btnSettings.Parent -eq $tabStrip) 'Settings button is not in the tab strip'
                     try {
                         Show-SettingsPanel -Section 'engine'
