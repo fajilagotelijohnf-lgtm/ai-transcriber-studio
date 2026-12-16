@@ -20,6 +20,12 @@ Add-Type -Path $engineDll
 # The ScreenTools block too: the transcript feed keeps its view with ScreenTools.FeedNative (Task 20).
 $stBlocks=[regex]::Matches($source,"Add-Type (?:-ReferencedAssemblies [^\r\n]+ )?-TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@")
 if(-not ('ScreenTools.HotkeyWindow' -as [type])){Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition $stBlocks[1].Groups[1].Value}
+# The third block (Task 24, DPAPI key storage), found by its guard marker.
+$ckAt=$source.IndexOf("PSTypeName]'CloudKey.KeyStore'")
+if($ckAt -gt 0 -and -not ('CloudKey.KeyStore' -as [type])){
+ $ck=[regex]::Match($source.Substring($ckAt),"-TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@")
+ if($ck.Success){Add-Type -ReferencedAssemblies System.Security -TypeDefinition $ck.Groups[1].Value}
+}
 
 # Test-only fake whisper-server (same as tests\Test-LiveEngine.ps1).
 Add-Type -TypeDefinition @'
@@ -104,6 +110,8 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'ConvertFrom-RangeTime','Get-RangeTimeText','Get-RangeDurationText','Get-RangeLineIndex','Get-RangeTextSample','New-AudioRangeDialog','Update-RangeDialog','Sync-RangeFromHandles','Sync-RangeFromText',
  'Set-RangeHandle','Set-RangeNow','Invoke-RangeAll','Complete-AudioRangeDialog','Get-RangeBarX','Get-RangeBarSample','Invoke-RangeBarMouse','Invoke-RangeBarPaint','Show-AudioRangeDialog',
  'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
+ 'Get-CloudEndpoint','Get-CloudKeyPresent','Get-CloudKeyStatusText','Update-CloudKeyStatus','Get-CloudNoticeText','Set-EngineChoice','Sync-EngineRadios',
+ 'Invoke-CloudKeyTest','Step-CloudKeyTest','Remove-CloudKey','Test-CloudKeyCopyKey','Initialize-CloudKeyBox','Switch-CloudKeyShown',
  'Update-LevelDots',
  'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
  'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText','Invoke-FeedCaretPick')
@@ -136,6 +144,14 @@ $lblToast=New-Object Windows.Forms.Label;$lblToast.Visible=$false   # Task 19 no
 $cmbLiveThreads=New-Object Windows.Forms.ComboBox;[void]$cmbLiveThreads.Items.AddRange(@('Automatic','4','5','6','7','8','9','10','11','12'))
 $lblEngineLocked=New-Object Windows.Forms.Label;$lblEngineLocked.Visible=$false
 $cmbDefaultLang=New-Object Windows.Forms.ComboBox
+# Task 24 cloud controls of the Live engine section. Parentless, so each radio keeps what was set.
+$rdoEngineLocal=New-Object Windows.Forms.RadioButton;$rdoEngineLocal.Checked=$true;$rdoEngineCloud=New-Object Windows.Forms.RadioButton
+$txtCloudKey=New-Object Windows.Forms.TextBox;$txtCloudKey.UseSystemPasswordChar=$true
+$btnCloudKeyShow=New-Object Windows.Forms.Button;$btnCloudKeyShow.Text='Show';$btnCloudKeyTest=New-Object Windows.Forms.Button;$btnCloudKeyDelete=New-Object Windows.Forms.Button
+$lblCloudKeyStatus=New-Object Windows.Forms.Label
+$cloudProbeTimer=New-Object Windows.Forms.Timer;$cloudProbeTimer.Interval=200
+$script:CloudKeyPath=Join-Path $fixture 'appdata\AITranscriberStudio\cloud-key.bin'   # never the real %LOCALAPPDATA%
+$script:liveEngineChoice='local'
 $picLevels=New-Object Windows.Forms.PictureBox   # Task 18 control bar level dots
 # Task 20 transcript floats and menu. Parentless, so Visible reads back what was set; the click is wired as the app wires it.
 $btnNewLines=New-Object Windows.Forms.Button;$btnNewLines.Visible=$false;$btnNewLines.Add_Click({Invoke-FeedNewLines})
@@ -1299,12 +1315,9 @@ Check 'small.en gets no live label' {
  Require ((Get-LiveModelLabel (New-CatModel 'ggml-large-v3-turbo-q5_0.bin' 4 'Large-v3-turbo-q5_0 (Multilingual)  -  547 MB')).EndsWith($slowSuffix)) 'large not labelled slow'
 }
 
-Check 'prompt dialogs fit at every scale' {
+# The Task 3 prompt-fit check: each case's text and buttons, unshown, at 100-200 % scale.
+function Assert-PromptFits($cases){
  $FontUI=New-Object Drawing.Font('Segoe UI',9)
- $cases=@(
-  @{Text='Medium ay mabagal para sa live sa PC na ito. Gamitin ang Small para sa live? (Medium pa rin sa final transcript)';Buttons=@('Oo','Hindi')},
-  @{Text=('May final transcript pang ginagawa ({0}). Isara pa rin? Ang audio at live notes ay naka-save na; ang final transcript ay hindi matatapos.' -f 2);Buttons=@('Isara','Huwag isara')}
- )
  foreach($case in $cases){
   foreach($k in @(1.0,1.25,1.5,2.0)){
    $f=New-AppPromptForm -Text $case.Text -Buttons $case.Buttons
@@ -1327,6 +1340,12 @@ Check 'prompt dialogs fit at every scale' {
    }finally{$f.Dispose()}
   }
  }
+}
+Check 'prompt dialogs fit at every scale' {
+ Assert-PromptFits @(
+  @{Text='Medium ay mabagal para sa live sa PC na ito. Gamitin ang Small para sa live? (Medium pa rin sa final transcript)';Buttons=@('Oo','Hindi')},
+  @{Text=('May final transcript pang ginagawa ({0}). Isara pa rin? Ang audio at live notes ay naka-save na; ang final transcript ay hindi matatapos.' -f 2);Buttons=@('Isara','Huwag isara')}
+ )
 }
 
 # ---- Copy for AI / Copy audio (Task 10) ----
@@ -1472,6 +1491,7 @@ Check 'hotkey window counts presses and reports conflicts' {
  Require ($blocks.Count -ge 2) 'second Add-Type block missing'
  Require ($blocks[0].Groups[1].Value.Contains('namespace AudioEngine')) 'first block is not AudioEngine'
  Require ($blocks[1].Groups[1].Value.Contains('namespace ScreenTools')) 'second block is not ScreenTools'
+ Require ($blocks.Count -ge 3 -and $blocks[2].Groups[1].Value.Contains('namespace CloudKey')) 'third block is not CloudKey'
  if(-not ('ScreenTools.HotkeyWindow' -as [type])){Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition $blocks[1].Groups[1].Value}
  $a=New-Object ScreenTools.HotkeyWindow;$b=New-Object ScreenTools.HotkeyWindow
  try{
@@ -3418,6 +3438,241 @@ Check 'the banner settings action opens the Live engine section' {
   Invoke-BannerAction
   Require ($script:t17Section -eq 'engine') "opened [$($script:t17Section)]"
  }finally{$script:bannerMode=$savedMode;$script:bannerAction=$savedAction}
+}
+
+# ---- Task 24: cloud key storage and the Live engine settings ----
+$script:t24Notice=@('The meeting audio is sent to Soniox over the internet.','About $0.12 per hour, billed to your own Soniox account.',
+ 'Ask the people in the meeting for permission.','Soniox says real-time audio is not stored and not used for training. See their terms.') -join "`r`n"
+function Reset-CloudKeyFixture{
+ [void][CloudKey.KeyStore]::Delete($script:CloudKeyPath)
+ $txtCloudKey.Text='';$lblCloudKeyStatus.Text='';$script:liveEngineChoice='local';$script:recordingSessionActive=$false
+ $rdoEngineLocal.Checked=$true;$rdoEngineCloud.Checked=$false
+ $script:PromptLog=New-Object Collections.ArrayList;$script:PromptAnswers=@{}
+}
+Check 'DPAPI round-trip and the file never contains the key' {
+ $p=Join-Path $fixture 'dpapi\sub folder\cloud-key.bin'
+ [CloudKey.KeyStore]::Save($p,'sk-test-ABC123')
+ Require ([IO.File]::Exists($p)) 'no key file'
+ Require ([CloudKey.KeyStore]::Exists($p)) 'Exists is false after Save'
+ $raw=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($p))
+ foreach($form in @([Text.Encoding]::ASCII,[Text.Encoding]::Unicode)){
+  $needle=[Text.Encoding]::GetEncoding(28591).GetString($form.GetBytes('sk-test-ABC123'))
+  Require (-not $raw.Contains($needle)) "the file holds the key as $($form.EncodingName)"
+ }
+ Require ([CloudKey.KeyStore]::Load($p) -ceq 'sk-test-ABC123') 'Load did not give the key back'
+ [CloudKey.KeyStore]::Save($p,'sk-test-XYZ789')
+ Require ([CloudKey.KeyStore]::Load($p) -ceq 'sk-test-XYZ789') 'a second Save did not replace the key'
+ Require (@(Get-ChildItem -LiteralPath (Split-Path $p) -File).Count -eq 1) ('leftover files: '+((Get-ChildItem -LiteralPath (Split-Path $p) -File|ForEach-Object Name) -join ','))
+ [IO.File]::WriteAllBytes(($p+'.bad'),[byte[]](1,2,3,4))
+ Require ($null -eq [CloudKey.KeyStore]::Load($p+'.bad')) 'an undecryptable file did not load as null'
+ Require ([CloudKey.KeyStore]::Delete($p)) 'Delete returned false'
+ Require ($null -eq [CloudKey.KeyStore]::Load($p) -and -not [CloudKey.KeyStore]::Exists($p)) 'the key is still there after Delete'
+ Require ($null -eq [CloudKey.KeyStore]::Load((Join-Path $fixture 'dpapi\missing.bin'))) 'a missing file did not load as null'
+}
+Check 'engine choice resets to Local at start' {
+ $a=$source.IndexOf('#  STATE');$b=$source.IndexOf('#  SMALL HELPERS',$a)
+ Require ($a -gt 0 -and $b -gt $a) 'STATE not found'
+ Require ($source.Substring($a,$b-$a).Contains("`$script:liveEngineChoice = 'local'")) 'STATE does not set the choice to local'
+ Require ($source.Substring($a,$b-$a).Contains("`$script:CloudKeyPath = Join-Path `$env:LOCALAPPDATA 'AITranscriberStudio\cloud-key.bin'")) 'STATE has no cloud key path'
+ $d=[regex]::Match($source,'\$script:Settings = @\{[\s\S]*?\n\}')
+ Require ($d.Success) 'settings defaults not found'
+ Require (-not ($d.Value -match '(?i)\b\w*engine\w*\s*=')) 'the settings defaults hold an engine key'
+ Require ($d.Value -match 'CloudNoticeAccepted = \$false') 'CloudNoticeAccepted is not a settings default'
+ $set=[regex]::Matches($source,"\`$script:liveEngineChoice\s*=\s*'cloud'")
+ Require ($set.Count -eq 1) "cloud assignments: $($set.Count)"
+ $fn=$functions|Where-Object Name -eq 'Set-EngineChoice'|Select-Object -First 1
+ Require ($null -ne $fn -and $set[0].Index -gt $fn.Extent.StartOffset -and $set[0].Index -lt $fn.Extent.EndOffset) 'the cloud assignment is not inside Set-EngineChoice'
+ Require ($source.Contains("`$rdoEngineLocal.Checked = `$true")) 'the Local radio is not checked at start'
+}
+Check 'turning cloud on needs a key and the notice' {
+ $savedSettings=$script:Settings
+ try{
+  Reset-CloudKeyFixture
+  $script:Settings=@{CloudNoticeAccepted=$false}
+  Require ((Set-EngineChoice -Choice 'cloud') -eq 'local') 'no key: not local'
+  Require ($lblCloudKeyStatus.Text -ceq 'Enter a Soniox API key first.') "no key status [$($lblCloudKeyStatus.Text)]"
+  Require ($script:liveEngineChoice -eq 'local' -and $rdoEngineLocal.Checked -and -not $rdoEngineCloud.Checked) 'no key: the radios moved'
+  Require ($script:PromptLog.Count -eq 0) 'no key: the notice was asked'
+  $txtCloudKey.Text='sk-test-typed1';$script:PromptAnswers=@{'cloud-notice'='Decline'}
+  Require ((Set-EngineChoice -Choice 'cloud') -eq 'local') 'Decline: not local'
+  Require ($script:PromptLog -contains 'cloud-notice') 'Decline: no notice'
+  Require (-not $script:Settings.CloudNoticeAccepted -and $script:liveEngineChoice -eq 'local' -and $rdoEngineLocal.Checked) 'Decline changed the choice'
+  Require ($txtCloudKey.Text -eq '' -and [CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-typed1') 'the typed key was not saved and cleared'
+  Require ($lblCloudKeyStatus.Text -ceq 'Key saved') "status after save [$($lblCloudKeyStatus.Text)]"
+  $script:PromptAnswers=@{'cloud-notice'='Accept'}
+  Require ((Set-EngineChoice -Choice 'cloud') -eq 'cloud') 'Accept: not cloud'
+  Require ($script:Settings.CloudNoticeAccepted -eq $true) 'CloudNoticeAccepted not set'
+  Require ($script:liveEngineChoice -eq 'cloud' -and $rdoEngineCloud.Checked -and -not $rdoEngineLocal.Checked) 'Accept: the radios do not show Cloud'
+  $saved=Get-Content -LiteralPath $SettingsPath -Raw|ConvertFrom-Json
+  Require ($saved.CloudNoticeAccepted -eq $true) 'the accepted notice was not exported'
+  Require (-not (Get-Content -LiteralPath $SettingsPath -Raw).Contains('sk-test')) 'settings.json holds the key'
+  Require ([CloudKey.KeyStore]::Load($script:CloudKeyPath) -ceq 'sk-test-typed1') 'the key is not at CloudKeyPath'
+  $n=@($script:PromptLog|Where-Object{$_ -eq 'cloud-notice'}).Count
+  Require ((Set-EngineChoice -Choice 'local') -eq 'local' -and $rdoEngineLocal.Checked) 'back to local failed'
+  Require ((Set-EngineChoice -Choice 'cloud') -eq 'cloud') 'second enable: not cloud'
+  Require (@($script:PromptLog|Where-Object{$_ -eq 'cloud-notice'}).Count -eq $n) 'the notice was asked a second time'
+  # Never from Local to Cloud while a recording runs.
+  [void](Set-EngineChoice -Choice 'local');$script:recordingSessionActive=$true
+  Require ((Set-EngineChoice -Choice 'cloud') -eq 'local' -and $script:liveEngineChoice -eq 'local') 'cloud turned on during a recording'
+ }finally{$script:Settings=$savedSettings;Reset-CloudKeyFixture}
+}
+Check 'cloud notice text is exact' {
+ Require ((Get-CloudNoticeText) -ceq $script:t24Notice) "notice [$(Get-CloudNoticeText)]"
+ $fn=$functions|Where-Object Name -eq 'Set-EngineChoice'|Select-Object -First 1
+ Require ($fn.Extent.Text -match "Show-AppPrompt -Id 'cloud-notice' -Text \(Get-CloudNoticeText\) -Buttons @\('Accept', 'Decline'\)") 'Set-EngineChoice does not ask the notice with Accept / Decline'
+}
+Check 'Delete key removes the key' {
+ try{
+  Reset-CloudKeyFixture
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-del')
+  $script:liveEngineChoice='cloud';$rdoEngineCloud.Checked=$true;$rdoEngineLocal.Checked=$false;$txtCloudKey.Text='sk-test-typed'
+  Remove-CloudKey
+  Require (-not [IO.File]::Exists($script:CloudKeyPath) -and -not (Get-CloudKeyPresent)) 'the key file is still there'
+  Require ($script:liveEngineChoice -eq 'local' -and $rdoEngineLocal.Checked -and -not $rdoEngineCloud.Checked) 'the choice is not local'
+  Require ($lblCloudKeyStatus.Text -ceq 'No key') "status [$($lblCloudKeyStatus.Text)]"
+  Require ($txtCloudKey.Text -eq '') 'the typed key is still in the field'
+ }finally{Reset-CloudKeyFixture}
+}
+Check 'Test key reports the plain message' {
+ if(-not ('RejectingSoniox' -as [type])){
+  Add-Type -TypeDefinition @'
+using System;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+// A Soniox stand-in on 127.0.0.1 that answers every upgrade request with one HTTP status (Test-CloudEngine's RejectCode).
+public sealed class RejectingSoniox : IDisposable
+{
+    readonly HttpListener _l = new HttpListener();
+    public readonly int Port; public readonly int Code; public int Requests;
+    public RejectingSoniox(int code)
+    {
+        Code = code;
+        TcpListener t = new TcpListener(IPAddress.Loopback, 0); t.Start(); Port = ((IPEndPoint)t.LocalEndpoint).Port; t.Stop();
+        _l.Prefixes.Add("http://127.0.0.1:" + Port.ToString(CultureInfo.InvariantCulture) + "/");
+        _l.Start();
+        Thread th = new Thread(Loop); th.IsBackground = true; th.Start();
+    }
+    public string Url { get { return "ws://127.0.0.1:" + Port.ToString(CultureInfo.InvariantCulture) + "/transcribe-websocket"; } }
+    void Loop()
+    {
+        while (true)
+        {
+            HttpListenerContext c;
+            try { c = _l.GetContext(); } catch (Exception) { return; }
+            try { Interlocked.Increment(ref Requests); c.Response.StatusCode = Code; c.Response.Close(); } catch (Exception) { }
+        }
+    }
+    public void Dispose() { try { _l.Close(); } catch (Exception) { } }
+}
+'@
+ }
+ $f=New-Object RejectingSoniox 401
+ try{
+  Reset-CloudKeyFixture
+  $script:CloudEndpointOverride=$null
+  Require ((Get-CloudEndpoint) -ceq (New-Object AudioEngine.CloudOptions).Endpoint) "default endpoint [$(Get-CloudEndpoint)]"
+  $script:CloudEndpointOverride=$f.Url
+  Require ((Get-CloudEndpoint) -ceq $f.Url) 'the override is not used'
+  $txtCloudKey.Text='sk-test-probe401'
+  Invoke-CloudKeyTest
+  Require ($null -ne $script:cloudProbe -and $cloudProbeTimer.Enabled) 'the probe did not start the timer'
+  $sw=[Diagnostics.Stopwatch]::StartNew()
+  while($null -ne $script:cloudProbe -and $sw.ElapsedMilliseconds -lt 15000){Step-CloudKeyTest;Start-Sleep -Milliseconds 50}
+  Require ($null -eq $script:cloudProbe -and -not $cloudProbeTimer.Enabled) 'the probe did not finish'
+  Require ($lblCloudKeyStatus.Text -ceq 'The Soniox key is wrong or expired.') "status [$($lblCloudKeyStatus.Text)]"
+  Require ($f.Requests -ge 1) 'the fake got no request'
+  Require ($txtCloudKey.Text -ceq 'sk-test-probe401') 'Test changed the field'
+  Require (-not [IO.File]::Exists($script:CloudKeyPath)) 'Test saved the key'
+  # With the field empty, the saved key is the one tested.
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-saved');$txtCloudKey.Text=''
+  Invoke-CloudKeyTest
+  $sw.Restart()
+  while($null -ne $script:cloudProbe -and $sw.ElapsedMilliseconds -lt 15000){Step-CloudKeyTest;Start-Sleep -Milliseconds 50}
+  Require ($lblCloudKeyStatus.Text -ceq 'The Soniox key is wrong or expired.' -and $f.Requests -ge 2) "saved-key status [$($lblCloudKeyStatus.Text)] requests $($f.Requests)"
+  # No key anywhere: the plain message, no request.
+  [void][CloudKey.KeyStore]::Delete($script:CloudKeyPath);$before=$f.Requests
+  Invoke-CloudKeyTest;Step-CloudKeyTest
+  Require ($lblCloudKeyStatus.Text -ceq 'Enter a Soniox API key first.' -and $f.Requests -eq $before) "no-key status [$($lblCloudKeyStatus.Text)]"
+ }finally{$f.Dispose();$script:CloudEndpointOverride=$null;$script:cloudProbe=$null;$cloudProbeTimer.Stop();Reset-CloudKeyFixture}
+}
+Check 'the key field accepts paste and refuses copy' {
+ Use-ClipboardGuard {
+  $box=New-Object Windows.Forms.TextBox
+  $savedBox=$txtCloudKey;$savedShow=$btnCloudKeyShow.Text
+  try{
+   Initialize-CloudKeyBox $box
+   Require ($box.UseSystemPasswordChar -and $box.ShortcutsEnabled) "masked $($box.UseSystemPasswordChar) shortcuts $($box.ShortcutsEnabled)"
+   [Windows.Forms.Clipboard]::SetText('sk-paste-1')
+   $box.Paste()
+   Require ($box.Text -ceq 'sk-paste-1') "pasted [$($box.Text)]"
+   [Windows.Forms.Clipboard]::SetText('x')
+   $box.SelectAll();$box.Copy()
+   Require ([Windows.Forms.Clipboard]::GetText() -ceq 'x') 'a masked key was copied'
+   $box.SelectAll();$box.Cut()
+   Require ([Windows.Forms.Clipboard]::GetText() -ceq 'x' -and $box.Text -ceq 'sk-paste-1') 'a masked key was cut'
+   $K=[Windows.Forms.Keys]
+   foreach($k in @(($K::Control -bor $K::C),($K::Control -bor $K::X),($K::Control -bor $K::Insert),($K::Shift -bor $K::Delete))){
+    Require (Test-CloudKeyCopyKey $k) "not a copy key: $k"
+   }
+   foreach($k in @(($K::Control -bor $K::V),($K::Shift -bor $K::Insert),$K::C,$K::Delete,($K::Control -bor $K::A))){
+    Require (-not (Test-CloudKeyCopyKey $k)) "a copy key: $k"
+   }
+   $txtCloudKey=$box;$btnCloudKeyShow.Text='Show'
+   Switch-CloudKeyShown
+   Require (-not $box.UseSystemPasswordChar -and $btnCloudKeyShow.Text -ceq 'Hide') "shown: masked $($box.UseSystemPasswordChar) button [$($btnCloudKeyShow.Text)]"
+   Require ($null -ne $box.ContextMenu -and $box.ContextMenu.MenuItems.Count -eq 0) 'the shown key has a context menu with items'
+   Switch-CloudKeyShown
+   Require ($box.UseSystemPasswordChar -and $btnCloudKeyShow.Text -ceq 'Show' -and $null -eq $box.ContextMenu) "hidden again: masked $($box.UseSystemPasswordChar) button [$($btnCloudKeyShow.Text)]"
+  }finally{$txtCloudKey=$savedBox;$btnCloudKeyShow.Text=$savedShow;$box.Dispose()}
+ }
+ Require ($source -match '\$txtCloudKey = New-AppText[^\r\n]*\r?\nInitialize-CloudKeyBox \$txtCloudKey') 'the shell key field is not set up by Initialize-CloudKeyBox'
+ $fn=$functions|Where-Object Name -eq 'Initialize-CloudKeyBox'|Select-Object -First 1
+ Require ($fn.Extent.Text -match 'SuppressKeyPress = \$true' -and $fn.Extent.Text.Contains('Test-CloudKeyCopyKey $e.KeyData')) 'the key field does not suppress copy keys'
+}
+Check 'the cloud controls are read-only while recording' {
+ $cmbLiveModel=New-Object Windows.Forms.ComboBox
+ $ctls=@($rdoEngineLocal,$rdoEngineCloud,$txtCloudKey,$btnCloudKeyShow,$btnCloudKeyTest,$btnCloudKeyDelete)
+ try{
+  foreach($c in $ctls){$c.Enabled=$true}
+  $script:recordingSessionActive=$false
+  Set-EngineSectionLocked $true
+  foreach($c in $ctls){Require ($c.Enabled -eq $false) "still enabled while recording: $($c.GetType().Name) [$($c.Text)]"}
+  $script:recordingSessionActive=$false
+  Exit-RecordStop
+  foreach($c in $ctls){Require ($c.Enabled) "still disabled after Stop: $($c.GetType().Name) [$($c.Text)]"}
+ }finally{foreach($c in $ctls){$c.Enabled=$true};$script:recordingSessionActive=$false;$script:finalPassHold=$false}
+}
+Check 'the banner offers Settings only when a key is saved' {
+ $savedModel=$script:liveModel;$savedCatalog=$script:ModelCatalog;$savedEngine=$script:liveEngine
+ try{
+  Reset-CloudKeyFixture;Hide-Banner
+  $script:liveModel=$model;$script:ModelCatalog=@($model);$script:liveEngine='server';$script:liveTranscriber=$null
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-banner')
+  $want=(Get-LagBannerText -Lag 20 -ModelRank 2 -SmallInstalled $true -CloudKeyPresent $true).ButtonText
+  Require ($want) 'no button text for the cloud suggestion'
+  $script:lagWarning=$null
+  Step-LagWarning -Lag 20 -NowMs 0;Step-LagWarning -Lag 20 -NowMs 21000
+  Require ($script:bannerMode -eq 'lag' -and $script:bannerAction -eq 'settings') "with a key: mode [$($script:bannerMode)] action [$($script:bannerAction)]"
+  Require ($btnBannerAction.Text -ceq $want -and $btnBannerAction.Visible) "with a key: button [$($btnBannerAction.Text)]"
+  Hide-Banner
+  Remove-CloudKey
+  $script:lagWarning=$null
+  Step-LagWarning -Lag 20 -NowMs 0;Step-LagWarning -Lag 20 -NowMs 21000
+  Require ($script:bannerMode -eq 'lag' -and $script:bannerAction -eq '') "after Delete key: action [$($script:bannerAction)]"
+  Require ($btnBannerAction.Text -eq '' -and -not $btnBannerAction.Visible) "after Delete key: button [$($btnBannerAction.Text)]"
+ }finally{Hide-Banner;$script:lagWarning=$null;$script:liveModel=$savedModel;$script:ModelCatalog=$savedCatalog;$script:liveEngine=$savedEngine;$script:livePendingNotes=@();Reset-CloudKeyFixture}
+}
+Check 'cloud notice fits at every scale' {
+ Assert-PromptFits @(@{Text=(Get-CloudNoticeText);Buttons=@('Accept','Decline')})
+}
+Check 'the Soniox terms link is the only soniox.com web page' {
+ $urls=[regex]::Matches($source,'https?://[^''"\s]*soniox\.com[^''"\s]*')
+ Require ($urls.Count -eq 1 -and $urls[0].Value -ceq 'https://soniox.com/policies/terms-of-service') ('urls: '+(($urls|ForEach-Object Value) -join ' '))
+ $line=$source.Substring($source.LastIndexOf("`n",$urls[0].Index)+1);$line=$line.Substring(0,$line.IndexOf("`n"))
+ Require ($line.Contains('Start-Process') -and $line.Contains('$lnkCloudTerms.Add_LinkClicked')) "terms line [$line]"
+ Require (([regex]::Matches($source,'stt-rt\.soniox\.com')).Count -eq 1) 'the Soniox host is named more than once'
 }
 
 Check 'meters and the mic monitor run while Settings or Live shows' {

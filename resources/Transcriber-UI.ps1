@@ -6240,6 +6240,81 @@ namespace ScreenTools
 '@
 }
 
+# Third block (live v2 5.3): the Cloud API key, kept with DPAPI. ProtectedData is in System.Security.dll,
+# so it stays out of the AudioEngine block (mscorlib and System.dll only).
+if (-not ([System.Management.Automation.PSTypeName]'CloudKey.KeyStore').Type) {
+Add-Type -ReferencedAssemblies System.Security -TypeDefinition @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace CloudKey
+{
+    // The Soniox API key at rest: DPAPI CurrentUser with a fixed entropy, in one file
+    // (%LOCALAPPDATA%\AITranscriberStudio\cloud-key.bin). The plain key is never written anywhere.
+    public static class KeyStore
+    {
+        static readonly byte[] Entropy = Encoding.UTF8.GetBytes("AITranscriberStudio.cloud-key.v1");
+
+        // Encrypts and writes the key: a temp file next to it, then a rename over the old one.
+        public static void Save(string path, string key)
+        {
+            if (string.IsNullOrEmpty(path)) throw new ArgumentException("No key path.");
+            if (string.IsNullOrEmpty(key)) throw new ArgumentException("No key.");
+            byte[] plain = Encoding.UTF8.GetBytes(key);
+            byte[] data;
+            try { data = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser); }
+            finally { Array.Clear(plain, 0, plain.Length); }
+            string full = Path.GetFullPath(path);
+            string dir = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = full + ".tmp";
+            using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(data, 0, data.Length);
+                fs.Flush(true);
+            }
+            if (File.Exists(full)) File.Replace(tmp, full, null);
+            else File.Move(tmp, full);
+        }
+
+        // The key, or null when the file is missing or cannot be decrypted (another user, damaged).
+        public static string Load(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(path), Entropy, DataProtectionScope.CurrentUser);
+                try { return Encoding.UTF8.GetString(plain); }
+                finally { Array.Clear(plain, 0, plain.Length); }
+            }
+            catch (Exception) { return null; }
+        }
+
+        public static bool Exists(string path)
+        {
+            try { return !string.IsNullOrEmpty(path) && File.Exists(path); }
+            catch (Exception) { return false; }
+        }
+
+        // Deletes the key file (and a temp file a broken Save left). True when no key file is left.
+        public static bool Delete(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return true;
+            bool ok = true;
+            foreach (string f in new string[] { path, path + ".tmp" })
+            {
+                try { if (File.Exists(f)) File.Delete(f); }
+                catch (Exception) { ok = false; }
+            }
+            return ok && !File.Exists(path);
+        }
+    }
+}
+'@
+}
+
 
 # ==============================================================================
 #  SETTINGS
@@ -6257,6 +6332,7 @@ $script:Settings = @{
     SmallPromptAnswer = ''   # live v2 5.1.1: '' = not asked yet, 'oo' or 'hindi' once answered
     LastSaveFolder = ''      # live v2 5.5: the folder of the last I-save dito; SaveFolder stays the recording default
     DeclinedFinals = ''      # live v2 5.7: session dirs whose startup final-pass offer got Hindi, joined with |, last 50
+    CloudNoticeAccepted = $false   # live v2 5.3: the Cloud notice was accepted once (the engine choice itself is never saved)
 }
 
 function Import-AppSettings {
@@ -6621,6 +6697,35 @@ function New-AppText {
     $box.BorderStyle = 'FixedSingle'
     $box.Text = $Value
     return $box
+}
+
+# The Cloud key field's copy and cut keys: Ctrl+C, Ctrl+X (Shift too: the edit control copies on the
+# same character), Ctrl+Insert and Shift+Delete. Ctrl+V and Shift+Insert (paste) are not.
+function Test-CloudKeyCopyKey {
+    param([System.Windows.Forms.Keys]$KeyData)
+    $K = [System.Windows.Forms.Keys]
+    $code = $KeyData -band $K::KeyCode
+    $ctrl = ($KeyData -band $K::Control) -eq $K::Control
+    $shift = ($KeyData -band $K::Shift) -eq $K::Shift
+    $alt = ($KeyData -band $K::Alt) -eq $K::Alt
+    if ($alt) { return $false }
+    if ($code -eq $K::C -or $code -eq $K::X) { return $ctrl }
+    if ($code -eq $K::Insert) { return ($ctrl -and -not $shift) }
+    if ($code -eq $K::Delete) { return ($shift -and -not $ctrl) }
+    return $false
+}
+
+# Spec 5.3: the key field is masked; paste (Ctrl+V and the menu) works. While masked, Windows'
+# password edit refuses copy and cut; when shown, Switch-CloudKeyShown empties the menu and this
+# KeyDown handler drops the copy keys, so the key never reaches the clipboard.
+function Initialize-CloudKeyBox {
+    param([System.Windows.Forms.TextBox]$Box)
+    $Box.UseSystemPasswordChar = $true
+    $Box.ShortcutsEnabled = $true
+    $Box.Add_KeyDown({
+        param($s, $e)
+        if (Test-CloudKeyCopyKey $e.KeyData) { $e.SuppressKeyPress = $true; $e.Handled = $true }
+    })
 }
 
 function New-AppCheck {
@@ -7960,15 +8065,62 @@ $lblSrcHint.BackColor = $Theme.Surface
 $secAudio.Controls.Add($lblSrcHint)
 
 # ------------------------------------------------------------ Live engine --
-# Read-only while recording (spec 5.2): Set-EngineSectionLocked. Task 24 adds Local / Cloud.
-$secEngine = New-SettingsSection -Title 'Live engine' -H 204
-$secEngine.Controls.Add((New-FieldLabel 'Realtime model' 20 58))
-$cmbLiveModel = New-AppCombo -X 20 -Y 80 -W ($SettingsSecW - 45)
+# Read-only while recording (spec 5.2): Set-EngineSectionLocked. Spec 5.3: Local / Cloud, the
+# Soniox key (masked, saved with DPAPI), its test and its removal. The choice starts at Local at
+# every start and is never saved; the status text is set after STATE (Update-CloudKeyStatus).
+$secEngine = New-SettingsSection -Title 'Live engine' -H 420
+$rdoEngineLocal = New-Object System.Windows.Forms.RadioButton
+$rdoEngineLocal.Text = 'Local (free, on this PC)'
+$rdoEngineCloud = New-Object System.Windows.Forms.RadioButton
+$rdoEngineCloud.Text = 'Cloud ' + [char]0x2013 + ' Soniox (paid, faster)'
+$engineRadioY = 56
+foreach ($engineRadio in @($rdoEngineLocal, $rdoEngineCloud)) {
+    $engineRadio.Location = [System.Drawing.Point]::new(20, $engineRadioY)
+    $engineRadio.AutoSize = $true
+    $engineRadio.Font = $FontUISemi
+    $engineRadio.ForeColor = $Theme.Ink
+    $engineRadio.BackColor = $Theme.Surface
+    $engineRadio.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $secEngine.Controls.Add($engineRadio)
+    $engineRadioY += 28
+}
+$rdoEngineLocal.Checked = $true
+$secEngine.Controls.Add((New-FieldLabel 'Soniox API key' 20 116))
+$txtCloudKey = New-AppText -X 20 -Y 138 -W ($SettingsSecW - 133)
+Initialize-CloudKeyBox $txtCloudKey
+$txtCloudKey.Anchor = 'Top,Left,Right'
+$secEngine.Controls.Add($txtCloudKey)
+$btnCloudKeyShow = New-AppButton -Text 'Show' -X ($SettingsSecW - 105) -Y 137 -W 80 -H 28 -Kind 'Subtle'
+$btnCloudKeyShow.Anchor = 'Top,Right'
+$secEngine.Controls.Add($btnCloudKeyShow)
+$btnCloudKeyTest = New-AppButton -Text 'Test' -X 20 -Y 176 -W 90 -H 28 -Kind 'Subtle'
+$secEngine.Controls.Add($btnCloudKeyTest)
+$btnCloudKeyDelete = New-AppButton -Text 'Delete key' -X 118 -Y 176 -W 120 -H 28 -Kind 'Subtle'
+$secEngine.Controls.Add($btnCloudKeyDelete)
+# The terms open in the browser (spec 5.3); the app never fetches them.
+$lnkCloudTerms = New-Object System.Windows.Forms.LinkLabel
+$lnkCloudTerms.Text = 'Soniox terms'
+$lnkCloudTerms.AutoSize = $true
+$lnkCloudTerms.Location = [System.Drawing.Point]::new(20, 212)
+$lnkCloudTerms.Font = $FontUI
+$lnkCloudTerms.LinkColor = $Theme.Accent
+$lnkCloudTerms.BackColor = $Theme.Surface
+$secEngine.Controls.Add($lnkCloudTerms)
+$lblCloudKeyStatus = New-Object System.Windows.Forms.Label
+$lblCloudKeyStatus.Location = [System.Drawing.Point]::new(20, 234)
+$lblCloudKeyStatus.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 34)
+$lblCloudKeyStatus.Anchor = 'Top,Left,Right'
+$lblCloudKeyStatus.Font = $FontBrandSub
+$lblCloudKeyStatus.ForeColor = $Theme.InkMuted
+$lblCloudKeyStatus.BackColor = $Theme.Surface
+$secEngine.Controls.Add($lblCloudKeyStatus)
+$secEngine.Controls.Add((New-FieldLabel 'Realtime model' 20 274))
+$cmbLiveModel = New-AppCombo -X 20 -Y 296 -W ($SettingsSecW - 45)
 $cmbLiveModel.Anchor = 'Top,Left,Right'
 $secEngine.Controls.Add($cmbLiveModel)
-$secEngine.Controls.Add((New-FieldLabel 'Live threads' 20 116))
+$secEngine.Controls.Add((New-FieldLabel 'Live threads' 20 332))
 # Settings.LiveThreads: 0 = Automatic (item 0), 4-12 = items 1-9 (Set-LiveThreadsSetting).
-$cmbLiveThreads = New-AppCombo -X 20 -Y 138 -W 140
+$cmbLiveThreads = New-AppCombo -X 20 -Y 354 -W 140
 [void]$cmbLiveThreads.Items.AddRange(@('Automatic', '4', '5', '6', '7', '8', '9', '10', '11', '12'))
 $liveThreadsSaved = 0
 try { if ($script:Settings['LiveThreads'] -is [int]) { $liveThreadsSaved = [int]$script:Settings['LiveThreads'] } } catch { }
@@ -7976,7 +8128,7 @@ $cmbLiveThreads.SelectedIndex = if ($liveThreadsSaved -ge 4 -and $liveThreadsSav
 $secEngine.Controls.Add($cmbLiveThreads)
 $lblEngineLocked = New-Object System.Windows.Forms.Label
 $lblEngineLocked.Text = 'Can be changed after recording'
-$lblEngineLocked.Location = [System.Drawing.Point]::new(20, 172)
+$lblEngineLocked.Location = [System.Drawing.Point]::new(20, 388)
 $lblEngineLocked.Size = [System.Drawing.Size]::new($SettingsSecW - 45, 20)
 $lblEngineLocked.Anchor = 'Top,Left,Right'
 $lblEngineLocked.AutoEllipsis = $true
@@ -8254,6 +8406,13 @@ $script:LiveServerLoadTimeoutMs = 15000
 $script:LivePointerPath     = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\current-session.json'
 $script:AppLogPath          = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\app.log'   # Write-AppLog: failures the owner may need later
 $script:LiveThreadsAutoCap  = 9       # whisper-server threads when the LiveThreads setting is auto (0); picked by the Task 5 bench
+# Spec 5.3: the engine choice resets to Local at every start and is never saved. Only Set-EngineChoice
+# turns it to Cloud. The key lives only in this DPAPI file (CloudKey.KeyStore).
+$script:liveEngineChoice = 'local'
+$script:CloudKeyPath = Join-Path $env:LOCALAPPDATA 'AITranscriberStudio\cloud-key.bin'
+$script:cloudProbe          = $null   # AudioEngine.CloudProbe of the key test in flight; $cloudProbeTimer polls it
+$script:engineRadioSyncing  = $false  # Sync-EngineRadios: set while it moves the radios
+$script:engineSectionLocked = $false  # Set-EngineSectionLocked: the section is read-only (recording)
 # Show-AppPrompt: a harness may preset answers (id -> answer, or an array used in order).
 if ($null -eq $script:PromptAnswers) { $script:PromptAnswers = @{} }
 $script:PromptLog           = New-Object System.Collections.ArrayList
@@ -8866,8 +9025,7 @@ function Step-LagWarning {
         $smallInstalled = @(@($script:ModelCatalog) | Where-Object { $null -ne $_ -and $_.File -eq 'ggml-small.bin' }).Count -gt 0
         $rank = if ($null -ne $script:liveModel) { [int]$script:liveModel.Rank } else { 0 }
         $engine = if ($script:liveEngine -eq 'cloud') { 'cloud' } else { 'local' }
-        # Task 24 replaces $false with (Get-CloudKeyPresent).
-        $b = Get-LagBannerText -Lag $Lag -ModelRank $rank -SmallInstalled $smallInstalled -CloudKeyPresent $false -Engine $engine
+        $b = Get-LagBannerText -Lag $Lag -ModelRank $rank -SmallInstalled $smallInstalled -CloudKeyPresent (Get-CloudKeyPresent) -Engine $engine
         Show-Banner -Mode 'lag' -Text $b.Text -Action $b.Action -ButtonText $b.ButtonText
         Add-LiveMetricNote ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'warning shown; lag {0:0} s', $Lag))
     } elseif ($r -eq 'hide') {
@@ -11397,6 +11555,135 @@ function Set-LiveThreadsSetting {
     $script:Settings['LiveThreads'] = if ($i -gt 0) { $i + 3 } else { 0 }
 }
 
+# ---- Cloud engine settings (spec 5.3) ----
+# The Soniox endpoint. $script:CloudEndpointOverride is a test hook (a local fake server), honoured
+# only when set; otherwise the one copy of the host in CloudOptions.
+function Get-CloudEndpoint {
+    if ($script:CloudEndpointOverride) { return [string]$script:CloudEndpointOverride }
+    return (New-Object AudioEngine.CloudOptions).Endpoint
+}
+
+function Get-CloudKeyPresent {
+    try { return [bool][CloudKey.KeyStore]::Exists($script:CloudKeyPath) } catch { return $false }
+}
+
+function Get-CloudKeyStatusText {
+    if (Get-CloudKeyPresent) { return 'Key saved' }
+    return 'No key'
+}
+
+function Update-CloudKeyStatus {
+    if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = Get-CloudKeyStatusText }
+}
+
+# The notice the first Cloud turn-on asks to accept (spec 5.3). The terms link is $lnkCloudTerms.
+function Get-CloudNoticeText {
+    return (@(
+        'The meeting audio is sent to Soniox over the internet.',
+        'About $0.12 per hour, billed to your own Soniox account.',
+        'Ask the people in the meeting for permission.',
+        'Soniox says real-time audio is not stored and not used for training. See their terms.'
+    ) -join "`r`n")
+}
+
+# The radios show $script:liveEngineChoice; their CheckedChanged handlers skip while this runs.
+function Sync-EngineRadios {
+    $script:engineRadioSyncing = $true
+    try {
+        $cloud = ($script:liveEngineChoice -eq 'cloud')
+        if ($null -ne $rdoEngineCloud) { $rdoEngineCloud.Checked = $cloud }
+        if ($null -ne $rdoEngineLocal) { $rdoEngineLocal.Checked = -not $cloud }
+    } finally { $script:engineRadioSyncing = $false }
+}
+
+# The Local / Cloud choice (never saved; Local at every start). Cloud needs a key (a typed key is
+# saved with DPAPI and the field cleared) and, the first time, the accepted notice; it is never
+# turned on while a recording runs. Returns the choice in effect.
+function Set-EngineChoice {
+    param([ValidateSet('local', 'cloud')][string]$Choice)
+    if ($Choice -eq 'cloud' -and -not $script:recordingSessionActive) {
+        $typed = if ($null -ne $txtCloudKey) { ([string]$txtCloudKey.Text).Trim() } else { '' }
+        $saved = $true
+        if ($typed) {
+            try {
+                [CloudKey.KeyStore]::Save($script:CloudKeyPath, $typed)
+                $txtCloudKey.Text = ''
+            } catch { $saved = $false }
+        }
+        $typed = $null
+        Update-CloudKeyStatus
+        if (-not $saved) {
+            if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Could not save the key.' }
+        } elseif (-not (Get-CloudKeyPresent)) {
+            if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = [AudioEngine.CloudTranscriber]::ProbeNoKeyText }
+        } else {
+            $accepted = ($script:Settings['CloudNoticeAccepted'] -eq $true)
+            if (-not $accepted) {
+                $answer = Show-AppPrompt -Id 'cloud-notice' -Text (Get-CloudNoticeText) -Buttons @('Accept', 'Decline')
+                if ($answer -eq 'Accept') {
+                    $script:Settings['CloudNoticeAccepted'] = $true
+                    Export-AppSettings
+                    $accepted = $true
+                }
+            }
+            if ($accepted) {
+                $script:liveEngineChoice = 'cloud'
+                Sync-EngineRadios
+                return 'cloud'
+            }
+        }
+    }
+    if ($Choice -eq 'local' -or $script:liveEngineChoice -ne 'cloud') { $script:liveEngineChoice = 'local' }
+    Sync-EngineRadios
+    return [string]$script:liveEngineChoice
+}
+
+# Test: a short stream with the typed key, or else the saved one (CloudTranscriber.BeginTest);
+# $cloudProbeTimer shows the plain answer. The key goes only to BeginTest.
+function Invoke-CloudKeyTest {
+    $key = if ($null -ne $txtCloudKey) { ([string]$txtCloudKey.Text).Trim() } else { '' }
+    if (-not $key) { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) }
+    $script:cloudProbe = [AudioEngine.CloudTranscriber]::BeginTest((Get-CloudEndpoint), [string]$key)
+    $key = $null
+    if ($null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = 'Testing the key' + [char]0x2026 }
+    if ($null -ne $btnCloudKeyTest) { $btnCloudKeyTest.Enabled = $false }
+    if ($null -ne $cloudProbeTimer) { $cloudProbeTimer.Start() }
+}
+
+# $cloudProbeTimer tick (200 ms).
+function Step-CloudKeyTest {
+    $p = $script:cloudProbe
+    if ($null -ne $p -and -not $p.Done) { return }
+    $script:cloudProbe = $null
+    if ($null -ne $cloudProbeTimer) { $cloudProbeTimer.Stop() }
+    if ($null -ne $btnCloudKeyTest) { $btnCloudKeyTest.Enabled = -not $script:engineSectionLocked }
+    if ($null -ne $p -and $null -ne $lblCloudKeyStatus) { $lblCloudKeyStatus.Text = [string]$p.Message }
+}
+
+# Delete key: the saved key and a typed one go, and the choice goes back to Local.
+function Remove-CloudKey {
+    [void][CloudKey.KeyStore]::Delete($script:CloudKeyPath)
+    if ($null -ne $txtCloudKey) { $txtCloudKey.Text = '' }
+    [void](Set-EngineChoice -Choice 'local')
+    Update-CloudKeyStatus
+}
+
+# Show / Hide. Shown, the field has an empty context menu (no Copy) and its KeyDown handler
+# (Initialize-CloudKeyBox) drops the copy keys; hidden, it is masked again with the normal menu.
+function Switch-CloudKeyShown {
+    if ($txtCloudKey.UseSystemPasswordChar) {
+        $txtCloudKey.ContextMenu = New-Object System.Windows.Forms.ContextMenu
+        $txtCloudKey.UseSystemPasswordChar = $false
+        $btnCloudKeyShow.Text = 'Hide'
+    } else {
+        $txtCloudKey.UseSystemPasswordChar = $true
+        $txtCloudKey.ContextMenu = $null
+        $btnCloudKeyShow.Text = 'Show'
+    }
+    $btnCloudKeyShow.Invalidate()
+}
+Update-CloudKeyStatus   # the shell builds the status empty: it needs the functions above
+
 # ==============================================================================
 #  TAB SWITCHING
 # ==============================================================================
@@ -12032,10 +12319,14 @@ function Exit-RecordStop {
 
 # Spec 5.2: while recording, the Live engine section of Settings is read-only and says
 # "Can be changed after recording". Locked at Record start (before StartRecording),
-# unlocked by Exit-RecordStop. Task 24 adds the cloud controls here.
+# unlocked by Exit-RecordStop. The Local / Cloud choice and the key controls lock with it (the terms
+# link stays: it only opens a web page).
 function Set-EngineSectionLocked {
     param([bool]$Locked)
-    foreach ($c in @($cmbLiveModel, $cmbLiveThreads)) { if ($null -ne $c) { $c.Enabled = -not $Locked } }
+    $script:engineSectionLocked = $Locked
+    foreach ($c in @($cmbLiveModel, $cmbLiveThreads, $rdoEngineLocal, $rdoEngineCloud, $txtCloudKey, $btnCloudKeyShow, $btnCloudKeyTest, $btnCloudKeyDelete)) {
+        if ($null -ne $c) { $c.Enabled = -not $Locked }
+    }
     if ($null -ne $lblEngineLocked) { $lblEngineLocked.Visible = $Locked }
 }
 
@@ -13567,6 +13858,15 @@ $cmbInputDev.Add_SelectedIndexChanged({ Sync-MicMonitor })
 $cmbLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbLang; if ($script:recordingSessionActive) { Update-LiveLanguage } })
 $cmbDefaultLang.Add_SelectedIndexChanged({ Sync-LanguageCombos -From $cmbDefaultLang })
 $cmbLiveThreads.Add_SelectedIndexChanged({ Set-LiveThreadsSetting })
+$rdoEngineLocal.Add_CheckedChanged({ if ($rdoEngineLocal.Checked -and -not $script:engineRadioSyncing) { try { [void](Set-EngineChoice -Choice 'local') } catch { Sync-EngineRadios } } })
+$rdoEngineCloud.Add_CheckedChanged({ if ($rdoEngineCloud.Checked -and -not $script:engineRadioSyncing) { try { [void](Set-EngineChoice -Choice 'cloud') } catch { Sync-EngineRadios } } })
+$btnCloudKeyShow.Add_Click({ Switch-CloudKeyShown })
+$btnCloudKeyTest.Add_Click({ try { Invoke-CloudKeyTest } catch { $script:cloudProbe = $null; $lblCloudKeyStatus.Text = 'The key test could not start.'; $btnCloudKeyTest.Enabled = -not $script:engineSectionLocked } })
+$btnCloudKeyDelete.Add_Click({ Remove-CloudKey })
+$lnkCloudTerms.Add_LinkClicked({ try { Start-Process 'https://soniox.com/policies/terms-of-service' } catch { } })
+$cloudProbeTimer = New-Object System.Windows.Forms.Timer
+$cloudProbeTimer.Interval = 200
+$cloudProbeTimer.Add_Tick({ try { Step-CloudKeyTest } catch { $script:cloudProbe = $null; $cloudProbeTimer.Stop() } })
 $btnSnapshot.Add_Click({ try { Invoke-SnapshotTick -Manual } catch { Show-Toast 'Hindi ma-capture ang snapshot' } })
 $chkSnap.Add_CheckedChanged({
     if (-not $script:recordingSessionActive) { return }

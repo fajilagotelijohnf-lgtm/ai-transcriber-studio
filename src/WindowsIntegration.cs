@@ -154,6 +154,17 @@ namespace AITranscriberInstaller {
    string worker=Path.Combine(temp,"Remove.exe");File.Copy(System.Reflection.Assembly.GetExecutingAssembly().Location,worker);
    Process.Start(new ProcessStartInfo(worker,"--uninstall-worker --install-dir "+Quote(directory)+" --install-id "+Quote(r.InstallId)+" --parent-pid "+Process.GetCurrentProcess().Id){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=temp});
   }
+  // Live v2 (spec 5.3, gaps 3.4): the paid Soniox key must not outlive the app. Deletes only
+  // <localAppData>\AITranscriberStudio\cloud-key.bin (and the .tmp a broken save may have left);
+  // settings, the session pointer and the log stay. True when no key file is left.
+  public static bool RemoveCloudKey(string localAppData) {
+   if(string.IsNullOrEmpty(localAppData))return false;
+   string key=Path.Combine(localAppData,"AITranscriberStudio","cloud-key.bin");bool ok=true;
+   foreach(string file in new[]{key,key+".tmp"}) {
+    try{if(File.Exists(file))File.Delete(file);}catch(IOException){ok=false;}catch(UnauthorizedAccessException){ok=false;}
+   }
+   return ok&&!File.Exists(key);
+  }
   public static void UninstallWorker(string directory,string id,int parentPid) {
    try{using(var parent=Process.GetProcessById(parentPid))if(!parent.WaitForExit(15000))throw new IOException("The uninstall launcher is still open. Try again.");}catch(ArgumentException){}
    var r=InstallationRecord.Read(directory);if(r.InstallId!=id)throw new IOException("Installation identity mismatch.");EndMcpProcesses(directory);EndRuntimeOrphans(directory);var result=RemoveOwnedFiles(r);
@@ -161,6 +172,7 @@ namespace AITranscriberInstaller {
     string exe=Path.Combine(directory,"AITranscriber.exe");var allowed=ShortcutPaths();
     foreach(string shortcut in r.Shortcuts)if(allowed.Contains(shortcut,StringComparer.OrdinalIgnoreCase)&&ShortcutMatches(shortcut,exe))File.Delete(shortcut);
     if(Directory.Exists(MenuFolder())&&!Directory.EnumerateFileSystemEntries(MenuFolder()).Any())Directory.Delete(MenuFolder());
+    RemoveCloudKey(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
     using(var key=Registry.CurrentUser.OpenSubKey(UninstallKey)) {if(key!=null && (string)key.GetValue("InstallId")==id && string.Equals((string)key.GetValue("InstallLocation"),directory,StringComparison.OrdinalIgnoreCase)){key.Close();Registry.CurrentUser.DeleteSubKeyTree(UninstallKey,false);}}
    }
    MessageBox.Show(result.Message+(result.RetainedPaths.Length>0?"\r\n\r\n"+string.Join("\r\n",result.RetainedPaths):""),"AI Transcriber Studio",MessageBoxButtons.OK,result.Success?MessageBoxIcon.Information:MessageBoxIcon.Warning);

@@ -512,7 +512,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 Check-Layout ($sizeLabel + ' settings panel holds the setup controls') {
                     $homes = @(
                         @($secAudio, @($chkSys,$cmbOutputDev,$btnRefreshDev,$vuSys,$chkMic,$cmbInputDev,$vuMic,$lblSrcHint)),
-                        @($secEngine, @($cmbLiveModel,$cmbLiveThreads,$lblEngineLocked)),
+                        @($secEngine, @($rdoEngineLocal,$rdoEngineCloud,$txtCloudKey,$btnCloudKeyShow,$lnkCloudTerms,$btnCloudKeyTest,$btnCloudKeyDelete,$lblCloudKeyStatus,$cmbLiveModel,$cmbLiveThreads,$lblEngineLocked)),
                         @($secFinal, @($cmbFinalModel)),
                         @($secLang, @($cmbDefaultLang,$txtLiveKeywords)),
                         @($secCapture, @($chkSnap,$cmbSnapTarget,$chkScreenRec)),
@@ -528,6 +528,22 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     }
                     Require-Layout (@($cmbLiveThreads.Items) -join ',' -ceq 'Automatic,4,5,6,7,8,9,10,11,12') ('Live threads items: ' + (@($cmbLiveThreads.Items) -join ','))
                     Require-Layout ($lblEngineLocked.Text -ceq 'Can be changed after recording') ('Locked label text: ' + $lblEngineLocked.Text)
+                    # Task 24: the cloud controls of the Live engine section, their text whole and in order.
+                    Require-Layout ($rdoEngineLocal.Text -ceq 'Local (free, on this PC)' -and $rdoEngineLocal.Checked) ('Local radio: ' + $rdoEngineLocal.Text)
+                    Require-Layout ($rdoEngineCloud.Text -ceq ('Cloud ' + [char]0x2013 + ' Soniox (paid, faster)') -and -not $rdoEngineCloud.Checked) ('Cloud radio: ' + $rdoEngineCloud.Text)
+                    Require-Layout ($txtCloudKey.UseSystemPasswordChar -and $txtCloudKey.ShortcutsEnabled) 'The key field is not masked with shortcuts on'
+                    Require-Layout ($lnkCloudTerms -is [Windows.Forms.LinkLabel] -and $lnkCloudTerms.Text -ceq 'Soniox terms') ('Terms link: ' + $lnkCloudTerms.Text)
+                    Require-Layout ($lblCloudKeyStatus.Text -eq '') ('Key status is set in the shell: ' + $lblCloudKeyStatus.Text)
+                    foreach ($r in @($rdoEngineLocal, $rdoEngineCloud, $lnkCloudTerms)) {
+                        $tw = [Windows.Forms.TextRenderer]::MeasureText($r.Text, $r.Font).Width
+                        Require-Layout ($tw -le $r.Width) ('Text does not fit: ' + $r.Text + ' needs ' + $tw + ' in ' + $r.Width)
+                    }
+                    foreach ($pair in @(@($btnCloudKeyShow, 'Show'), @($btnCloudKeyShow, 'Hide'), @($btnCloudKeyTest, 'Test'), @($btnCloudKeyDelete, 'Delete key'))) {
+                        $tw = Get-AppButtonContentWidth $pair[0] $pair[1]
+                        Require-Layout ($tw -le $pair[0].Width - [Math]::Floor(12 * $scale)) ('Button text does not fit: ' + $pair[1] + ' needs ' + $tw + ' in ' + $pair[0].Width)
+                    }
+                    Require-Layout ($rdoEngineLocal.Bottom -le $rdoEngineCloud.Top -and $rdoEngineCloud.Bottom -le $txtCloudKey.Top -and $txtCloudKey.Bottom -le $btnCloudKeyTest.Top -and $btnCloudKeyTest.Bottom -le $lnkCloudTerms.Top -and $lnkCloudTerms.Bottom -le $lblCloudKeyStatus.Top -and $lblCloudKeyStatus.Bottom -le $cmbLiveModel.Top) 'Live engine rows are out of order'
+                    Require-Layout ($txtCloudKey.Right -le $btnCloudKeyShow.Left -and $btnCloudKeyTest.Right -le $btnCloudKeyDelete.Left) 'Live engine row items are out of order'
                     Require-Layout ($secLang.CardTitle -ceq 'Language and vocabulary') ('Language section title: ' + $secLang.CardTitle)
                     Require-Layout ($btnSettings.Parent -eq $tabStrip) 'Settings button is not in the tab strip'
                     try {

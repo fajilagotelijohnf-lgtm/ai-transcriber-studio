@@ -52,6 +52,11 @@ public partial class InstallerTests {
   Check(File.Exists(unrelated)&&File.ReadAllText(unrelated)=="keep","unrelated transcript survives removal");
   Check(!File.Exists(Path.Combine(dir,"whisper-cli.exe"))&&!File.Exists(Path.Combine(dir,"Transcriber-UI.ps1")),"app-owned files removed");
   Check(!File.Exists(Path.Combine(dir,"whisper-server.exe"))&&!File.Exists(Path.Combine(dir,"ggml-silero-v6.2.0.bin")),"whisper-server and VAD model removed on uninstall");
+  string lad=Fixture();string appData=Path.Combine(lad,"AITranscriberStudio");Directory.CreateDirectory(appData);
+  string cloudKey=Path.Combine(appData,"cloud-key.bin"),pointer=Path.Combine(appData,"current-session.json"),appLog=Path.Combine(appData,"app.log");
+  File.WriteAllBytes(cloudKey,new byte[]{1,2,3});File.WriteAllText(pointer,"{}");File.WriteAllText(appLog,"log");
+  Check(WindowsIntegration.RemoveCloudKey(lad)&&!File.Exists(cloudKey)&&File.Exists(pointer)&&File.ReadAllText(pointer)=="{}"&&File.Exists(appLog),"uninstall removes the cloud key and nothing else in app data");
+  Check(WindowsIntegration.RemoveCloudKey(lad)&&Directory.Exists(appData),"removing an absent cloud key is fine and keeps the folder");
  }
 
  static Process StartCopy(string exe,string args){
