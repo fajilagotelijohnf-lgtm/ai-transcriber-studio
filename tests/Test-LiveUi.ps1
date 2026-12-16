@@ -102,7 +102,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Write-AppLog','Sync-DoneEntryFields','Set-DoneFinishFailed','Set-PendingSaveError','Set-DoneFieldsText','Get-DoneProgressCore','Get-DoneWarningText',
  'Get-DoneStateText','Get-DoneProgressText','Get-DoneTitleText','Save-DoneEntryFields','Update-DonePanel','Show-DoneEntry','Hide-DonePanel','Set-DonePanel',
  'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
- 'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Test-DoneJournalKept','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-CancelledStop',
+ 'Get-DoneErrorText','Get-DoneScreenJob','Set-DoneError','Test-DoneJournalKept','Write-PendingSaves','Read-PendingSaves','Complete-SessionMove','Complete-JoblessStop','Restore-RecordControls','Test-DoneTranscriptExists',
  'Complete-FinalPassStore','Read-SharedText','Read-SessionStatus','Test-PlaceholderDir','Get-SessionDisplayName','Get-SessionWavDuration','Get-DeclinedFinals','Add-DeclinedFinal','Get-RecoveryOfferText','Move-RecoverySessionDir',
  'Find-UnfinishedSessions','Get-RecoveredJobArgs','Get-RecoveryMap','Invoke-StartupRecovery','Show-NextRecoveryOffer','Invoke-RecoveryOfferAnswer','Clear-RecoveryOffers',
  'Start-CopyAudio','Step-CopyAudio','Get-CopyAudioMinutes','Get-CopyAudioButtonText','Set-CopyAudioMinutes','New-CopyAudioMenu','Initialize-CopyAudioMenu',
@@ -833,17 +833,19 @@ Check 'closing with a running job asks and cancels on Close' {
 }
 
 Check 'an undrained Stop leaves the store unfinished; the job writes its note' {
- $stop=$source.IndexOf('# ---------------- stop ----------------');$cancel=$source.IndexOf('if ($script:cancelRequested) {',$stop)
- Require ($stop -gt 0 -and $cancel -gt $stop) 'stop marker or cancel branch not found'
- $sync=$source.Substring($stop,$cancel-$stop)
+ $stop=$source.IndexOf('# ---------------- stop ----------------');$jobAt=$source.IndexOf('$job = New-FinalPassJob',$stop)
+ Require ($stop -gt 0 -and $jobAt -gt $stop) 'stop marker or the final pass job not found'
+ $sync=$source.Substring($stop,$jobAt-$stop)
  Require ($sync.Contains('Get-LiveEndNote') -and -not $sync.Contains('.Finish(')) 'the Stop part finishes the store before the final pass job runs'
- # The cancel-at-Stop body lives in Complete-CancelledStop (Task 13 calls it from a test).
- $branch=$source.Substring($cancel,$source.IndexOf('New-FinalPassJob',$cancel)-$cancel)
- Require ($branch.Contains('Complete-CancelledStop -Note $note')) 'the cancel-at-Stop branch does not call Complete-CancelledStop'
- $cbNode=$functions|Where-Object Name -eq 'Complete-CancelledStop'|Select-Object -First 1
- Require ($null -ne $cbNode) 'Complete-CancelledStop not found'
+ # Residual I1: a close during the drain no longer cancels the meeting, so there is no cancel branch.
+ Require (-not $sync.Contains('if ($script:cancelRequested)')) 'the Stop part still branches on a close request'
+ # The job-less body (job creation threw) lives in Complete-JoblessStop, which the tests call.
+ $branch=$source.Substring($jobAt,$source.IndexOf('New-DoneEntry',$jobAt)-$jobAt)
+ Require ($branch.Contains('Complete-JoblessStop -Note $note')) 'a failed job creation does not call Complete-JoblessStop'
+ $cbNode=$functions|Where-Object Name -eq 'Complete-JoblessStop'|Select-Object -First 1
+ Require ($null -ne $cbNode) 'Complete-JoblessStop not found'
  $cb=$cbNode.Extent.Text
- Require ($cb -match '\.Finish\(\$null, \$\(if \(\$note\) \{ \$note \}') 'the cancel-at-Stop branch does not write the undrained note'
+ Require ($cb -match '\.Finish\(\$null, \$\(if \(\$note\) \{ \$note \}') 'the job-less path does not write the undrained note'
  $note='The live transcript ends at 09:31:00; the final transcript has everything.';$close='The final transcript did not finish because the app was closed.'
  $stores=@()
  try{
@@ -973,7 +975,7 @@ Check 'second recording suspends the running final pass and resumes it after its
  $end=$source.IndexOf('#  FILE TRANSCRIPTION',$stop);$stopPart=$source.Substring($stop,$end-$stop)
  $dr=$stopPart.IndexOf('Stop-LiveEngine -DrainMs 10000');$aq=$stopPart.IndexOf('Add-FinalPassJob');$ex=$stopPart.IndexOf('Exit-RecordStop')
  Require ($dr -gt 0 -and $aq -gt $dr -and $ex -gt $aq) "stop part: drain $dr, queue $aq, Exit-RecordStop $ex"
- Require ($stopPart -match 'finally\s*\{\s*Exit-RecordStop') 'Exit-RecordStop is not the start of the stop part finally block'
+ Require ($stopPart -match 'finally\s*\{\s*Restore-RecordControls[^\r\n]*\s*Exit-RecordStop') 'the stop part finally block does not start with Restore-RecordControls then Exit-RecordStop'
  . $script:jobStubs;Reset-FinalJobs;$script:jobWhisperExitAfter=0
  $master=New-JobMaster 'pauseA';$store=New-JobStore $master
  try{
@@ -2507,7 +2509,7 @@ Check 'state texts follow the table' {
   @{E='idle';J=(New-StubJob 'failed');S='No final transcript';P='The final transcript did not finish.'},
   @{E='idle';J=(New-StubJob 'cancelled');S='No final transcript';P='The final transcript did not finish.'},
   @{E='idle';J=(New-StubJob 'done');S=($tick+' Ready');P=($tick+' Final transcript ready')},
-  @{E='idle';J=$null;S=($tick+' Ready');P=($tick+' Final transcript ready')},
+  @{E='idle';J=$null;S='No final transcript';P='The final transcript did not finish.'},   # residual I1: no job and no transcript on disk
   @{E='saved';J=(New-StubJob 'done');S=($tick+' Saved');P=($tick+' Saved to C:\Pulong')},
   @{E='moving';J=(New-StubJob 'done');S=('Moving'+$ell);P=('Moving the files'+$ell)},
   @{E='error';J=(New-StubJob 'done');S='Not saved';P=$msg}
@@ -2563,22 +2565,29 @@ Check 'the chip counts entries and opens the picked one' {
  }finally{$script:recordingSessionActive=$false;$txtLiveFeed.Clear()}
 }
 
-Check 'a session cancelled during Stop still gets an entry and can be saved' {
+Check 'a meeting whose final pass could not start still gets an entry and can be saved' {
  Reset-Done
- $f=New-DoneFixture 'cancel' -Open
+ $f=New-DoneFixture 'jobless' -Open
  try{
-  # The real cancel-at-Stop branch finishes and disposes the store (ruling 4: no pre-disposed store).
+  # Residual I1/M1: the job-less Stop path finishes and disposes the store (ruling 4: no pre-disposed store).
+  [IO.File]::Delete($f.Txt)   # no final pass ran, so there is no final transcript
   $script:liveStore=$f.Store;$script:masterWav=$f.Master;$script:liveSessionDir=$f.Live
   Require (-not $f.Store.IsDisposed) 'fixture store already disposed'
-  Complete-CancelledStop -Note ''
-  Require ($f.Store.IsDisposed) 'the cancel branch did not dispose the store'
-  Require ((Read-StatusAt $f.Live).finished -eq $true) 'the cancel branch did not finish the store'
+  Complete-JoblessStop -Note '' -Message 'The final transcript could not be started: job broke'
+  Require ($f.Store.IsDisposed) 'the job-less path did not dispose the store'
+  Require ((Read-StatusAt $f.Live).finished -eq $true) 'the job-less path did not finish the store'
   Require ([IO.File]::Exists($f.Master+'.transcription.log')) 'no diagnostic log'
+  Require ([IO.File]::ReadAllText($f.Master+'.transcription.log').Contains('job broke')) 'the diagnostic log does not say why'
+  Require ($txtLiveFeed.Text.Contains('[error] The final transcript could not be started: job broke')) "feed [$($txtLiveFeed.Text)]"
+  Require ($pillLive.Caption -eq 'FAILED') "pill [$($pillLive.Caption)]"
   $e=New-DoneEntry -Session $f.Session
-  Require ($null -eq $e.Job) 'a cancelled session has a job'
-  Require ((Get-DoneStateText $e) -ceq ($tick+' Ready')) "state [$(Get-DoneStateText $e)]"
+  Require ($null -eq $e.Job) 'a job-less session has a job'
+  # Residual I1: a job-less entry with no final transcript on disk never claims it is ready.
+  Require ((Get-DoneStateText $e) -ceq 'No final transcript') "state [$(Get-DoneStateText $e)]"
+  Require ((Get-DoneProgressCore $e) -ceq 'The final transcript did not finish.') "progress [$(Get-DoneProgressCore $e)]"
   $folder=New-SaveFolder
   Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
+  Require ($lblDoneProgress.Text -ceq 'The final transcript did not finish.') "panel [$($lblDoneProgress.Text)]"
   Request-DoneSave $e
   Require ($e.State -eq 'waiting') "state after Save here [$($e.State)]"
   Step-DoneUntil $e
@@ -2590,6 +2599,143 @@ Check 'a session cancelled during Stop still gets an entry and can be saved' {
   Require ((Read-StatusAt (Join-Path $folder 'Team - Live')).masterWav -eq (Join-Path $folder 'Team.wav')) 'status.json masterWav not rewritten'
   Require ($lblDoneProgress.Text -ceq ($tick+' Saved to '+$folder)) "progress [$($lblDoneProgress.Text)]"
  }finally{$script:liveStore=$null;$script:liveSessionDir='';$script:masterWav=Join-Path $fixture 'Recording_test.wav';$f.Store.Dispose()}
+}
+
+Check 'a job-less entry is ready only when its final transcript exists' {
+ Reset-Done
+ $f=New-DoneFixture 'restored'
+ try{
+  $e=New-DoneEntry -Session $f.Session   # a pending save restored at startup: no job, transcript on disk
+  Require ((Get-DoneStateText $e) -ceq ($tick+' Ready')) "with a transcript: state [$(Get-DoneStateText $e)]"
+  Require ((Get-DoneProgressCore $e) -ceq ($tick+' Final transcript ready')) "with a transcript: progress [$(Get-DoneProgressCore $e)]"
+  [IO.File]::Delete($f.Txt)
+  Require ((Get-DoneStateText $e) -ceq 'No final transcript') "without: state [$(Get-DoneStateText $e)]"
+  Require ((Get-DoneProgressCore $e) -ceq 'The final transcript did not finish.') "without: progress [$(Get-DoneProgressCore $e)]"
+  $e.State='waiting'
+  Require ((Get-DoneProgressCore $e) -ceq 'The final transcript did not finish.') "waiting without: progress [$(Get-DoneProgressCore $e)]"
+ }finally{$f.Store.Dispose()}
+}
+
+# Residual I1 + M1: the real Record handler's stop part, run with a fake CoreAudio. A close asked
+# for during the drain (FormClosing sets cancelRequested and closeAfterCancel) must not cancel the
+# meeting: its final pass is queued, the close then runs and counts it. A throwing job creation
+# still resets Record and the device controls, logs, and says so.
+function New-StopHandlerFixture{
+ $rec=$ast.FindAll({param($n)$n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Expression.Extent.Text -eq '$btnRecord' -and $n.Member.Extent.Text -eq 'Add_Click'},$true)|Select-Object -First 1
+ Require ($null -ne $rec) 'record handler not found'
+ $body=$rec.Arguments[0].ScriptBlock.Extent.Text;$body=$body.Substring(1,$body.Length-2)
+ return [scriptblock]::Create($body.Replace('[AudioEngine.CoreAudio]::','$fakeCore.'))
+}
+function New-StopButton{
+ $b=[pscustomobject]@{Text='Stop';Kind='Success';Enabled=$true;Invalidated=0}
+ $b|Add-Member ScriptMethod Invalidate {$this.Invalidated++}
+ return $b
+}
+$script:stopStubs={
+ function Stop-Snapshots {}
+ function Request-ScreenStop {}
+ function Stop-LagWarning {}
+ function Update-LiveFeed { param([switch]$Force) }
+ function Sync-MicMonitor { $script:t4Mic++ }
+ function Get-SelectedModel { param($Combo) return $model }
+ function Get-LangCode { param($Combo) return 'tl' }
+ function Update-DoneList {}
+}
+Check 'a close during the Stop drain still queues the final pass, then asks before closing' {
+ Reset-Done;. $script:jobStubs;Reset-FinalJobs;Reset-Prompts;. $script:stopStubs
+ $handler=New-StopHandlerFixture
+ $f=New-DoneFixture 'closedrain' -Open
+ [IO.File]::Delete($f.Txt)
+ $btnRecord=New-StopButton
+ $liveTimer=New-Object Windows.Forms.Timer;$liveEngineTimer=New-Object Windows.Forms.Timer;$feedTimer=New-Object Windows.Forms.Timer
+ $chkSys=New-Object Windows.Forms.CheckBox;$chkMic=New-Object Windows.Forms.CheckBox;$cmbOutputDev=New-Object Windows.Forms.ComboBox;$cmbInputDev=New-Object Windows.Forms.ComboBox
+ $btnRefreshDev=New-Object Windows.Forms.Button;$btnTabFile=New-Object Windows.Forms.Button;$chkScreenRec=New-Object Windows.Forms.CheckBox
+ foreach($c in @($chkSys,$chkMic,$cmbOutputDev,$cmbInputDev,$btnRefreshDev,$btnTabFile,$chkScreenRec)){$c.Enabled=$false}
+ $cmbFinalModel=New-Object Windows.Forms.ComboBox;$txtLiveKeywords=New-Object Windows.Forms.TextBox;$lblDuration=New-Object Windows.Forms.Label;$lblDuration.Text='00:00:11'
+ # The click on X during the 10 s drain: the app's FormClosing defers it (finalizing and uiBusy are set).
+ function Stop-LiveEngine { param([int]$DrainMs) $script:cancelRequested=$true;$script:closeAfterCancel=$true;return $true }
+ $script:t4Close=New-Object Collections.ArrayList
+ $form=[pscustomobject]@{}
+ $form|Add-Member ScriptMethod Close {
+  # What FormClosing does next: no deferral now, so it asks about unfinished final passes (spec 5.7).
+  [void]$script:t4Close.Add([pscustomobject]@{Active=@(Get-ActiveFinalPassJobs).Count;Cancel=$script:cancelRequested;Finalizing=$script:finalizing;Asked=(Confirm-CloseWithJobs)})
+ }
+ $script:PromptAnswers=@{'close-jobs'='Keep open'}
+ $fakeCore=[pscustomobject]@{Stops=0};$fakeCore|Add-Member ScriptMethod StopRecording {$this.Stops++}
+ try{
+  $script:uiBusy=$false;$script:closeAfterCancel=$false;$script:cancelRequested=$false;$script:t4Mic=0
+  $script:recordingSessionActive=$true;$script:liveStore=$f.Store;$script:masterWav=$f.Master;$script:liveSessionDir=$f.Live
+  $script:liveTranscriber=$null;$script:chunkBusy=$false;$script:chunkRunner=$null;$script:chunkWav=Join-Path $fixture 'none-chunk.wav'
+  $script:liveStart=$script:jobStart;$script:liveLatestSnapshot='';$script:cloudStreamedSeconds=0
+  Set-EngineSectionLocked $true
+  & $handler
+  $jobs=@($script:finalJobs)
+  Require ($jobs.Count -eq 1) "final pass jobs queued: $($jobs.Count)"
+  Require ($jobs[0].State -eq 'queued' -and [object]::ReferenceEquals($jobs[0].Store,$f.Store)) "job [$($jobs[0].State)]"
+  Require (-not $f.Store.IsDisposed -and (Read-StatusAt $f.Live).finished -ne $true) 'the store was finished although its final pass is queued'
+  Require (-not $txtLiveFeed.Text.Contains('Cancelled by user.')) "the meeting was cancelled: $($txtLiveFeed.Text)"
+  $e=@($script:doneEntries)
+  Require ($e.Count -eq 1 -and [object]::ReferenceEquals($e[0].Job,$jobs[0])) 'the Finished entry has no job'
+  Require ((Get-DoneStateText $e[0]) -ceq 'Waiting') "entry [$(Get-DoneStateText $e[0])]"
+  Require ($script:t4Close.Count -eq 1) "Close calls: $($script:t4Close.Count)"
+  $c=$script:t4Close[0]
+  Require ($c.Active -eq 1 -and -not $c.Cancel -and -not $c.Finalizing) "at the close: active $($c.Active), cancel $($c.Cancel), finalizing $($c.Finalizing)"
+  Require ($script:PromptLog -contains 'close-jobs' -and $c.Asked -eq $false) ('the close did not ask about this meeting: '+($script:PromptLog -join ','))
+  Require (-not $script:closeAfterCancel -and -not $script:cancelRequested) "left behind: closeAfterCancel $($script:closeAfterCancel), cancel $($script:cancelRequested)"
+  # Keep open: the meeting's final pass runs in this run.
+  Step-JobUntil $jobs[0] @('done','failed')
+  Require ($jobs[0].State -eq 'done' -and [IO.File]::Exists($jobs[0].FinalTranscript)) "after Keep open the final pass [$($jobs[0].State)] [$($jobs[0].Error)]"
+  Require ($btnRecord.Text -eq 'Record' -and $btnRecord.Enabled -and $btnRecord.Kind -eq 'Danger') "Record [$($btnRecord.Text)] $($btnRecord.Enabled)"
+ }finally{
+  $liveTimer.Dispose();$liveEngineTimer.Dispose();$feedTimer.Dispose();Reset-Prompts
+  $script:recordingSessionActive=$false;$script:finalizing=$false;$script:finalPassHold=$false;$script:cancelRequested=$false;$script:closeAfterCancel=$false
+  $script:liveStore=$null;$script:liveSessionDir='';$script:masterWav=Join-Path $fixture 'Recording_test.wav';$f.Store.Dispose()
+ }
+}
+
+Check 'a throwing final pass job at Stop still resets Record, logs and says so' {
+ Reset-Done;. $script:jobStubs;Reset-FinalJobs;Reset-Prompts;. $script:stopStubs
+ $handler=New-StopHandlerFixture
+ $f=New-DoneFixture 'jobthrow' -Open
+ [IO.File]::Delete($f.Txt)
+ $btnRecord=New-StopButton
+ $liveTimer=New-Object Windows.Forms.Timer;$liveEngineTimer=New-Object Windows.Forms.Timer;$feedTimer=New-Object Windows.Forms.Timer
+ $chkSys=New-Object Windows.Forms.CheckBox;$chkMic=New-Object Windows.Forms.CheckBox;$cmbOutputDev=New-Object Windows.Forms.ComboBox;$cmbInputDev=New-Object Windows.Forms.ComboBox
+ $btnRefreshDev=New-Object Windows.Forms.Button;$btnTabFile=New-Object Windows.Forms.Button;$chkScreenRec=New-Object Windows.Forms.CheckBox
+ foreach($c in @($chkSys,$chkMic,$cmbOutputDev,$cmbInputDev,$btnRefreshDev,$btnTabFile,$chkScreenRec)){$c.Enabled=$false}
+ $cmbFinalModel=New-Object Windows.Forms.ComboBox;$txtLiveKeywords=New-Object Windows.Forms.TextBox;$lblDuration=New-Object Windows.Forms.Label;$lblDuration.Text='00:00:11'
+ function Stop-LiveEngine { param([int]$DrainMs) return $true }
+ function New-FinalPassJob { throw 'job broke' }
+ $cmbLiveModel=New-Object Windows.Forms.ComboBox
+ $form=[pscustomobject]@{Closes=0};$form|Add-Member ScriptMethod Close {$this.Closes++}
+ $fakeCore=[pscustomobject]@{Stops=0};$fakeCore|Add-Member ScriptMethod StopRecording {$this.Stops++}
+ $logBefore=Read-AppLog
+ try{
+  $script:uiBusy=$false;$script:closeAfterCancel=$false;$script:cancelRequested=$false;$script:t4Mic=0
+  $script:recordingSessionActive=$true;$script:liveStore=$f.Store;$script:masterWav=$f.Master;$script:liveSessionDir=$f.Live
+  $script:liveTranscriber=$null;$script:chunkBusy=$false;$script:chunkRunner=$null;$script:chunkWav=Join-Path $fixture 'none-chunk.wav'
+  $script:liveStart=$script:jobStart;$script:liveLatestSnapshot='';$script:cloudStreamedSeconds=0
+  Set-EngineSectionLocked $true
+  $threw=$null
+  try{& $handler}catch{$threw=$_.Exception.Message}
+  Require ($null -eq $threw) "the handler threw: $threw"
+  Require ($btnRecord.Text -eq 'Record' -and $btnRecord.Enabled -and $btnRecord.Kind -eq 'Danger') "Record stuck [$($btnRecord.Text)] enabled $($btnRecord.Enabled) kind $($btnRecord.Kind)"
+  foreach($c in @($chkSys,$chkMic,$cmbOutputDev,$cmbInputDev,$btnRefreshDev,$btnTabFile,$chkScreenRec)){Require $c.Enabled "a control stayed disabled: $($c.GetType().Name)"}
+  Require ($script:t4Mic -ge 1) 'the mic monitor was not synced again'
+  Require (-not $script:finalizing -and -not $script:recordingSessionActive) "finalizing $($script:finalizing), active $($script:recordingSessionActive)"
+  Require ($cmbLiveModel.Enabled -and -not $lblEngineLocked.Visible) 'the Live engine section stayed locked'
+  Require ((Read-AppLog).Length -gt $logBefore.Length -and (Read-AppLog).Contains('job broke')) "app.log [$(Read-AppLog)]"
+  Require ($txtLiveFeed.Text -match '\[error\][^\r\n]*job broke') "the feed does not say so: $($txtLiveFeed.Text)"
+  Require ($f.Store.IsDisposed -and (Read-StatusAt $f.Live).finished -eq $true) 'the store was not finished and disposed'
+  $e=@($script:doneEntries)
+  Require ($e.Count -eq 1 -and $null -eq $e[0].Job) "entries $($e.Count)"
+  Require ((Get-DoneStateText $e[0]) -ceq 'No final transcript') "entry [$(Get-DoneStateText $e[0])]"
+  Require ($form.Closes -eq 0) 'the app closed'
+ }finally{
+  $liveTimer.Dispose();$liveEngineTimer.Dispose();$feedTimer.Dispose()
+  $script:recordingSessionActive=$false;$script:finalizing=$false;$script:finalPassHold=$false;$script:cancelRequested=$false;$script:closeAfterCancel=$false
+  $script:liveStore=$null;$script:liveSessionDir='';$script:masterWav=Join-Path $fixture 'Recording_test.wav';$f.Store.Dispose()
+ }
 }
 
 Check 'save waits for the final pass and the mux' {
@@ -2946,10 +3092,10 @@ Check 'Stop makes an entry for every session, Record hides the panel, the timer 
  $startPart=$source.Substring($start,$stop-$start)
  $sr=$startPart.IndexOf('StartRecording(');$hd=$startPart.IndexOf('Hide-DonePanel')
  Require ($hd -gt $sr) 'Record does not hide the Finished panel after capture starts'
- $cancel=$source.IndexOf('if ($script:cancelRequested) {',$stop);$end=$source.IndexOf('# ==============================================================================',$stop)
+ $jobAt=$source.IndexOf('$job = New-FinalPassJob',$stop);$end=$source.IndexOf('# ==============================================================================',$stop)
  $ds=$source.IndexOf('New-DoneSession',$stop);$de=$source.IndexOf('New-DoneEntry',$stop);$fj=$source.IndexOf('Add-FinalPassJob',$stop)
- Require ($ds -gt $stop -and $ds -lt $cancel) 'the session record is not built before the cancel branch'
- Require ($de -gt $fj -and $de -lt $end) 'the entry is not made after both branches'
+ Require ($ds -gt $stop -and $ds -lt $jobAt) 'the session record is not built before the final pass job'
+ Require ($de -gt $fj -and $de -lt $end) 'the entry is not made after the job (or its failure)'
  Require ($source.Substring($de,$end-$de).Contains('Show-DoneEntry')) 'Stop does not show the entry'
  Require ($source -match '\$finalPassTimer\.Add_Tick\(\{ try \{ Step-FinalPassJobs \} catch \{ \}; try \{ Step-DoneSaves \} catch \{ \} \}\)') 'the timer does not step the saves'
  Require ($source -match "LastSaveFolder = ''") 'LastSaveFolder default missing'

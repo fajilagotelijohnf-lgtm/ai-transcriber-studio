@@ -266,8 +266,14 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             # ShowDialog hides/disposes only after this enclosing Idle callback
             # returns. Its accepted second FormClosing is observable right now.
             Assert-RecordingSmoke $script:recordingSmokeCloseAccepted 'Close was not honored after finalization unwound'
+            # Residual I1: the close does not cancel the stopped meeting. Its final pass was queued,
+            # the close then asked about it (spec 5.7), and only the answer Close ended it.
+            $closeJobs=@($script:finalJobs)
+            Assert-RecordingSmoke ($closeJobs.Count -eq 1) ('Final pass jobs after a close during Stop: '+$closeJobs.Count)
+            Assert-RecordingSmoke (@($script:PromptLog | Where-Object { $_ -eq 'close-jobs' }).Count -eq 1) ('close-jobs prompts: '+(@($script:PromptLog) -join ','))
+            Assert-RecordingSmoke ($closeJobs[0].State -eq 'cancelled') ('The close left the final pass '+$closeJobs[0].State)
             Assert-RecordingSmoke (-not (Test-Path -LiteralPath $transcript)) 'Cancelled finalization wrote a transcript'
-            Assert-RecordingSmoke ($pillLive.Caption -eq 'CANCELLED') 'Close cancellation did not report its final state'
+            Assert-RecordingSmoke ($txtLiveFeed.Text -notmatch 'Cancelled by user') ('The stop was cancelled instead of finished: '+$txtLiveFeed.Text)
             $script:recordingSmokeResult.CloseDeferred=$true
         } elseif ($Case -in @('SingleModel','MultipleModels')) {
             Assert-RecordingSmoke ($pillLive.Caption -eq 'COMPLETE') ('Recording final pass did not complete. '+$txtLiveFeed.Text)
@@ -296,7 +302,9 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
                 foreach ($item in $selection) { Assert-RecordingSmoke ($null -eq $item.File) 'Zero-model selection returned a model' }
             }
         }
-        if ($Case -notin @('SingleModel','MultipleModels')) {
+        # A close during Stop is not a failed final pass any more (residual I1): like CloseWithFinalPass,
+        # the owner's Close ended a queued job, so there is no failure log beside the recording.
+        if ($Case -notin @('SingleModel','MultipleModels','CloseDuringFinalization')) {
             $diagnostic=$master+'.transcription.log'
             Assert-RecordingSmoke (Test-Path -LiteralPath $diagnostic -PathType Leaf) 'Failed finalization did not preserve a diagnostic log beside the recording'
             $diagnosticText=Get-Content -LiteralPath $diagnostic -Raw -Encoding UTF8
@@ -311,7 +319,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
         $script:recordingSmokeResult.Message=if ($Case -in @('SingleModel','MultipleModels')) {
             'Actual Stop button, JFK final transcript and cleanup checks passed'
         } elseif ($Case -eq 'CloseDuringFinalization') {
-            'Close deferred disposal, cancelled finalization and cleaned up successfully'
+            'Close deferred until Stop finished, queued the final pass, asked, then cancelled it and cleaned up'
         } else { 'Actual Stop button preserved the recording and reported the expected failure' }
     } catch {
         $script:recordingSmokeResult.Message=$_.Exception.Message
@@ -325,6 +333,8 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
 })
 # Prompt answers are preset before the app loads (its STATE keeps a preset table).
 if ($Case -eq 'CloseWithFinalPass') { $script:PromptAnswers=@{'close-jobs'=@('Keep open','Close')} }
+# A close during Stop's drain finishes the Stop first; the close that follows asks about its final pass.
+if ($Case -eq 'CloseDuringFinalization') { $script:PromptAnswers=@{'close-jobs'='Close'} }
 # A failed BackToBack check closes with jobs still running; answer instead of hanging hidden.
 if ($Case -eq 'BackToBack') { $script:PromptAnswers=@{'close-jobs'='Close'} }
 try { . (Join-Path $InstallDir 'Transcriber-UI.ps1') }

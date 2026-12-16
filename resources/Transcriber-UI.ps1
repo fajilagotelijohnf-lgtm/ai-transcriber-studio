@@ -12835,8 +12835,18 @@ function Get-DoneStateText {
         if ($st -eq 'queued') { return 'Waiting' }
         if (@('converting', 'gain', 'transcribing', 'formatting') -contains $st) { return ('Working' + $ell + ' ' + [int]$job.Progress + '%') }
         if (@('failed', 'cancelled') -contains $st) { return 'No final transcript' }
-    }
+    } elseif (-not (Test-DoneTranscriptExists $Entry)) { return 'No final transcript' }
     return ([string][char]0x2713 + ' Ready')
+}
+
+# A job-less entry (a restored pending save, or a Stop whose job could not start) is ready
+# only when its final transcript is on disk.
+function Test-DoneTranscriptExists {
+    param($Entry)
+    try {
+        $t = Get-DoneTranscriptPath $Entry -Derive
+        return ([bool]$t -and [IO.File]::Exists($t))
+    } catch { return $false }
 }
 
 # The panel's progress line (same table). A save still pending says so when pending-save.json
@@ -12877,7 +12887,7 @@ function Get-DoneProgressCore {
             return ('Making the final transcript' + $ell + ' ' + [int]$job.Progress + '%')
         }
         if (@('failed', 'cancelled') -contains $st) { return 'The final transcript did not finish.' }
-    }
+    } elseif (-not (Test-DoneTranscriptExists $Entry)) { return 'The final transcript did not finish.' }
     return ([string][char]0x2713 + ' Final transcript ready')
 }
 
@@ -13337,11 +13347,13 @@ function Complete-SessionMove {
     $Entry.Warning = if ($failed.Count -gt 0) { Get-DoneWarningText @($failed.ToArray()) } else { '' }
 }
 
-# The cancel-at-Stop branch (the app is closing; FormClosing deferred it during this Stop): no
-# final pass, as in v1. The store is finished with the undrained note and disposed here.
-function Complete-CancelledStop {
-    param([string]$note)
-    $failureMessage = 'Cancelled by user.'
+# The Stop part when its final pass job could not be made or queued: no final pass, so the store
+# is finished with the undrained note and disposed here, and the feed, the pill, the diagnostic
+# log beside the WAV and the stream line say why. (A close during the drain is not a reason: the
+# Stop then queues the job as usual and the close that follows asks first, spec 5.7.)
+function Complete-JoblessStop {
+    param([string]$note, [string]$Message)
+    $failureMessage = if ($Message) { $Message } else { 'The final transcript could not be started.' }
     $diagnosticLog = $script:masterWav + '.transcription.log'
     Add-Line $txtLiveFeed "[error] $failureMessage"
     try { [IO.File]::WriteAllText($diagnosticLog, ((Get-Date -Format s)+"`r`n"+$failureMessage+"`r`nAudio: "+$script:masterWav), (New-Object Text.UTF8Encoding($true))); Add-Line $txtLiveFeed "Diagnostic log: $diagnosticLog" } catch { }
@@ -13352,8 +13364,19 @@ function Complete-CancelledStop {
         try { Update-LiveFeed -Force } catch { }
         try { $script:liveStore.Dispose() } catch { }
     }
-    Set-Pill $pillLive 'CANCELLED' 'error'
+    Set-Pill $pillLive 'FAILED' 'error'
     $lblStreamInfo.Text = 'Audio kept. ' + $failureMessage
+}
+
+# The Stop part's finally: Record and the device controls are usable again, whatever happened
+# above. Not while a failed StopRecording left the recording running (Record then stays Stop).
+function Restore-RecordControls {
+    if ($script:recordingSessionActive) { return }
+    try { $btnRecord.Enabled = $true; $btnRecord.Text = 'Record'; $btnRecord.Kind = 'Danger'; $btnRecord.Invalidate() } catch { }
+    foreach ($c in @($chkSys, $chkMic, $cmbOutputDev, $cmbInputDev, $btnRefreshDev, $btnTabFile, $chkScreenRec)) {
+        if ($null -ne $c) { try { $c.Enabled = $true } catch { } }
+    }
+    try { Sync-MicMonitor } catch { }
 }
 
 # ==============================================================================
@@ -13936,12 +13959,12 @@ $btnRecord.Add_Click({
     } catch { }
     $doneJob = $null
 
-    if ($script:cancelRequested) {
-        # The app is closing (FormClosing deferred it during this Stop): no final pass, as in v1.
-        Complete-CancelledStop -Note $note
-    } else {
-        # Spec 5.7: the final pass is a background job with its own copy of what it
-        # needs, read now; $finalPassTimer runs it, so Record is usable once this returns.
+    # Spec 5.7: the final pass is a background job with its own copy of what it needs, read
+    # now; $finalPassTimer runs it, so Record is usable once this returns. A close asked for
+    # during the drain (FormClosing deferred it) does not cancel this meeting: the job is
+    # queued as usual, and the close in the finally below asks before ending it.
+    $job = $null
+    try {
         $finalModel = Get-SelectedModel $cmbFinalModel
         $job = New-FinalPassJob -Store $script:liveStore -MasterWav $script:masterWav -SessionDir $script:liveSessionDir -Model $finalModel `
                                 -Language (Get-FinalPassLanguage -Model $finalModel -Locked $finalLocked -Selected (Get-LangCode $cmbLang)) `
@@ -13951,6 +13974,17 @@ $btnRecord.Add_Click({
         $doneJob = $job
         try { Update-LiveFeed -Force } catch { }
         $feedTimer.Stop()
+    } catch {
+        $jobError = $_.Exception.Message
+        Write-AppLog ('Stop: the final pass could not be queued for ' + [string]$script:masterWav + ': ' + $jobError)
+        if ($null -ne $job -and $null -ne $script:finalJobs -and $script:finalJobs.Contains($job)) {
+            # Queued before the failure: it runs; only say what went wrong.
+            $doneJob = $job
+            try { $feedTimer.Stop() } catch { }
+            try { Add-Line $txtLiveFeed ('[warning] ' + $jobError) } catch { }
+        } else {
+            Complete-JoblessStop -Note $note -Message ('The final transcript could not be started: ' + $jobError)
+        }
     }
 
     # Every stopped session gets an entry, a cancelled one included; the panel shows it.
@@ -13963,19 +13997,20 @@ $btnRecord.Add_Click({
         } catch { }
     }
 
-    $btnRecord.Text = 'Record'
-    $btnRecord.Kind = 'Danger'
-    $btnRecord.Enabled = $true
-    $btnRecord.Invalidate()
-    $chkSys.Enabled = $true; $chkMic.Enabled = $true
-    $cmbOutputDev.Enabled = $true; $cmbInputDev.Enabled = $true; $btnRefreshDev.Enabled = $true
-    $btnTabFile.Enabled = $true; $chkScreenRec.Enabled = $true
     Remove-Item -LiteralPath $script:chunkWav -Force -ErrorAction SilentlyContinue
-    Sync-MicMonitor
+    } catch {
+        # Anything else that threw: the finally still gives Record back; the owner and app.log hear why.
+        $stopError = $_.Exception.Message
+        Write-AppLog ('Stop failed: ' + $stopError)
+        Add-Line $txtLiveFeed ('[error] Stop: ' + $stopError)
+        try { Show-Toast 'Stop did not finish cleanly; see the transcript area.' } catch { }
     } finally {
+        Restore-RecordControls   # Record, the devices and the File tab, on every path (not while still recording)
         Exit-RecordStop   # after the drain and the queued job; also when anything above threw
         $script:finalizing=$false
-        if ($script:closeAfterCancel) { $script:closeAfterCancel = $false; $form.Close() }
+        # A close asked for during this Stop runs now, as a normal close: it asks before ending
+        # the final passes (this meeting's included) and leaves no cancel behind on Keep open.
+        if ($script:closeAfterCancel) { $script:closeAfterCancel = $false; $script:cancelRequested = $false; $form.Close() }
     }
 })
 
