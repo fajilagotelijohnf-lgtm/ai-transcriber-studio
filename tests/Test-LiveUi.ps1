@@ -98,7 +98,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Test-FinalPassShown','Start-FinalPassRunner','Start-FinalPassWhisper','Receive-FinalPassRunner','Set-FinalPassFailed','Close-FinalPassJob','Close-FinalPassStore',
  'Get-ConvertArgs','Get-GainArgs','Get-GainDb','Format-Transcript','Save-Transcript','New-OutputJob','Close-OutputJob','Build-WhisperArgs','Exit-RecordStop',
  'Get-SessionMasterWav','Update-TranscriptHeaderPaths',
- 'New-DoneSession','New-DoneEntry','Get-DoneDefaultName','Get-DoneDefaultFolder','Get-DoneTranscriptPath','Get-DoneFileList','Get-DoneMoveItems',
+ 'New-DoneSession','New-DoneEntry','Get-DoneDefaultName','Get-DoneDefaultFolder','Get-DoneTranscriptPath','Get-DoneFileList','Format-DoneFilesText','Get-DoneMoveItems',
  'Write-AppLog','Sync-DoneEntryFields','Set-DoneFinishFailed','Set-PendingSaveError','Set-DoneFieldsText','Get-DoneProgressCore','Get-DoneWarningText',
  'Get-DoneStateText','Get-DoneProgressText','Get-DoneTitleText','Save-DoneEntryFields','Update-DonePanel','Show-DoneEntry','Hide-DonePanel','Set-DonePanel',
  'Invoke-DoneListPick','Invoke-DoneNew','Invoke-DoneOpen','Update-DoneList','Request-DoneSave','Test-DoneReady','Start-DoneMove','Complete-DoneMove','Step-DoneSaves',
@@ -2748,7 +2748,7 @@ Check 'save waits for the final pass and the mux' {
  $e=New-DoneEntry -Session $f.Session -Job $job
  $folder=New-SaveFolder
  Show-DoneEntry -Entry $e;$txtDoneName.Text='Team';$txtDoneFolder.Text=$folder
- Require ($lblDoneFiles.Text.Contains('Screen recording (.mp4)')) "files [$($lblDoneFiles.Text)]"
+ Require ($lblDoneFiles.Text.Replace([char]0xA0,' ').Contains('Screen recording (.mp4)')) "files [$($lblDoneFiles.Text)]"
  Request-DoneSave $e
  Require ($e.State -eq 'waiting') "state [$($e.State)]"
  Require (-not $txtDoneName.ReadOnly -and $btnDoneBrowse.Enabled -and -not $btnDoneSave.Enabled) 'name or folder locked while waiting (spec 5.5), or Save here still on'
@@ -2771,6 +2771,42 @@ Check 'save waits for the final pass and the mux' {
  Require ($script:Settings.LastSaveFolder -eq $folder) "LastSaveFolder [$($script:Settings.LastSaveFolder)]"
  Require ((Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8|ConvertFrom-Json).LastSaveFolder -eq $folder) 'LastSaveFolder not exported'
  Require ($job.MasterWav -eq (Join-Path $folder 'Team.wav') -and $job.FinalTranscript -eq (Join-Path $folder 'Team - Transcript.txt') -and $job.SessionDir -eq (Join-Path $folder 'Team - Live')) 'the job kept the old paths'
+}
+
+# Residual ui M2 (spec 5.4, Ruling 28): the file list wraps between whole items instead of being cut
+# with an ellipsis, the full list is in a tooltip, and a list that changes lays the panel out again
+# (its height follows the lines). Test-Layout checks the fit at every size and DPI.
+Check 'Finished panel file list: whole items, the full list in a tooltip, a relayout when it changes' {
+ Reset-Done
+ $f=New-DoneFixture 'files'
+ $job=New-StubJob 'transcribing' 10;$job.Store=$f.Store;$job.MasterWav=$f.Master;$job.SessionDir=$f.Live
+ $e=New-DoneEntry -Session $f.Session -Job $job
+ $script:t3Layouts=0
+ function script:Update-FeedLayout{$script:t3Layouts++}
+ $script:tipControlBar=New-Object Windows.Forms.ToolTip   # only here: other checks run with no tooltip object
+ try{
+  Show-DoneEntry -Entry $e
+  $nb=[string][char]0xA0;$sep=' '+[char]0xB7+' '
+  [string[]]$items=Get-DoneFileList $e
+  Require ($items.Count -eq 3 -and $items[0] -ceq 'Audio (.wav)') "items [$($items -join '|')]"
+  $want=((@('Will move: '+$items[0])+@($items|Select-Object -Skip 1))|ForEach-Object{$_.Replace(' ',$nb)}) -join $sep
+  Require ($lblDoneFiles.Text -ceq $want) "files [$($lblDoneFiles.Text)]"
+  Require (($lblDoneFiles.Text -split $sep).Count -eq 3) "the items are not separate: [$($lblDoneFiles.Text)]"
+  Require (-not $lblDoneFiles.Text.Contains('...') -and -not $lblDoneFiles.Text.Contains([string][char]0x2026)) 'the file list has an ellipsis'
+  Require ($tipControlBar.GetToolTip($lblDoneFiles) -ceq ("Will move:`r`n"+($items -join "`r`n"))) "tooltip [$($tipControlBar.GetToolTip($lblDoneFiles))]"
+  Require (-not $source.Contains('$lblDoneFiles.AutoEllipsis = $true')) 'the file list label still cuts with an ellipsis'
+  $script:t3Layouts=0
+  Update-DonePanel
+  Require ($script:t3Layouts -eq 0) "an unchanged list laid the panel out again ($($script:t3Layouts))"
+  $snaps=Join-Path $f.Live 'snapshots';[void][IO.Directory]::CreateDirectory($snaps)
+  $bmp=New-Object Drawing.Bitmap 8,8;$bmp.Save((Join-Path $snaps 'snap_101500.jpg'),[Drawing.Imaging.ImageFormat]::Jpeg);$bmp.Dispose()
+  Update-DonePanel
+  Require ($lblDoneFiles.Text.Contains('Snapshots') -and $tipControlBar.GetToolTip($lblDoneFiles).Contains("`r`nSnapshots")) "files [$($lblDoneFiles.Text)] tooltip [$($tipControlBar.GetToolTip($lblDoneFiles))]"
+  Require ($script:t3Layouts -eq 1) "a longer list did not lay the panel out again ($($script:t3Layouts))"
+  $e.State='saved'
+  Update-DonePanel
+  Require ($lblDoneFiles.Text.StartsWith('Moved:'+$nb) -and $tipControlBar.GetToolTip($lblDoneFiles).StartsWith("Moved:`r`n")) "saved files [$($lblDoneFiles.Text)]"
+ }finally{function script:Update-FeedLayout{};$script:tipControlBar.Dispose();Remove-Variable -Name tipControlBar -Scope Script}
 }
 
 # The Complete-SessionMove set-up: a finished current session with a 130 s WAV (longer than the

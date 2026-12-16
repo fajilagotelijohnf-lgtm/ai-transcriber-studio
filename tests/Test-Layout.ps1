@@ -520,7 +520,9 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     $oldFeed = $txtLiveFeed.Bounds; $oldCanvas = $pnlLive.Height; $oldActions = $pnlActions.Bounds
                     $lblDoneTitle.Text = [string][char]0x2713 + ' Recording finished ' + [char]0xB7 + ' 42:10'
                     $lblDoneProgress.Text = 'Making the final transcript' + [char]0x2026 + ' 63%'
-                    $lblDoneFiles.Text = 'Will move: Audio (.wav) ' + [char]0xB7 + ' Final transcript (.txt) ' + [char]0xB7 + ' Live notes (transcript.md + status + metrics) ' + [char]0xB7 + ' Snapshots ' + [char]0xB7 + ' Screen recording (.mp4)'
+                    # Residual ui M2: the longest list (every item, the longer prefix), built the way Update-DonePanel builds it.
+                    $doneItems = @('Audio (.wav)','Final transcript (.txt)','Live notes (transcript.md + status + metrics)','Snapshots','Screen recording (.mp4)')
+                    $lblDoneFiles.Text = Format-DoneFilesText 'Will move: ' $doneItems
                     $inner = @($lblDoneTitle,$lblDoneCost,$lblDoneProgress,$lblDoneNameCap,$txtDoneName,$lblDoneFolderCap,$txtDoneFolder,$btnDoneBrowse,$lblDoneFiles,$btnDoneSave,$btnDoneOpen,$btnDoneNew)
                     $assertPanel = {
                         Require-Layout ($pnlDone.Parent -eq $cardFeed) 'Finished panel is not in the feed card'
@@ -555,6 +557,16 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout ($txtDoneName.Width -ge [Math]::Floor(200 * $scale)) ('Name field too narrow: ' + $txtDoneName.Width)
                         Require-Layout ($txtDoneFolder.Width -ge [Math]::Floor(160 * $scale)) ('Folder field too narrow: ' + $txtDoneFolder.Width)
                         Require-Layout ($lblDoneTitle.Width -ge [Math]::Floor(240 * $scale)) ('Panel title too narrow: ' + $lblDoneTitle.Width)
+                        # Spec 5.4 and Ruling 28: the file list is never cut and never ends in an ellipsis. It wraps
+                        # between items (each item whole on one line) and the panel grows to hold every line.
+                        Require-Layout (-not $lblDoneFiles.AutoEllipsis) 'The file list still cuts its text with an ellipsis'
+                        $wrapFlags = [Windows.Forms.TextFormatFlags]'WordBreak,TextBoxControl'
+                        $filesNeed = [Windows.Forms.TextRenderer]::MeasureText($lblDoneFiles.Text, $lblDoneFiles.Font, [Drawing.Size]::new($lblDoneFiles.ClientSize.Width, [int]::MaxValue), $wrapFlags)
+                        Require-Layout ($filesNeed.Height -le $lblDoneFiles.ClientSize.Height) ('The file list is clipped: needs ' + $filesNeed + ' in ' + $lblDoneFiles.ClientSize)
+                        foreach ($piece in ($lblDoneFiles.Text -split (' ' + [char]0xB7 + ' '))) {
+                            $pw = [Windows.Forms.TextRenderer]::MeasureText($piece, $lblDoneFiles.Font).Width
+                            Require-Layout ($pw -le $lblDoneFiles.ClientSize.Width) ('A file list item does not fit on one line: ' + $piece + ' ' + $pw + ' in ' + $lblDoneFiles.ClientSize.Width)
+                        }
                     }
                     Set-DonePanel $true
                     try {
@@ -578,6 +590,16 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Set-DonePanel $true
                     try { Update-AppLayout -WorkingArea $area; & $assertPanel } finally { Set-DonePanel $false }
                     Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed -and $pnlLive.Height -eq $oldCanvas) ('Relayout with the panel left the transcript moved: ' + $txtLiveFeed.Bounds)
+                    # The emulated DPIs keep the host's text size, but at a real 125% (the owner's 960 px window)
+                    # the list's text is 1.25 times as wide too: the list must still fit with its text at that size.
+                    $hostFilesFont = $lblDoneFiles.Font
+                    $realFilesFont = New-Object Drawing.Font($hostFilesFont.FontFamily, [float]($hostFilesFont.Size * $targetDpi / $hostDpi), $hostFilesFont.Style)
+                    $lblDoneFiles.Font = $realFilesFont
+                    try {
+                        Set-DonePanel $true
+                        try { & $assertPanel } finally { Set-DonePanel $false }
+                    } finally { $lblDoneFiles.Font = $hostFilesFont; $realFilesFont.Dispose() }
+                    Require-Layout ($txtLiveFeed.Bounds -eq $oldFeed -and $pnlLive.Height -eq $oldCanvas) ('The larger list text left the transcript moved: ' + $txtLiveFeed.Bounds)
                 }
                 Check-Layout ($sizeLabel + ' finished meetings chip fits the tab strip') {
                     $agentBefore = $btnConnectAgent.Bounds; $settingsBefore = $btnSettings.Bounds

@@ -7846,8 +7846,8 @@ $txtDoneName = New-AppText -X 0 -Y 0 -W 260
 $txtDoneFolder = New-AppText -X 0 -Y 0 -W 300
 $txtDoneFolder.ReadOnly = $true
 $btnDoneBrowse = New-AppButton -Text ('Change' + [char]0x2026) -X 0 -Y 0 -W 90 -H 28 -Kind 'Subtle'
-$lblDoneFiles = New-Object System.Windows.Forms.Label
-$lblDoneFiles.AutoEllipsis = $true
+$lblDoneFiles = New-Object System.Windows.Forms.Label   # wraps between items (Format-DoneFilesText); never cut
+$lblDoneFiles.UseMnemonic = $false
 $lblDoneFiles.TextAlign = 'MiddleLeft'
 $lblDoneFiles.Font = $FontBrandSub
 $lblDoneFiles.ForeColor = $Theme.InkSoft
@@ -7910,7 +7910,10 @@ function Update-DoneLayout {
     $txtDoneFolder.Bounds = [System.Drawing.Rectangle]::new($x, $boxY, $folderW, $txtDoneFolder.Height)
     $btnDoneBrowse.Bounds = [System.Drawing.Rectangle]::new($x + $folderW + $gap, $y, $browseW, $rowH)
     $y += $rowH + $gap
-    $filesH = [Math]::Max([int][Math]::Round(20 * $s), $lblDoneFiles.Font.Height + 4)
+    # The file list wraps between items (spec 5.4: nothing cut) and the panel grows by its lines.
+    $filesNeed = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneFiles.Text, $lblDoneFiles.Font,
+        [System.Drawing.Size]::new($inner, [int]::MaxValue), [System.Windows.Forms.TextFormatFlags]'WordBreak, TextBoxControl, NoPrefix').Height
+    $filesH = [Math]::Max([Math]::Max([int][Math]::Round(20 * $s), $lblDoneFiles.Font.Height + 4), $filesNeed + 4)
     $lblDoneFiles.Bounds = [System.Drawing.Rectangle]::new($padL, $y, $inner, $filesH)
     $y += $filesH + $gap
     $btnH = [int][Math]::Round(32 * $s)
@@ -7927,6 +7930,19 @@ function Update-DoneLayout {
     }
     $y += $btnH + [int][Math]::Round(10 * $s)
     return [int]$y
+}
+
+# The Finished panel's file list: the items joined by ' . ' (a middle dot), the prefix glued to the
+# first item, and the spaces inside an item no-break spaces, so the label wraps only between items.
+function Format-DoneFilesText {
+    param([string]$Prefix, [string[]]$Items)
+    $nb = [string][char]0xA0
+    $parts = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt @($Items).Count; $i++) {
+        $t = if ($i -eq 0) { $Prefix + $Items[$i] } else { [string]$Items[$i] }
+        [void]$parts.Add($t.Replace(' ', $nb))
+    }
+    return (@($parts) -join (' ' + [char]0xB7 + ' '))
 }
 
 # Undoes what Update-FeedLayout did: the transcript's top goes back to its plain place, then the
@@ -13098,7 +13114,17 @@ function Update-DonePanel {
     $lblDoneCost.Text = if ($cloudSeconds -gt 0) { Get-CloudCostText $cloudSeconds } else { '' }
     $lblDoneCost.Visible = ($cloudSeconds -gt 0)
     $prefix = if ($e.State -eq 'saved') { 'Moved: ' } else { 'Will move: ' }
-    $lblDoneFiles.Text = $prefix + ((Get-DoneFileList $e) -join (' ' + [char]0xB7 + ' '))
+    [string[]]$files = Get-DoneFileList $e   # one array (it returns ,array): @() would nest it
+    $filesText = Format-DoneFilesText $prefix $files
+    $filesChanged = ($lblDoneFiles.Text -cne $filesText)
+    $lblDoneFiles.Text = $filesText
+    # The full list, one item a line (the label wraps it; this reads it without the panel).
+    if ($null -ne $tipControlBar) {
+        $tip = $prefix.Trim() + "`r`n" + ($files -join "`r`n")
+        if ($tipControlBar.GetToolTip($lblDoneFiles) -cne $tip) { $tipControlBar.SetToolTip($lblDoneFiles, $tip) }
+    }
+    # A list with more or fewer items can take another line: the panel and the transcript follow.
+    if ($filesChanged -and $script:donePanelOn) { Update-FeedLayout }
     $locked = (@('moving', 'saved') -contains [string]$e.State) -or (Test-DoneJournalKept $e)
     $txtDoneName.ReadOnly = $locked
     $btnDoneBrowse.Enabled = -not $locked
