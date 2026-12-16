@@ -125,7 +125,7 @@ namespace AITranscriberInstaller {
      case "get_session_info": return ToolText(LiveSession.ReadStatusText(dir), false);
      case "get_latest_snapshot": {
       string snap = LiveSession.LatestSnapshot(dir);
-      if (snap == null) return ToolText("Wala pang snapshot", false);
+      if (snap == null) return ToolText("No snapshot yet", false);
       var image = new Dictionary<string, object> { { "type", "image" }, { "data", Convert.ToBase64String(LiveSession.ReadShared(snap)) }, { "mimeType", "image/jpeg" } };
       return new Dictionary<string, object> { { "content", new object[] { image } }, { "isError", false } };
      }

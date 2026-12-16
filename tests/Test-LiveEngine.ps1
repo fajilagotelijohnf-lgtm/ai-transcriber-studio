@@ -374,12 +374,12 @@ function Test-Golden($minutes,$file){
 }
 Check 'format last 5 minutes matches golden' { if((Read-FixtureLines).Count -lt 30){throw 'fixture too small'};Test-Golden 5 'expected-last5.md' }
 Check 'format whole meeting matches golden' { Test-Golden 0 'expected-all.md' }
-Check 'empty session says wala pang nasasabi' {
+Check 'empty session says nothing said yet' {
  $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),(New-Object 'AudioEngine.LiveLine[]' 0),'',0,$liveNow)
- if(-not $got.Contains("(wala pang nasasabi)`n")){throw $got}
+ if(-not $got.Contains("(nothing said yet)`n")){throw $got}
  $i=New-LiveInfo;$i.Finished=$true;$i.FinalTranscript='C:\x\final.txt'
  $g2=[AudioEngine.LiveFormat]::ForAi($i,(New-Object 'AudioEngine.LiveLine[]' 0),'',15,$liveNow)
- if(-not $g2.Contains('huling 15 min') -or -not $g2.EndsWith("Status: tapos na ang recording $dash final transcript: C:\x\final.txt`n")){throw $g2}
+ if(-not $g2.Contains('last 15 min') -or -not $g2.EndsWith("Status: recording finished $dash final transcript: C:\x\final.txt`n")){throw $g2}
 }
 Check 'status lines: stopped matches golden, finished with and without a final transcript' {
  $lines=Read-FixtureLines
@@ -390,10 +390,10 @@ Check 'status lines: stopped matches golden, finished with and without a final t
  $last="[14:40:41] Sige, so recap natin: Jun ang bahala sa Android bug, Carla sa breakdown.`n"
  $i.Finished=$true
  $g=[AudioEngine.LiveFormat]::ForAi($i,$lines,'',5,$liveNow)
- if(-not $g.EndsWith($last+"Status: tapos na ang recording`n")){throw "finished without a path`n$g"}
+ if(-not $g.EndsWith($last+"Status: recording finished`n")){throw "finished without a path`n$g"}
  $i.FinalTranscript='C:\x\final.txt'
  $g=[AudioEngine.LiveFormat]::ForAi($i,$lines,'',5,$liveNow)
- if(-not $g.EndsWith($last+"Status: tapos na ang recording $dash final transcript: C:\x\final.txt`n")){throw "finished with a path`n$g"}
+ if(-not $g.EndsWith($last+"Status: recording finished $dash final transcript: C:\x\final.txt`n")){throw "finished with a path`n$g"}
  if(([AudioEngine.LiveFormat]::ForAi((New-LiveInfo),$lines,'',5,$liveNow)).Contains('Status:')){throw 'recording session has a status line'}
 }
 Check 'json escaping' {
@@ -510,10 +510,10 @@ Check 'fixture status.json matches store schema' {
  if($keys -ne 'sessionStart,recording,finished,language,languageLocked,model,engine,delaySeconds,lagSeconds,partial,latestSnapshot,masterWav,finalTranscript,transcriptPath,updated'){throw $keys}
  foreach($f in 'transcript.md','status.json','expected-last5.md','expected-all.md','expected-stopped-last5.md'){$b=[IO.File]::ReadAllBytes((Join-Path $liveFx $f));if($b[0] -eq 0xEF){throw "BOM in $f"};if($b -contains 13){throw "CR in $f"}}
 }
-Check 'window with lines but none inside says walang bagong nasabi' {
+Check 'window with lines but none inside says nothing new said' {
  $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:21:12';$l.Text='x'
  $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),[AudioEngine.LiveLine[]]@($l),'',5,$liveNow)
- if(-not $got.EndsWith("(walang bagong nasabi sa huling 5 min)`n")){throw $got}
+ if(-not $got.EndsWith("(nothing new said in the last 5 min)`n")){throw $got}
 }
 Check 'line exactly at the cutoff is included' {
  $got=[AudioEngine.LiveFormat]::ForAi((New-LiveInfo),(Read-FixtureLines),'',5,$liveNow)
@@ -532,7 +532,7 @@ Check 'finish is repeatable and freezes the store' {
   $fs=New-Object IO.FileStream($tp,'Open','Read','ReadWrite');$after=(New-Object IO.StreamReader($fs,$enc)).ReadToEnd();$fs.Dispose()
   if($after -ne $before){throw 'file changed after finish'}
   if($s.Lines().Count -ne 1 -or $s.Partial -ne '' -or $s.Version -ne $v){throw 'state changed after finish'}
-  if(([regex]::Matches($after,'--- tapos na ang recording ---')).Count -ne 1){throw 'marker count'}
+  if(([regex]::Matches($after,'--- recording finished ---')).Count -ne 1){throw 'marker count'}
   if(-not $after.Contains("drain incomplete`nFinal transcript: C:\x\final.txt`n")){throw $after}
   $j=[IO.File]::ReadAllText((Join-Path $d 'status.json'),$enc)|ConvertFrom-Json
   if($j.finalTranscript -ne 'C:\x\final.txt'){throw 'status final'}
@@ -715,7 +715,7 @@ Check 'clip range vectors' {
  }
  $s=$cr::SampleAt([datetime]'2026-12-11 14:21:00',[datetime]'2026-12-11 14:21:01.5');if($s -ne 24000){throw "SampleAt $s"}
  $s=$cr::SampleAt([datetime]'2026-12-11 14:21:00',[datetime]'2026-12-11 14:20:59.9999999');if($s -ne -1){throw "SampleAt before start floors to $s"}
- $order='Dapat mas maaga ang Mula kaysa sa Hanggang.';$outside='Labas sa recording ang napiling oras.'
+ $order='From must be earlier than To.';$outside='The chosen time is outside the recording.'
  foreach($v in @(@(10,10,100,$order),@(-1,5,100,$outside),@(5,101,100,$outside),@(20,10,100,$order))){
   $got=$cr::Check([long]$v[0],[long]$v[1],[long]$v[2]);if($got -cne $v[3]){throw "Check($($v[0]),$($v[1]),$($v[2])) = [$got]"}
  }
@@ -1041,12 +1041,12 @@ Check 'failed commit is marked not skipped' {
   $x.Backend.Default();$x.Backend.Fail();$x.Backend.Fail()
   $x.Live.Start()
   Wait-For {$x.Store.Lines().Count -ge 3} 20000 '3 lines'
-  $t=(Texts $x) -join '|';if($t -ne 'line 1|[hindi ma-transcribe ang bahaging ito]|line 3'){throw "lines $t"}
+  $t=(Texts $x) -join '|';if($t -ne 'line 1|[could not transcribe this part]|line 3'){throw "lines $t"}
   if($x.Backend.CallCount -ne 4){throw "calls $($x.Backend.CallCount)"}
   if($x.Live.ConsecutiveFailures -ne 0){throw "failures $($x.Live.ConsecutiveFailures)"}
   if(-not ([string]$x.Live.LastError).Contains('fake failure')){throw "last error [$($x.Live.LastError)]"}
   $tp=Join-Path $x.Dir 'transcript.md';$fs=New-Object IO.FileStream($tp,'Open','Read','ReadWrite');$txt=(New-Object IO.StreamReader($fs,$enc)).ReadToEnd();$fs.Dispose()
-  if($txt -notmatch "\n\[14:21:0\d\] \[hindi ma-transcribe ang bahaging ito\]\n"){throw $txt}
+  if($txt -notmatch "\n\[14:21:0\d\] \[could not transcribe this part\]\n"){throw $txt}
  }finally{Close-Live $x}
 }
 Check 'drain timeout reports incomplete' {
@@ -1244,7 +1244,7 @@ Check 'finish writes the pointer when it is unreadable' {
  }finally{$a.Dispose()}
 }
 
-# ---- Task 12: after I-save dito moved a finished, disposed session ----
+# ---- Task 12: after Save here moved a finished, disposed session ----
 function Get-StatusKeys($dir){([IO.File]::ReadAllText((Join-Path $dir 'status.json'),$enc)|ConvertFrom-Json).PSObject.Properties.Name -join ','}
 Check 'status and pointer follow a moved session, and only when the pointer named it' {
  $r=New-Store 'movea';$s=$r[0];$old=$r[1];$ptr=$r[2]
@@ -1329,11 +1329,11 @@ Check 'FinishExisting appends the end marker once and rewrites status' {
  $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:22:00';$l.Text='isa';$s.Commit($l)
  $s.UpdateStatus(0,'',$false);$s.Dispose()   # the app ended before the final pass finished
  $keys=Get-StatusKeys $d
- [AudioEngine.LiveStore]::FinishExisting($d,'C:\x\rec_Transcript.txt','tapos sa recovery',$ptr)
+ [AudioEngine.LiveStore]::FinishExisting($d,'C:\x\rec_Transcript.txt','finished in recovery',$ptr)
  [AudioEngine.LiveStore]::FinishExisting($d,$null,$null,$ptr)
  $md=[IO.File]::ReadAllText((Join-Path $d 'transcript.md'),$enc)
- if(([regex]::Matches($md,'--- tapos na ang recording ---')).Count -ne 1){throw "marker count: $md"}
- if(-not $md.EndsWith("[14:22:00] isa`n`n--- tapos na ang recording ---`ntapos sa recovery`nFinal transcript: C:\x\rec_Transcript.txt`n")){throw $md}
+ if(([regex]::Matches($md,'--- recording finished ---')).Count -ne 1){throw "marker count: $md"}
+ if(-not $md.EndsWith("[14:22:00] isa`n`n--- recording finished ---`nfinished in recovery`nFinal transcript: C:\x\rec_Transcript.txt`n")){throw $md}
  $j=[IO.File]::ReadAllText((Join-Path $d 'status.json'),$enc)|ConvertFrom-Json
  if($j.finished -ne $true -or $j.recording -ne $false -or $j.finalTranscript -ne 'C:\x\rec_Transcript.txt'){throw "status finished=$($j.finished) recording=$($j.recording) final=$($j.finalTranscript)"}
  if((Get-StatusKeys $d) -ne $keys){throw 'keys changed'}
@@ -1344,6 +1344,18 @@ Check 'FinishExisting appends the end marker once and rewrites status' {
  [IO.File]::WriteAllText($ptr,('{"sessionDir":'+[AudioEngine.LiveFormat]::Json($other)+',"status":"recording","updated":"2026-12-11T15:00:00+08:00"}'+"`n"),$enc)
  [AudioEngine.LiveStore]::FinishExisting($d,$null,$null,$ptr)
  if(([IO.File]::ReadAllText($ptr,$enc)|ConvertFrom-Json).sessionDir -ne $other){throw 'FinishExisting moved the pointer back'}
+}
+Check 'FinishExisting accepts the end marker written before the English sweep' {
+ $r=New-Store 'finlegacy';$s=$r[0];$d=$r[1];$ptr=$r[2]
+ $l=New-Object AudioEngine.LiveLine;$l.WallClock=[datetime]'2026-12-11 14:22:00';$l.Text='isa';$s.Commit($l)
+ $s.UpdateStatus(0,'',$false);$s.Dispose()
+ $legacy='--- tapos na ang recording ---'   # the end marker of sessions recorded before Task 25b
+ $md=Join-Path $d 'transcript.md'
+ [IO.File]::AppendAllText($md,"`n$legacy`n",$enc)
+ [AudioEngine.LiveStore]::FinishExisting($d,'C:\x\rec_Transcript.txt',$null,$ptr)
+ $t=[IO.File]::ReadAllText($md,$enc)
+ if(([regex]::Matches($t,'--- recording finished ---')).Count -ne 0){throw "a second (new) marker: $t"}
+ if(-not $t.EndsWith("[14:22:00] isa`n`n$legacy`nFinal transcript: C:\x\rec_Transcript.txt`n")){throw $t}
 }
 }finally{
  try{[AudioEngine.LiveStore]::MinStatusIntervalMs=1000}catch{}

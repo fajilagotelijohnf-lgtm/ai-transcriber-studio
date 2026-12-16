@@ -111,7 +111,7 @@ $allowed = @('h264_qsv', 'h264_nvenc', 'h264_amf', 'h264_mf', 'libx264')
 Check 'source: settings, checkbox, stop order and closing are wired' {
     Require ($source.Contains("RecordScreen = `$false")) 'RecordScreen default $false missing from settings'
     Require ($source.Contains('$script:Settings.RecordScreen = [bool]$chkScreenRec.Checked')) 'RecordScreen is not saved at close'
-    Require ($source -match '\$chkScreenRec = New-AppCheck -Text ''I-record din ang screen \(\.mp4\)''') 'checkbox text'
+    Require ($source -match '\$chkScreenRec = New-AppCheck -Text ''Also record the screen \(\.mp4\)''') 'checkbox text'
     Require ($source.Contains('$secCapture.Controls.Add($chkScreenRec)')) 'checkbox not in the Capture section of Settings'
     $start = $source.IndexOf('$btnRecord.Add_Click(')
     $stop = $source.IndexOf('# ---------------- stop ----------------', $start)
@@ -268,7 +268,7 @@ Check 'delay over 15 s while recording the screen: toast exactly once' {
     Update-ScreenSlowHint 14.9
     Require ($script:toasts.Count -eq 0) 'no toast at 14.9 s'
     Update-ScreenSlowHint 15.5; Update-ScreenSlowHint 30
-    Require ($script:toasts.Count -eq 1 -and $script:toasts[0] -eq ('Bumabagal ang transcription ' + [char]0x2014 + ' subukang i-off ang screen recording.')) ('toasts: ' + ($script:toasts -join '|'))
+    Require ($script:toasts.Count -eq 1 -and $script:toasts[0] -eq ('Transcription is falling behind ' + [char]0x2014 + ' try turning off screen recording.')) ('toasts: ' + ($script:toasts -join '|'))
     $script:screenRec = $null; $script:screenSlowHintShown = $false
     Update-ScreenSlowHint 40
     Require ($script:toasts.Count -eq 1) 'no toast without a screen recording'
@@ -280,7 +280,7 @@ Check 'no usable encoder: toast and record without screen' {
     $win = [pscustomobject]@{ Kind = 'window'; Index = 0; Exe = 'x.exe'; Title = 'x'; Hwnd = [IntPtr]::Zero; Key = ''; Label = ''; Short = '' }
     Start-ScreenRecording -Target $win -Dest $fixture -Stamp 'noenc' -Wav (Join-Path $fixture 'noenc.wav') -AudioStartUtc ([DateTime]::UtcNow)
     Require ($null -eq $script:screenRec -and $script:screenJobs.Count -eq 0) 'no job may start'
-    Require ($script:toasts.Count -eq 1 -and $script:toasts[0] -match 'audio lang') ('toasts: ' + ($script:toasts -join '|'))
+    Require ($script:toasts.Count -eq 1 -and $script:toasts[0] -match 'audio only') ('toasts: ' + ($script:toasts -join '|'))
     $script:screenEncoder = $script:chosenEncoder
 }
 
@@ -420,7 +420,7 @@ try {
         Step-Until { $job.State -ne 'stopping' } 10 'the 5 s kill'
         Require ($sw.Elapsed.TotalSeconds -ge 4.5 -and $job.Killed) ('left stopping after ' + $sw.Elapsed.TotalSeconds + ' s, killed=' + $job.Killed)
         Step-Until { $script:screenJobs.Count -eq 0 } 30 'the job to finish'
-        $line = '[warning] Hindi gumalaw ang window ' + [char]0x2014 + ' maaaring kulang ang huling bahagi ng screen recording'
+        $line = '[warning] The window did not respond ' + [char]0x2014 + ' the end of the screen recording may be missing'
         Require (@($script:feed | Where-Object { $_ -eq $line }).Count -eq 1) ('feed: ' + ($script:feed -join ' | '))
         $outcome = @($script:feed | Where-Object { $_ -like 'Screen recording saved:*' -or $_ -like '*is kept:*' -or $_ -like '*produced no video*' })
         Require ($outcome.Count -eq 1) ('one outcome line expected, feed: ' + ($script:feed -join ' | '))

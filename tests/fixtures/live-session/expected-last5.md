@@ -1,5 +1,5 @@
-# Live meeting transcript (huling 5 min) — 2:41 PM
-Language: Taglish (tl) · Model: small · live ASR, maaaring may mali
+# Live meeting transcript (last 5 min) — 2:41 PM
+Language: Taglish (tl) · Model: small · live ASR, may contain errors
 
 [14:36:05] Eksaktong limang minuto na ang nakalipas, tama ba yan?
 [14:36:47] Para sa designer, may dalawang candidate na tayong naka-schedule bukas.
@@ -9,4 +9,4 @@ Language: Taglish (tl) · Model: small · live ASR, maaaring may mali
 [14:39:30] Dapat ready na ang slides ng bawat team by Wednesday noon.
 [14:40:08] Copy. Ako na bahala sa slides ng engineering.
 [14:40:41] Sige, so recap natin: Jun ang bahala sa Android bug, Carla sa breakdown.
-[14:41:05] (ongoing — maaaring magbago) so ang tanong ko lang is kung
+[14:41:05] (ongoing — may change) so ang tanong ko lang is kung

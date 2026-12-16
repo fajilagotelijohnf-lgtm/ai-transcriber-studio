@@ -14,8 +14,10 @@ namespace AITranscriberInstaller {
  // FormatForAi is a port of AudioEngine.LiveFormat.ForAi and must stay byte-identical to
  // it (golden files in tests\fixtures\live-session).
  public static class LiveSession {
-  public const string NoSession = "Walang naka-record na session pa.";
-  const string EndMarker = "--- tapos na ang recording ---";
+  public const string NoSession = "No recorded session yet.";
+  const string EndMarker = "--- recording finished ---";
+  // Sessions recorded before the English sweep (Task 25b) end with this marker; it still counts.
+  const string LegacyEndMarker = "--- tapos na ang recording ---";
   const string FinalPrefix = "Final transcript: ";
   const long TicksPerSample = 625;          // 10^7 / 16000
   // status.json is rewritten every second while recording, and every ~2 s after Stop until the
@@ -86,9 +88,9 @@ namespace AITranscriberInstaller {
   // Port of LiveFormat.ForAi; the ongoing line carries partialTime (status.json "updated").
   static string Format(State s, int lastMinutes, DateTime nowLocal, DateTime partialTime) {
    StringBuilder sb = new StringBuilder(4096);
-   string range = lastMinutes <= 0 ? "buong meeting" : "huling " + lastMinutes.ToString(CultureInfo.InvariantCulture) + " min";
+   string range = lastMinutes <= 0 ? "whole meeting" : "last " + lastMinutes.ToString(CultureInfo.InvariantCulture) + " min";
    sb.Append("# Live meeting transcript (").Append(range).Append(") — ").Append(nowLocal.ToString("h:mm tt", En)).Append('\n');
-   sb.Append("Language: ").Append(s.Language).Append(" · Model: ").Append(s.Model).Append(" · live ASR, maaaring may mali\n");
+   sb.Append("Language: ").Append(s.Language).Append(" · Model: ").Append(s.Model).Append(" · live ASR, may contain errors\n");
    sb.Append('\n');
    DateTime cutoff = lastMinutes <= 0 || (nowLocal - DateTime.MinValue).TotalMinutes <= lastMinutes ? DateTime.MinValue : nowLocal.AddMinutes(-lastMinutes);
    int count = 0;
@@ -98,19 +100,19 @@ namespace AITranscriberInstaller {
     count++;
    }
    if (!string.IsNullOrEmpty(s.Partial)) {
-    sb.Append('[').Append(partialTime.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] (ongoing — maaaring magbago) ").Append(s.Partial).Append('\n');
+    sb.Append('[').Append(partialTime.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] (ongoing — may change) ").Append(s.Partial).Append('\n');
     count++;
    }
    if (count == 0) {
-    if (s.Lines.Count > 0 && lastMinutes > 0) sb.Append("(walang bagong nasabi sa huling ").Append(lastMinutes.ToString(CultureInfo.InvariantCulture)).Append(" min)\n");
-    else sb.Append("(wala pang nasasabi)\n");
+    if (s.Lines.Count > 0 && lastMinutes > 0) sb.Append("(nothing new said in the last ").Append(lastMinutes.ToString(CultureInfo.InvariantCulture)).Append(" min)\n");
+    else sb.Append("(nothing said yet)\n");
    }
    if (s.Finished) {
-    if (string.IsNullOrEmpty(s.FinalTranscript)) sb.Append("Status: tapos na ang recording\n");
-    else sb.Append("Status: tapos na ang recording — final transcript: ").Append(s.FinalTranscript).Append('\n');
+    if (string.IsNullOrEmpty(s.FinalTranscript)) sb.Append("Status: recording finished\n");
+    else sb.Append("Status: recording finished — final transcript: ").Append(s.FinalTranscript).Append('\n');
    }
-   else if (s.Crashed) sb.Append("Status: huminto ang recording nang hindi inaasahan\n");
-   else if (!s.Recording) sb.Append("Status: tumigil na ang recording — ginagawa pa ang final transcript\n");
+   else if (s.Crashed) sb.Append("Status: recording stopped unexpectedly\n");
+   else if (!s.Recording) sb.Append("Status: recording stopped — final transcript in progress\n");
    return sb.ToString();
   }
 
@@ -162,7 +164,7 @@ namespace AITranscriberInstaller {
    if (lastMinutes < 1) throw new ArgumentOutOfRangeException("lastMinutes", "last_minutes must be at least 1.");
    State s = Load(sessionDir);
    string wav = MasterWavPath(s);
-   if (wav == null) throw new FileNotFoundException("Walang audio file ang session na ito.");
+   if (wav == null) throw new FileNotFoundException("This session has no audio file.");
    FileStream src = null;
    for (int attempt = 0; src == null; attempt++) {
     try { src = new FileStream(wav, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16); }
@@ -170,10 +172,10 @@ namespace AITranscriberInstaller {
    }
    using (src) {
     long total = WavSamples(src.Length);
-    if (total <= 0) throw new InvalidOperationException("Wala pang audio.");
+    if (total <= 0) throw new InvalidOperationException("No audio yet.");
     long from = Math.Max(0L, total - (long)lastMinutes * 60L * 16000L);
     long dataBytes = (total - from) * 2;
-    if (dataBytes > int.MaxValue - 36) throw new InvalidOperationException("Masyadong mahaba ang audio clip.");
+    if (dataBytes > int.MaxValue - 36) throw new InvalidOperationException("The audio clip is too long.");
     string stamp = DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture);
     string baseName = "audio_last" + lastMinutes.ToString(CultureInfo.InvariantCulture) + "min_" + stamp;
     return WriteClip(sessionDir, baseName, File.Exists, src, from, dataBytes);
@@ -233,7 +235,7 @@ namespace AITranscriberInstaller {
 
   // The session's master WAV (spec 5.5; the app's twin is Get-SessionMasterWav, same rule):
   // 1. status.json "masterWav" when it is a rooted local .wav (no \\?\, \\.\ or \\ prefix) in the
-  //    session folder's parent and exists (I-save dito writes the moved name there);
+  //    session folder's parent and exists (Save here writes the moved name there);
   // 2. else the sibling named from the folder: <dest>\Recording_<stamp>_live <-> Recording_<stamp>.wav,
   //    <dest>\<name> - Live <-> <name>.wav, when it exists;
   // 3. else null. Any other masterWav (another folder, a share, a device path) is ignored.
@@ -296,7 +298,7 @@ namespace AITranscriberInstaller {
    for (int i = 0; i < rows.Length; i++) {
     string row = rows[i].TrimEnd('\r');
     if (closed) { if (row.StartsWith(FinalPrefix, StringComparison.Ordinal) && row.Length > FinalPrefix.Length) finalFromMd = row.Substring(FinalPrefix.Length); continue; }
-    if (row == EndMarker) { closed = true; continue; }
+    if (row == EndMarker || row == LegacyEndMarker) { closed = true; continue; }
     TimeSpan tod;
     if (row.Length < 11 || row[0] != '[' || row[9] != ']' || row[10] != ' ' || !TimeSpan.TryParseExact(row.Substring(1, 8), "hh\\:mm\\:ss", CultureInfo.InvariantCulture, out tod)) continue;
     if (tod < prev) day = day.AddDays(1);   // crossed midnight

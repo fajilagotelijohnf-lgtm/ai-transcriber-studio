@@ -130,7 +130,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 $sizeLabel = $label + (' / client {0}x{1}' -f $form.ClientSize.Width,$form.ClientSize.Height)
                 Check-Layout ($sizeLabel + ' header is one row and every header button is reachable') {
                     $agentBefore = $btnConnectAgent.Bounds; $settingsBefore = $btnSettings.Bounds
-                    $btnDoneList.Text = 'Mga natapos na meeting (99)'
+                    $btnDoneList.Text = 'Finished meetings (99)'
                     $script:doneListOn = $true   # the chip is made visible for the check
                     Update-AppLayout -WorkingArea $area
                     try {
@@ -174,9 +174,18 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout (-not $all[$i].Bounds.IntersectsWith($all[$j].Bounds)) ('Control bar items overlap: ' + $all[$i].Bounds + ' / ' + $all[$j].Bounds)
                     } }
                     Require-Layout ($btnRecord.Kind -eq 'Danger' -and $btnRecord.Radius -eq 14 -and $btnRecord.StateGlyph) 'Record is not the round red state-glyph button'
-                    Require-Layout ($btnRecord.Text -ceq 'Start Recording') ('Record text: ' + $btnRecord.Text)
-                    foreach ($t in @('Start Recording','Stop and Build Transcript','Finish Recording')) {
-                        $glyph = if ($t -eq 'Start Recording') { [string][char]0x25CF } else { [string][char]0x25A0 }
+                    # Ruling 19: short Record faces (glyph + one word); the long meaning is the tooltip.
+                    Require-Layout ($btnRecord.Text -ceq 'Record') ('Record text: ' + $btnRecord.Text)
+                    Require-Layout ($tipControlBar.GetToolTip($btnRecord) -ceq 'Start recording') ('Record tooltip: ' + $tipControlBar.GetToolTip($btnRecord))
+                    $recTips = @{ 'Record' = 'Start recording'; 'Stop' = 'Stop and build the final transcript'; 'Finish' = 'Capture stopped: finish the recording' }
+                    try {
+                        foreach ($t in @('Stop','Finish','Record')) {
+                            $btnRecord.Text = $t
+                            Require-Layout ($tipControlBar.GetToolTip($btnRecord) -ceq $recTips[$t]) ('Record tooltip for ' + $t + ': ' + $tipControlBar.GetToolTip($btnRecord))
+                        }
+                    } finally { $btnRecord.Text = 'Record' }
+                    foreach ($t in @('Record','Stop','Finish')) {
+                        $glyph = if ($t -eq 'Record') { [string][char]0x25CF } else { [string][char]0x25A0 }
                         Require-Layout ((Get-AppButtonGlyph $btnRecord $t).Text -eq $glyph) ('Record glyph for ' + $t)
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($t, $btnRecord.Font).Width + [Windows.Forms.TextRenderer]::MeasureText($glyph, $btnRecord.Font).Width
                         Require-Layout ($tw -le $btnRecord.Width - [Math]::Floor(16 * $scale)) ('Record text and glyph do not fit: ' + $t + ' ' + $tw + ' in ' + $btnRecord.Width)
@@ -193,7 +202,8 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     if (-not (Get-Command Get-LagPillText -ErrorAction SilentlyContinue)) { throw 'Missing Get-LagPillText' }
                     $lagCaps = @((Get-LagPillText -Engine local -Lag 99.9), (Get-LagPillText -Engine local -Lag 999.9),
                                  (Get-LagPillText -Engine cloud -Lag 0.9 -CostUsd 0.034), (Get-LagPillText -Engine cloud -Lag 99.9 -CostUsd 9.99))
-                    Require-Layout ($lagCaps[2] -ceq ('Cloud ' + [char]0xB7 + ' 0.9 s ' + [char]0xB7 + ' ~$0.03')) ('Cloud pill caption: ' + $lagCaps[2])
+                    # Ruling 19: the Cloud caption drops the engine word (it is in the pill tooltip and the stream label).
+                    Require-Layout ($lagCaps[2] -ceq ('0.9 s ' + [char]0xB7 + ' ~$0.03')) ('Cloud pill caption: ' + $lagCaps[2])
                     foreach ($capText in $lagCaps) {
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($capText, $FontLabel).Width
                         Require-Layout ($tw -le $pillLag.Width - [Math]::Floor(28 * $scale)) ('Lag pill caption does not fit: ' + $capText + ' ' + $tw + ' in ' + $pillLag.Width)
@@ -209,6 +219,22 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     }
                     $iconsW = Get-CaptureIconsWidth
                     Require-Layout ($iconsW -le $lblCaptureIcons.Width) ('Capture icons do not fit: ' + $iconsW + ' in ' + $lblCaptureIcons.Width)
+                }
+                Check-Layout ($sizeLabel + ' Live tab does not scroll sideways where its canvas fits (Ruling 19)') {
+                    # The control bar fits 704 logical px, so the Live canvas needs at most 720 (bar + 16 px
+                    # gap) and a 960 px window at 125% (the owner's case: 900 px of viewport) holds all of it.
+                    # Every 960 px or wider client whose viewport holds that canvas and its side margins has
+                    # no sideways scroll; at 96 and 120 DPI that includes 960x600. The canvas minimum stays
+                    # max(616, bar + 16) logical (Get-LiveMinWidth).
+                    $bar = Get-ControlBarMinWidth
+                    Require-Layout ($bar -le [Math]::Round(704 * $scale)) ('Control bar needs ' + $bar + ' px, more than 704 logical px at ' + $targetDpi + ' DPI')
+                    Require-Layout ((Get-LiveMinWidth) -le [Math]::Max([Math]::Round(616 * $scale), $bar + [Math]::Round(16 * $scale))) ('Live canvas minimum: ' + (Get-LiveMinWidth))
+                    $sideMargins = 2 * [Math]::Round($M * $scale)
+                    if ($targetDpi -le 120 -and $form.ClientSize.Width -eq 960) { Require-Layout ($contentViewport.ClientSize.Width -ge [Math]::Round(720 * $scale) + $sideMargins) ('960x600 viewport: ' + $contentViewport.ClientSize) }
+                    if ($form.ClientSize.Width -ge 960 -and $contentViewport.ClientSize.Width -ge [Math]::Round(720 * $scale) + $sideMargins) {
+                        Require-Layout ($contentViewport.AutoScrollMinSize.Width -le $contentViewport.ClientSize.Width) ('The Live tab scrolls sideways: needs ' + $contentViewport.AutoScrollMinSize.Width + ' in ' + $contentViewport.ClientSize.Width)
+                        Require-Layout ($pnlLive.Right -le $contentViewport.ClientSize.Width) ('The Live canvas is wider than the viewport: ' + $pnlLive.Bounds + ' in ' + $contentViewport.ClientSize)
+                    }
                 }
                 Check-Layout ($sizeLabel + ' transcript fills the rest') {
                     Require-Layout ($pnlLive.Parent -eq $contentViewport) 'Live canvas must be in the scroll viewport'
@@ -243,7 +269,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($btnCopyAi.Right -le $btnCopyAudio.Left -and $btnCopyAudio.Right -le $btnSnapshot.Left) 'Action bar buttons overlap or are out of order'
                     Require-Layout ($btnCopyAi.Width -ge [Math]::Floor(220 * $scale) -and $btnCopyAudio.Width -ge [Math]::Floor(220 * $scale)) ('Copy buttons are narrower than 220: ' + $btnCopyAi.Width + ' / ' + $btnCopyAudio.Width)
                     $zone = Get-SplitArrowZone $btnCopyAi.Width $btnCopyAi.Height
-                    foreach ($lbl in @('Copy for AI (5 min)','Copy for AI (15 min)','Copy for AI (buong meeting)')) {
+                    foreach ($lbl in @('Copy for AI (5 min)','Copy for AI (15 min)','Copy for AI (whole meeting)')) {
                         $glyph = Get-SplitArrowGlyphBounds $btnCopyAi.Width $btnCopyAi.Height $btnCopyAi.Font
                         Require-Layout ($zone.Contains($glyph)) ('Arrow glyph is outside the arrow hit zone for ' + $lbl)
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($lbl, $btnCopyAi.Font).Width
@@ -378,15 +404,15 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout (-not $lblToast.Bounds.IntersectsWith($cardFeed.Bounds)) ('Note covers the transcript card: ' + $lblToast.Bounds + ' vs ' + $cardFeed.Bounds)
                     } finally { Hide-Toast }
                 }
-                Check-Layout ($sizeLabel + ' Tapos na panel fits') {
+                Check-Layout ($sizeLabel + ' Finished panel fits') {
                     $gap = [Math]::Floor(8 * $scale)
                     $oldFeed = $txtLiveFeed.Bounds; $oldCanvas = $pnlLive.Height; $oldActions = $pnlActions.Bounds
-                    $lblDoneTitle.Text = [string][char]0x2713 + ' Tapos na ang recording ' + [char]0xB7 + ' 42:10'
-                    $lblDoneProgress.Text = 'Ginagawa ang final transcript' + [char]0x2026 + ' 63%'
-                    $lblDoneFiles.Text = 'Ililipat: Audio (.wav) ' + [char]0xB7 + ' Final transcript (.txt) ' + [char]0xB7 + ' Live notes (transcript.md + status + metrics) ' + [char]0xB7 + ' Snapshots ' + [char]0xB7 + ' Screen recording (.mp4)'
+                    $lblDoneTitle.Text = [string][char]0x2713 + ' Recording finished ' + [char]0xB7 + ' 42:10'
+                    $lblDoneProgress.Text = 'Making the final transcript' + [char]0x2026 + ' 63%'
+                    $lblDoneFiles.Text = 'Will move: Audio (.wav) ' + [char]0xB7 + ' Final transcript (.txt) ' + [char]0xB7 + ' Live notes (transcript.md + status + metrics) ' + [char]0xB7 + ' Snapshots ' + [char]0xB7 + ' Screen recording (.mp4)'
                     $inner = @($lblDoneTitle,$lblDoneCost,$lblDoneProgress,$lblDoneNameCap,$txtDoneName,$lblDoneFolderCap,$txtDoneFolder,$btnDoneBrowse,$lblDoneFiles,$btnDoneSave,$btnDoneOpen,$btnDoneNew)
                     $assertPanel = {
-                        Require-Layout ($pnlDone.Parent -eq $cardFeed) 'Tapos na panel is not in the feed card'
+                        Require-Layout ($pnlDone.Parent -eq $cardFeed) 'Finished panel is not in the feed card'
                         Require-Layout ($pnlDone.Left -ge 0 -and $pnlDone.Right -le $cardFeed.ClientSize.Width -and $pnlDone.Bottom -le $cardFeed.ClientSize.Height) ('Panel is outside the feed card: ' + $pnlDone.Bounds)
                         Require-Layout ($pnlDone.Top -ge $lblStreamInfo.Bottom) 'Panel overlaps the stream info'
                         Require-Layout ($pnlDone.Bottom + $gap -le $txtLiveFeed.Top) ('Panel overlaps the transcript: ' + $pnlDone.Bounds + ' vs ' + $txtLiveFeed.Bounds)
@@ -405,7 +431,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                             Require-Layout (-not $inner[$i].Bounds.IntersectsWith($inner[$j].Bounds)) ('Panel controls overlap: ' + $inner[$i].Text + ' ' + $inner[$i].Bounds + ' / ' + $inner[$j].Text + ' ' + $inner[$j].Bounds)
                         } }
                         foreach ($b in @($btnDoneBrowse,$btnDoneSave,$btnDoneOpen,$btnDoneNew)) {
-                            foreach ($t in @($b.Text,$(if ($b -eq $btnDoneNew) { 'Itago' }))) {
+                            foreach ($t in @($b.Text,$(if ($b -eq $btnDoneNew) { 'Hide' }))) {
                                 if (-not $t) { continue }
                                 $tw = [Windows.Forms.TextRenderer]::MeasureText($t, $b.Font).Width
                                 Require-Layout ($tw -le $b.Width - $gap) ('Panel button label does not fit: ' + $t + ' ' + $tw + ' in ' + $b.Width)
@@ -444,7 +470,7 @@ foreach ($targetDpi in @(96,120,144,192)) {
                 }
                 Check-Layout ($sizeLabel + ' finished meetings chip fits the tab strip') {
                     $agentBefore = $btnConnectAgent.Bounds; $settingsBefore = $btnSettings.Bounds
-                    $btnDoneList.Text = 'Mga natapos na meeting (99)'
+                    $btnDoneList.Text = 'Finished meetings (99)'
                     $script:doneListOn = $true
                     Update-AppLayout -WorkingArea $area
                     try {

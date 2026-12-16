@@ -77,7 +77,7 @@ public partial class InstallerTests {
 
   // ---- no session ----
   foreach(string tool in new[]{"get_live_transcript","get_session_info","get_latest_snapshot"}) Check(McpText(McpToolCall(missing,tool,"{}"))==LiveSession.NoSession,"mcp no session ("+tool+")");
-  Check(McpText(McpToolCall(missing,"get_audio_clip","{\"last_minutes\":1}"))=="Walang naka-record na session pa.","mcp no session (get_audio_clip)");
+  Check(McpText(McpToolCall(missing,"get_audio_clip","{\"last_minutes\":1}"))=="No recorded session yet.","mcp no session (get_audio_clip)");
   Check(LiveSession.ResolveSessionDir(missing)==null,"mcp missing pointer resolves to no session");
   string gone=Fixture(),gonePointer=Path.Combine(gone,"current-session.json");
   File.WriteAllText(gonePointer,"{\"sessionDir\":\""+McpEsc(Path.Combine(gone,"deleted_live"))+"\",\"status\":\"finished\"}",Utf8NoBom);
@@ -94,7 +94,7 @@ public partial class InstallerTests {
   string fixtureStatus=File.ReadAllText(Path.Combine(fx,"status.json"),Utf8NoBom);
   File.WriteAllText(Path.Combine(dir,"status.json"),fixtureStatus.Replace("\"updated\": \"2026-12-11T14:41:05+08:00\"","\"updated\": \""+DateTime.Now.ToString("yyyy-MM-dd'T'HH:mm:sszzz",CultureInfo.InvariantCulture)+"\""),Utf8NoBom);
   string whole=McpText(McpToolCall(pointer,"get_live_transcript","{}"));
-  Check(whole.StartsWith("# Live meeting transcript (buong meeting) \u2014 ")&&whole.Contains("[14:21:12] Okay, simulan")&&whole.Contains("] (ongoing \u2014 maaaring magbago) so ang tanong ko lang is kung\n")&&!whole.Contains("Status:"),"mcp get_live_transcript without argument returns the whole session");
+  Check(whole.StartsWith("# Live meeting transcript (whole meeting) \u2014 ")&&whole.Contains("[14:21:12] Okay, simulan")&&whole.Contains("] (ongoing \u2014 may change) so ang tanong ko lang is kung\n")&&!whole.Contains("Status:"),"mcp get_live_transcript without argument returns the whole session");
   File.WriteAllText(Path.Combine(dir,"status.json"),fixtureStatus,Utf8NoBom);
   var bad=McpToolCall(pointer,"get_live_transcript","{\"last_minutes\":-1}");
   Check(McpIsError(bad),"mcp negative last_minutes is a tool error");
@@ -105,7 +105,7 @@ public partial class InstallerTests {
    Check(LiveSession.FormatForAi(dir,5,now)==golden5,"mcp reads files the app holds open");
 
   // ---- snapshots ----
-  Check(LiveSession.LatestSnapshot(dir)==null&&McpText(McpToolCall(pointer,"get_latest_snapshot","{}"))=="Wala pang snapshot","mcp no snapshot yet");
+  Check(LiveSession.LatestSnapshot(dir)==null&&McpText(McpToolCall(pointer,"get_latest_snapshot","{}"))=="No snapshot yet","mcp no snapshot yet");
   Directory.CreateDirectory(Path.Combine(dir,"snapshots"));
   byte[] jpgA={0xFF,0xD8,0xFF,0xE0,1,2,3,0xFF,0xD9},jpgB={0xFF,0xD8,0xFF,0xE0,9,8,7,0xFF,0xD9};
   string snapA=Path.Combine(dir,"snapshots","snap_143000.jpg"),snapB=Path.Combine(dir,"snapshots","snap_144000.jpg");
@@ -140,7 +140,7 @@ public partial class InstallerTests {
   string sdirStatus=Path.Combine(sdir30,"status.json");
   var swap3=new Thread(()=>{Thread.Sleep(60);File.Move(Path.Combine(sroot30,"status.moved"),sdirStatus);});
   swap3.Start();
-  bool ok30;try{ok30=LiveSession.FormatForAi(sdir30,0,new DateTime(2026,12,11,14,22,10)).StartsWith("# Live meeting transcript (buong meeting)");}catch(FileNotFoundException){ok30=false;}
+  bool ok30;try{ok30=LiveSession.FormatForAi(sdir30,0,new DateTime(2026,12,11,14,22,10)).StartsWith("# Live meeting transcript (whole meeting)");}catch(FileNotFoundException){ok30=false;}
   swap3.Join();
   Check(ok30,"mcp FormatForAi rides out status.json missing for a moment");
 
@@ -150,12 +150,12 @@ public partial class InstallerTests {
    "# Live transcript \u2014 2026-12-11 23:50\nModel: small \u00b7 Engine: whisper-server\n\n[23:55:00] too old\n[23:59:50] before midnight\n[00:00:10] after midnight\n",out mpointer);
   string mtext=LiveSession.FormatForAi(mdir,5,new DateTime(2026,12,12,0,1,0));
   Check(mtext.Contains("[23:59:50] before midnight\n")&&mtext.Contains("[00:00:10] after midnight\n")&&!mtext.Contains("too old"),"mcp transcript crosses midnight");
-  Check(LiveSession.FormatForAi(mdir,1,new DateTime(2026,12,12,0,1,0))=="# Live meeting transcript (huling 1 min) \u2014 12:01 AM\nLanguage: Taglish (tl) \u00b7 Model: small \u00b7 live ASR, maaaring may mali\n\n[00:00:10] after midnight\n","mcp cutoff after midnight is exact");
+  Check(LiveSession.FormatForAi(mdir,1,new DateTime(2026,12,12,0,1,0))=="# Live meeting transcript (last 1 min) \u2014 12:01 AM\nLanguage: Taglish (tl) \u00b7 Model: small \u00b7 live ASR, may contain errors\n\n[00:00:10] after midnight\n","mcp cutoff after midnight is exact");
   File.WriteAllText(Path.Combine(mdir,"status.json"),McpStatus("2026-12-11T23:50:00+08:00",true,false,"",Path.Combine(mroot,"none.wav"),"","2026-12-12T00:30:00+08:00"),Utf8NoBom);
-  Check(LiveSession.FormatForAi(mdir,1,new DateTime(2026,12,12,0,30,0)).EndsWith("\n\n(walang bagong nasabi sa huling 1 min)\n"),"mcp empty window says nothing new");
+  Check(LiveSession.FormatForAi(mdir,1,new DateTime(2026,12,12,0,30,0)).EndsWith("\n\n(nothing new said in the last 1 min)\n"),"mcp empty window says nothing new");
   string eroot=Fixture(),epointer;
   string edir=McpSession(eroot,"20261211_100000_000_empty000",McpStatus("2026-12-11T10:00:00+08:00",true,false,"",Path.Combine(eroot,"none.wav"),"","2026-12-11T10:00:05+08:00"),"# Live transcript \u2014 2026-12-11 10:00\nModel: small \u00b7 Engine: whisper-server\n\n",out epointer);
-  Check(LiveSession.FormatForAi(edir,5,new DateTime(2026,12,11,10,0,5)).EndsWith("\n\n(wala pang nasasabi)\n"),"mcp empty session says nothing yet");
+  Check(LiveSession.FormatForAi(edir,5,new DateTime(2026,12,11,10,0,5)).EndsWith("\n\n(nothing said yet)\n"),"mcp empty session says nothing yet");
 
   // ---- audio clip while recording (zero header, file held open for writing) ----
   string aroot=Fixture(),apointer;
@@ -202,9 +202,9 @@ public partial class InstallerTests {
   string sroot=Fixture(),spointer;
   string sstamp="20261211_142100_000_stop0000",smaster=Path.Combine(sroot,"Recording_"+sstamp+".wav");
   string sdir=McpSession(sroot,sstamp,McpStatus("2026-12-11T14:21:00+08:00",false,true,"",Path.Combine(sroot,"moved-elsewhere.wav"),"C:\\rec\\Recording_x_Transcript.txt","2026-12-11T15:30:00+08:00"),
-   File.ReadAllText(Path.Combine(fx,"transcript.md"),Utf8NoBom)+"\n--- tapos na ang recording ---\nFinal transcript: C:\\rec\\Recording_x_Transcript.txt\n",out spointer);
+   File.ReadAllText(Path.Combine(fx,"transcript.md"),Utf8NoBom)+"\n--- recording finished ---\nFinal transcript: C:\\rec\\Recording_x_Transcript.txt\n",out spointer);
   using(var fs=new FileStream(smaster,FileMode.Create)){fs.SetLength(44+(long)(20*60+5)*32000);}
-  string afterStop=golden5.Replace("[14:41:05] (ongoing \u2014 maaaring magbago) so ang tanong ko lang is kung\n","")+"Status: tapos na ang recording \u2014 final transcript: C:\\rec\\Recording_x_Transcript.txt\n";
+  string afterStop=golden5.Replace("[14:41:05] (ongoing \u2014 may change) so ang tanong ko lang is kung\n","")+"Status: recording finished \u2014 final transcript: C:\\rec\\Recording_x_Transcript.txt\n";
   Check(LiveSession.FormatForAi(sdir,5,new DateTime(2026,12,11,18,0,0))==afterStop,"mcp last N min after Stop is measured from the recording end (master WAV derived from the folder name)");
   Check(McpText(McpToolCall(spointer,"get_live_transcript","{\"last_minutes\":5}"))==afterStop,"mcp get_live_transcript after Stop matches Copy for AI");
   File.Delete(smaster);
@@ -215,18 +215,18 @@ public partial class InstallerTests {
   File.WriteAllText(Path.Combine(sdir,"status.json"),McpStatus("2026-12-11T14:21:00+08:00",false,true,"",elsewhere,"C:\\rec\\Recording_x_Transcript.txt","2026-12-11T14:41:05+08:00"),Utf8NoBom);
   Check(LiveSession.FormatForAi(sdir,5,new DateTime(2026,12,11,18,0,0))==afterStop&&McpIsError(McpToolCall(spointer,"get_audio_clip","{\"last_minutes\":1}"))&&Directory.GetFiles(sdir,"audio_*").Length==0,"mcp ignores a status.json masterWav that is not the session's sibling WAV");
 
-  // ---- spec 5.5: after I-save dito the session is <folder>\<name> - Live with <folder>\<name>.wav ----
+  // ---- spec 5.5: after Save here the session is <folder>\<name> - Live with <folder>\<name>.wav ----
   string vroot=Fixture(),vdir=Path.Combine(vroot,"Meeting X - Live"),vwav=Path.Combine(vroot,"Meeting X.wav");
   Directory.CreateDirectory(vdir);
   File.WriteAllText(Path.Combine(vdir,"status.json"),McpStatus("2026-12-11T14:21:00+08:00",false,true,"",vwav,Path.Combine(vroot,"Meeting X - Transcript.txt"),"2026-12-11T15:30:00+08:00"),Utf8NoBom);
-  File.WriteAllText(Path.Combine(vdir,"transcript.md"),"# Live transcript — 2026-12-11 14:21\nModel: small · Engine: whisper-server\n\n[14:21:05] isa\n\n--- tapos na ang recording ---\n",Utf8NoBom);
+  File.WriteAllText(Path.Combine(vdir,"transcript.md"),"# Live transcript — 2026-12-11 14:21\nModel: small · Engine: whisper-server\n\n[14:21:05] isa\n\n--- recording finished ---\n",Utf8NoBom);
   McpWav(vwav,70,true);
   string vpointer=Path.Combine(vroot,"current-session.json");
   File.WriteAllText(vpointer,"{\"sessionDir\":\""+McpEsc(vdir)+"\",\"status\":\"finished\",\"updated\":\"2026-12-11T15:30:00+08:00\"}\n",Utf8NoBom);
   string vtext=LiveSession.FormatForAi(vdir,0,new DateTime(2026,12,11,18,0,0));
   var vres=McpToolCall(vpointer,"get_audio_clip","{\"last_minutes\":1}");
   string[] vclips=Directory.GetFiles(vdir,"audio_last1min_*.wav");
-  Check(vtext.StartsWith("# Live meeting transcript (buong meeting) — 2:22 PM\n")&&!McpIsError(vres)&&McpText(vres).Contains("60.0 s")&&vclips.Length==1&&new FileInfo(vclips[0]).Length==44+60*32000,"mcp reads a moved \" - Live\" session");
+  Check(vtext.StartsWith("# Live meeting transcript (whole meeting) — 2:22 PM\n")&&!McpIsError(vres)&&McpText(vres).Contains("60.0 s")&&vclips.Length==1&&new FileInfo(vclips[0]).Length==44+60*32000,"mcp reads a moved \" - Live\" session");
   // status.json masterWav in the session's parent folder wins over the name derived from the folder.
   string oroot=Fixture(),opointer,ostamp="20261211_150000_000_otherwav";
   string owav=Path.Combine(oroot,"Other.wav");
@@ -245,27 +245,32 @@ public partial class InstallerTests {
   // Ruling 32: the app rewrites status.json every few seconds during the final pass (heartbeat), so a
   // stopped, unfinished session whose status.json is older than 30 s ended without finishing (crash).
   Check(LiveSession.FormatForAi(tdir,5,new DateTime(2026,12,11,14,41,35))==golden5Stopped,"mcp stopped, status.json updated 28 s ago is still in the final pass");
-  Check(LiveSession.FormatForAi(tdir,5,new DateTime(2026,12,12,9,0,0))==golden5Stopped.Replace("Status: tumigil na ang recording — ginagawa pa ang final transcript\n","Status: huminto ang recording nang hindi inaasahan\n"),"mcp stopped with a stale status.json (crash during the final pass) says it stopped unexpectedly");
+  Check(LiveSession.FormatForAi(tdir,5,new DateTime(2026,12,12,9,0,0))==golden5Stopped.Replace("Status: recording stopped — final transcript in progress\n","Status: recording stopped unexpectedly\n"),"mcp stopped with a stale status.json (crash during the final pass) says it stopped unexpectedly");
 
   // ---- crash: recording true but status.json not rewritten for > 30 s (it is rewritten every second while recording) ----
   string croot=Fixture(),cpointer,cstamp="20261211_142100_000_crash000";
   string cdir=McpSession(croot,cstamp,McpStatus("2026-12-11T14:21:00+08:00",true,false,"so ang tanong ko lang is kung",Path.Combine(croot,"Recording_"+cstamp+".wav"),"","2026-12-11T14:41:05+08:00"),File.ReadAllText(Path.Combine(fx,"transcript.md"),Utf8NoBom),out cpointer);
   using(var fs=new FileStream(Path.Combine(croot,"Recording_"+cstamp+".wav"),FileMode.Create)){fs.SetLength(44+(long)(20*60+5)*32000);}
-  string crashed=golden5Stopped.Replace("Status: tumigil na ang recording \u2014 ginagawa pa ang final transcript\n","Status: huminto ang recording nang hindi inaasahan\n");
+  string crashed=golden5Stopped.Replace("Status: recording stopped \u2014 final transcript in progress\n","Status: recording stopped unexpectedly\n");
   Check(LiveSession.FormatForAi(cdir,5,new DateTime(2026,12,12,9,0,0))==crashed,"mcp stale recording session is cut from the WAV end, drops the ongoing line and says it stopped unexpectedly");
   string fresh=LiveSession.FormatForAi(cdir,0,new DateTime(2026,12,11,14,41,30));
-  Check(fresh.EndsWith("[14:41:05] (ongoing — maaaring magbago) so ang tanong ko lang is kung\n")&&!fresh.Contains("Status:"),"mcp status.json updated 25 s ago is still recording");
+  Check(fresh.EndsWith("[14:41:05] (ongoing — may change) so ang tanong ko lang is kung\n")&&!fresh.Contains("Status:"),"mcp status.json updated 25 s ago is still recording");
 
   // ---- finished: marker once, note and Final transcript lines appended on later calls ----
   string froot=Fixture(),fpointer;
   string fdir=McpSession(froot,"20261211_090000_000_fin00000",McpStatus("2026-12-11T09:00:00+08:00",false,true,"",Path.Combine(froot,"none.wav"),"","2026-12-11T09:10:00+08:00"),
-   "# Live transcript \u2014 2026-12-11 09:00\nModel: small \u00b7 Engine: whisper-server\n\n[09:00:05] isa\n[09:00:09] dalawa\n\n--- tapos na ang recording ---\n[note] hindi natapos ang live\nFinal transcript: C:\\a\\first.txt\nFinal transcript: C:\\a\\second.txt\n[09:00:20] not a line\n",out fpointer);
+   "# Live transcript \u2014 2026-12-11 09:00\nModel: small \u00b7 Engine: whisper-server\n\n[09:00:05] isa\n[09:00:09] dalawa\n\n--- recording finished ---\n[note] the live transcript did not finish\nFinal transcript: C:\\a\\first.txt\nFinal transcript: C:\\a\\second.txt\n[09:00:20] not a line\n",out fpointer);
   string fin=LiveSession.FormatForAi(fdir,0,new DateTime(2026,12,11,9,10,0));
-  Check(fin.EndsWith("\n\n[09:00:05] isa\n[09:00:09] dalawa\nStatus: tapos na ang recording \u2014 final transcript: C:\\a\\second.txt\n"),"mcp finished session parses the closing lines robustly");
+  Check(fin.EndsWith("\n\n[09:00:05] isa\n[09:00:09] dalawa\nStatus: recording finished \u2014 final transcript: C:\\a\\second.txt\n"),"mcp finished session parses the closing lines robustly");
+  // A session recorded before the English sweep ends with the old marker; it still reads as finished.
+  string lroot=Fixture(),lpointer;
+  string ldir=McpSession(lroot,"20261211_090000_000_fin00002",McpStatus("2026-12-11T09:00:00+08:00",false,true,"",Path.Combine(lroot,"none.wav"),"","2026-12-11T09:10:00+08:00"),
+   "# Live transcript \u2014 2026-12-11 09:00\nModel: small \u00b7 Engine: whisper-server\n\n[09:00:05] isa\n\n--- tapos na ang recording ---\nFinal transcript: C:\\a\\old.txt\n[09:00:20] not a line\n",out lpointer);
+  Check(LiveSession.FormatForAi(ldir,0,new DateTime(2026,12,11,9,10,0)).EndsWith("\n\n[09:00:05] isa\nStatus: recording finished \u2014 final transcript: C:\\a\\old.txt\n"),"mcp reads a session closed with the pre-English end marker");
   string froot2=Fixture(),fpointer2;
   string fdir2=McpSession(froot2,"20261211_090000_000_fin00001",McpStatus("2026-12-11T09:00:00+08:00",false,true,"",Path.Combine(froot2,"none.wav"),"","2026-12-11T09:10:00+08:00"),
-   "# Live transcript \u2014 2026-12-11 09:00\nModel: small \u00b7 Engine: whisper-server\n\n[09:00:05] isa\n\n--- tapos na ang recording ---\n",out fpointer2);
-  Check(LiveSession.FormatForAi(fdir2,0,new DateTime(2026,12,11,9,10,0)).EndsWith("[09:00:05] isa\nStatus: tapos na ang recording\n"),"mcp finished without a final path mirrors LiveFormat.ForAi");
+   "# Live transcript \u2014 2026-12-11 09:00\nModel: small \u00b7 Engine: whisper-server\n\n[09:00:05] isa\n\n--- recording finished ---\n",out fpointer2);
+  Check(LiveSession.FormatForAi(fdir2,0,new DateTime(2026,12,11,9,10,0)).EndsWith("[09:00:05] isa\nStatus: recording finished\n"),"mcp finished without a final path mirrors LiveFormat.ForAi");
   string partialLine="# Live transcript \u2014 2026-12-11 09:00\nModel: small \u00b7 Engine: whisper-server\n\n[09:00:05] isa\n[09:00:0";
   File.WriteAllText(Path.Combine(fdir2,"transcript.md"),partialLine,Utf8NoBom);
   File.WriteAllText(Path.Combine(fdir2,"status.json"),McpStatus("2026-12-11T09:00:00+08:00",true,false,"",Path.Combine(froot2,"none.wav"),"","2026-12-11T09:00:07+08:00"),Utf8NoBom);

@@ -86,7 +86,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
         $script:chunkRunner=$null
         $script:cancelRequested=$false
         $txtLiveDest.Text=$ResultDir
-        $btnRecord.Text='Stop and Build Transcript'
+        $btnRecord.Text='Stop'
         $txtLiveFeed.Clear()
         if ($Case -eq 'BackToBack') {
             $script:recordingSmokeEndOrder=New-Object Collections.ArrayList
@@ -141,7 +141,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
         $script:recordingSmokeResult.Feed=$txtLiveFeed.Text
         if ($Case -ne 'CloseDuringFinalization') {
             # Live v2 5.7: Stop queues the final pass as a background job and returns at once.
-            Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Start Recording') 'Record was not usable right after Stop'
+            Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Record') 'Record was not usable right after Stop'
         }
         if ($Case -eq 'CloseWithFinalPass') {
             $pump=[Diagnostics.Stopwatch]::StartNew()
@@ -153,13 +153,13 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             $job=@(Get-ActiveFinalPassJobs)[0]
             $runnerId=$job.Runner.Id
             Assert-RecordingSmoke ($runnerId -gt 0) 'The transcribing job has no whisper-cli process'
-            $form.Close()   # close-jobs answer 1: Huwag isara
-            Assert-RecordingSmoke (-not $form.IsDisposed -and $script:recordingSmokeLastClose -eq 'cancelled') 'Huwag isara did not keep the app open'
-            Assert-RecordingSmoke (@(Get-ActiveFinalPassJobs).Count -eq 1 -and $job.State -eq 'transcribing') 'Huwag isara changed the final pass'
-            $form.Close()   # close-jobs answer 2: Isara
+            $form.Close()   # close-jobs answer 1: Keep open
+            Assert-RecordingSmoke (-not $form.IsDisposed -and $script:recordingSmokeLastClose -eq 'cancelled') 'Keep open did not keep the app open'
+            Assert-RecordingSmoke (@(Get-ActiveFinalPassJobs).Count -eq 1 -and $job.State -eq 'transcribing') 'Keep open changed the final pass'
+            $form.Close()   # close-jobs answer 2: Close
             # A modal form is disposed only after ShowDialog returns, which is after this
             # Idle callback; the accepted close shows in FormClosing and DialogResult now.
-            Assert-RecordingSmoke ($script:recordingSmokeLastClose -eq 'accepted' -and $form.DialogResult -ne [Windows.Forms.DialogResult]::None) 'Isara did not close the app'
+            Assert-RecordingSmoke ($script:recordingSmokeLastClose -eq 'accepted' -and $form.DialogResult -ne [Windows.Forms.DialogResult]::None) 'Close did not close the app'
             Assert-RecordingSmoke ($job.State -eq 'cancelled') ('Close left the final pass '+$job.State)
             $gone=$false
             $exitClock=[Diagnostics.Stopwatch]::StartNew()
@@ -176,7 +176,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             Assert-RecordingSmoke (@($script:PromptLog | Where-Object { $_ -eq 'close-jobs' }).Count -eq 2) ('close-jobs prompts: '+(@($script:PromptLog) -join ','))
             $script:recordingSmokeResult.CloseWithFinalPass=$true
             $script:recordingSmokeResult.Success=$true
-            $script:recordingSmokeResult.Message='Huwag isara kept the final pass; Isara cancelled it, ended whisper-cli and left no transcript'
+            $script:recordingSmokeResult.Message='Keep open kept the final pass; Close cancelled it, ended whisper-cli and left no transcript'
             return
         }
         if ($Case -eq 'BackToBack') {
@@ -206,14 +206,14 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             $script:liveSessionDir=Join-Path $ResultDir 'Recording_smokeB_live'
             $dirB=$script:liveSessionDir
             $script:liveStore=New-RecordingSmokeStore -Master $masterB -SessionDir $dirB
-            $btnRecord.Text='Stop and Build Transcript'
+            $btnRecord.Text='Stop'
             Assert-RecordingSmoke ($jobA.Paused -and $runnerA.IsSuspended) ('B''s Record did not pause A: Paused='+$jobA.Paused+' IsSuspended='+$runnerA.IsSuspended)
             $hold=[Diagnostics.Stopwatch]::StartNew()
             while ($hold.Elapsed.TotalSeconds -lt 1.5) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
             Assert-RecordingSmoke ($jobA.State -eq 'transcribing' -and $jobA.Paused -and $runnerA.IsSuspended -and -not $runnerA.HasExited) ('A moved while B recorded: '+$jobA.State)
             # Stop B: the stop part queues B's job and resumes A after B's drain.
             $btnRecord.PerformClick()
-            Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Start Recording') 'Record was not usable right after B''s Stop'
+            Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Record') 'Record was not usable right after B''s Stop'
             Assert-RecordingSmoke (-not $jobA.Paused -and -not $runnerA.IsSuspended) 'A was still paused after B''s Stop'
             $active=@(Get-ActiveFinalPassJobs)
             Assert-RecordingSmoke ($active.Count -eq 2 -and [object]::ReferenceEquals($active[0],$jobA)) ('Jobs after B''s Stop: '+$active.Count)
@@ -253,7 +253,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
             }
             $script:recordingSmokeResult.Feed=$txtLiveFeed.Text
         }
-        Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Start Recording') 'Stop did not restore the recording controls'
+        Assert-RecordingSmoke (-not $script:recordingSessionActive -and $btnRecord.Enabled -and $btnRecord.Text -eq 'Record') 'Stop did not restore the recording controls'
         Assert-RecordingSmoke (-not [AudioEngine.CoreAudio]::IsRecording -and -not [AudioEngine.CoreAudio]::IsMonitoring) 'Stop test unexpectedly activated audio hardware'
         Assert-RecordingSmoke ((Get-FileHash -LiteralPath $master -Algorithm SHA256).Hash -eq $masterHash) 'Stop changed or removed the master recording'
         Assert-RecordingSmoke (@($script:childProcs).Count -eq 0) 'Stop left process runners behind'
@@ -324,9 +324,9 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
     }
 })
 # Prompt answers are preset before the app loads (its STATE keeps a preset table).
-if ($Case -eq 'CloseWithFinalPass') { $script:PromptAnswers=@{'close-jobs'=@('Huwag isara','Isara')} }
+if ($Case -eq 'CloseWithFinalPass') { $script:PromptAnswers=@{'close-jobs'=@('Keep open','Close')} }
 # A failed BackToBack check closes with jobs still running; answer instead of hanging hidden.
-if ($Case -eq 'BackToBack') { $script:PromptAnswers=@{'close-jobs'='Isara'} }
+if ($Case -eq 'BackToBack') { $script:PromptAnswers=@{'close-jobs'='Close'} }
 try { . (Join-Path $InstallDir 'Transcriber-UI.ps1') }
 catch { $script:recordingSmokeResult.Message=$_.Exception.Message;$script:recordingSmokeResult | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resultFile -Encoding UTF8;exit 1 }
 if (-not $script:recordingSmokeResult.Success) { exit 1 }
