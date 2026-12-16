@@ -50,9 +50,9 @@ They asked for top care: "do not make any mistakes. do your best."
    - pick a folder (the last-used folder is remembered);
    - move every file of the session there, even while the final pass is still running.
 6. **Copy audio with any range**, options A+B+C, all chosen by the owner:
-   - (A) a quick menu: last 1/5/10/30 min, Whole meeting, "Choose a time range…";
+   - (A) a quick menu: last 1/5/10/30 min, Whole Meeting, "Choose a Time Range";
    - (B) a range dialog with a timeline, two handles and from/to times;
-   - (C) select lines in the transcript, then "Copy audio of selection".
+   - (C) select lines in the transcript, then "Copy Audio of Selection".
    - The whole meeting always stays one click away.
 
 **Non-goals**
@@ -278,13 +278,13 @@ The owner picked mockup A. Light theme, as today.
 
 - **During recording, nothing changes:** files are written to the default folder from Settings, with v1 names, so crash recovery and MCP keep working.
 - **After Stop**, the transcript area shrinks and the **Finished** panel appears above it:
-  - "✓ Recording finished · 42:10", plus the final-pass progress ("Making the final transcript… 63%", or "✓ Final transcript ready");
+  - "✓ Recording Finished · 42:10", plus the final-pass progress ("Making the Final Transcript 63%", or "✓ Final Transcript Ready");
   - the cloud cost estimate if cloud was used;
   - **Name:** prefilled "Meeting 2026-12-15 10-15" (start date and time), editable;
-  - **Save to:** the last folder used (the default folder the first time) with **[Change…]**, which opens a FolderBrowserDialog;
-  - the list of files that will move: Audio (.wav), Final transcript (.txt), Live notes (transcript.md + status + metrics), Snapshots, Screen recording (.mp4) if any;
-  - **[Save here]**, **[Open folder]** and **[New recording]** (**[Hide]** while a recording runs).
-- **What "Save here" does:**
+  - **Save To:** the last folder used (the default folder the first time) with **[Change]**, which opens a FolderBrowserDialog;
+  - the list of files that will move: Audio (.wav), Final Transcript (.txt), Live Notes (transcript.md + Status + Metrics), Snapshots, Screen Recording (.mp4) if any;
+  - **[Save Here]**, **[Open Folder]** and **[New Recording]** (**[Hide]** while a recording runs).
+- **What "Save Here" does:**
   - **Target names:**
     - `<folder>\<name>.wav`
     - `<folder>\<name> - Transcript.txt`
@@ -318,12 +318,12 @@ The owner picked mockup A. Light theme, as today.
 
 Copy audio works on the current session: while recording, and after Stop until a new recording starts. "Whole meeting" is always offered.
 
-- **A. Quick menu** on the Copy audio ▾ button:
+- **A. Quick menu** on the Copy Audio ▾ button:
   - Last 1 min / 5 min / 10 min / 30 min;
-  - Whole meeting;
-  - Choose a time range…
+  - Whole Meeting;
+  - Choose a Time Range
   - The button face remembers the last quick choice, like the Copy for AI button.
-- **B. Range dialog** ("Choose a time range…"):
+- **B. Range dialog** ("Choose a Time Range"):
   - a timeline bar for the whole recording (start to now, or to end) with two draggable handles;
   - **From** and **To** time fields (HH:mm:ss, wall clock as shown in the transcript), kept in sync with the handles;
   - the duration;
@@ -365,7 +365,7 @@ The owner sometimes has back-to-back meetings, so Stop must never block the next
   - So live always has the CPU to itself, which protects Goal 1.
   - The suspended processes stay inside the kill-on-close job object, so closing the app still ends them.
 - **UI.**
-  - The Finished panel of the earlier meeting stays reachable as a small "Finished meetings" list: a chip beside the tabs with a count. Each entry shows its state: "Paused while recording", "Working… 63%", or "✓ Ready".
+  - The Finished panel of the earlier meeting stays reachable as a small "Finished Meetings" list: a chip beside the tabs with a count. Each entry shows its state: "Paused While Recording", "Working 63%", or "✓ Ready".
   - Each entry has its own name, folder and Save here (§5.5); the save waits for that job.
   - The list keeps finished entries until the app closes. Entries with a pending save persist through `pending-save.json`.
 - **App close with jobs queued or paused.**
@@ -454,7 +454,8 @@ The owner sometimes has back-to-back meetings, so Stop must never block the next
 - Back-to-back meetings happen: a new recording must be possible while the previous final pass runs (§5.7).
 - Cloud: resets to Local at every app start, and asks at every Record while selected (§5.3, "2b and 2c").
 - **2026-12-15: all UI text is English** (progress.md Rulings 17 and 20). Buttons, labels, prompts, banners, toasts, menus, tooltips, error and status text, file-name prefixes, the MCP tool output and the Copy for AI text are plain English; the literals in this document are the English ones. Not affected: the transcript itself (speech) and the speech-language option "Taglish (Tagalog + English)". Sessions recorded before the change end transcript.md with the old marker "--- tapos na ang recording ---"; the app and the MCP server still read it, and new sessions write "--- recording finished ---".
-- **2026-12-15: the Live tab must not scroll sideways in a 960 px window at 125%** (Ruling 19). The control bar uses one-word Record faces (Record / Stop / Finish, long meaning in the tooltip) and a Cloud lag caption without the engine word. The state pill shows one word (IDLE, RECORDING, LOADING, STOPPED, FINALIZING, COMPLETE, FAILED, CANCELLED); its tooltip gives the long meaning, and while finalizing the progress ("Making the final transcript… 63%", also shown in the Finished panel). The bar fits about 660 logical px, so the Live canvas (about 675) fits a 960 px window at 125% even with the vertical scroll bar the Finished panel brings after Stop.
+- **2026-12-15: the Live tab must not scroll sideways in a 960 px window at 125%** (Ruling 19). The control bar uses one-word Record faces (Record / Stop / Finish, long meaning in the tooltip) and a Cloud lag caption without the engine word. The state pill shows one word (Idle, Recording, Loading, Stopped, Finalizing, Complete, Failed, Cancelled; Title Case since Ruling 28); its tooltip gives the long meaning, and while finalizing the progress ("Making the Final Transcript 63%", also shown in the Finished panel). The bar fits about 660 logical px, so the Live canvas (about 675) fits a 960 px window at 125% even with the vertical scroll bar the Finished panel brings after Stop.
+- **2026-12-15: wording (Ruling 28).** (1) No ellipsis anywhere in what the user sees: no "..." and no "…" in buttons, menu and dropdown items, progress and status text ("Writing Audio 63%", "Making the Final Transcript 63%"), and no text cut to fit with an ellipsis (no AutoEllipsis). Text must fit: it wraps (the banner and note rows and the Finished panel progress grow), the layout makes room (the Finished panel title and cost, the installer's Best For column), or the wording is shorter. Text of unknown length (a window title, a meeting name, an error, a transcript line in the range dialog) is cut at a word boundary with no glyph, and the whole text is in a tooltip (an error box says "The full error is in app.log."). (2) Label-style text is in Title Case: buttons, menu and dropdown items, tabs, headings, section titles, field labels (no longer painted in capitals), check boxes and radio buttons, column headers, pills and their captions, status fragments, dialog and prompt titles, toast fragments, placeholders and the installer's labels, buttons, headers and model guidance. Full sentences stay in sentence case with their punctuation. Title Case here: every word capitalized except a, an, the; and, but, or, nor, so, yet; and prepositions of four letters or fewer (as, at, by, for, from, in, into, of, off, on, onto, out, over, per, to, up, via, with) unless first or last; both parts of a hyphenated word ("Built-In", "Auto-Detecting"); units, codes, file names, keys, versions and product names keep their form ("min", "dB", "FFmpeg", "transcript.md", "Ctrl+Alt+C"). Examples: "Start Recording", "Copy for AI (Whole Meeting)", "Copy Audio of Selection (2 Lines)", "Choose a Time Range", "Finished Meetings (2)", "Save To:", "Language and Vocabulary", "Local (Free, on This PC)", "Set up AI Transcriber Studio" (the rule keeps "up" lower case). Not affected: the transcript, app.log, the MCP tool output and the Copy for AI text (byte-identical to the MCP output), files and folders on disk, and settings keys. The Finished panel, Copy audio and state pill literals above are updated; where another literal in this document still reads the old way, the wording in the app follows this decision.
 
 ## 8. Builder's calls in this document (the owner can override)
 
