@@ -6958,10 +6958,36 @@ function New-StatusPill {
     return $p
 }
 
+# Every caption the Live state pill shows (Get-ControlBarWidths sizes the pill for the widest).
+# Ruling 19 fix round 1: one word each, so the control bar fits a 960 px window at 125% even
+# with the vertical scroll bar the Finished panel brings; the long meaning is the pill tooltip.
+function Get-StatePillCaptions {
+    return @('IDLE', 'RECORDING', 'LOADING', 'STOPPED', 'FINALIZING', 'COMPLETE', 'FAILED', 'CANCELLED')
+}
+
+function Get-StatePillTip {
+    param([string]$Caption)
+    switch ($Caption) {
+        'RECORDING'  { return 'Recording the meeting' }
+        'LOADING'    { return 'Loading the speech model' }
+        'STOPPED'    { return 'Capture stopped: finish the recording' }
+        'FINALIZING' { return 'Making the final transcript' }
+        'COMPLETE'   { return 'The final transcript is ready' }
+        'FAILED'     { return 'The final transcript failed' }
+        'CANCELLED'  { return 'The final transcript was cancelled' }
+    }
+    return ''
+}
+
+# $Tip replaces the Live state pill's default tooltip (Get-StatePillTip), e.g. with the progress.
 function Set-Pill {
-    param($Pill, [string]$Caption, [ValidateSet('idle', 'rec', 'busy', 'ok', 'error')][string]$Tone = 'idle')
+    param($Pill, [string]$Caption, [ValidateSet('idle', 'rec', 'busy', 'ok', 'error')][string]$Tone = 'idle', [string]$Tip = '')
     if ($null -eq $Pill -or $Pill.IsDisposed) { return }
     $Pill.Caption = $Caption; $Pill.Tone = $Tone; $Pill.Invalidate()
+    if ($null -ne $tipControlBar -and [object]::ReferenceEquals($Pill, $pillLive)) {
+        $t = if ($Tip) { $Tip } else { Get-StatePillTip $Caption }
+        if ($tipControlBar.GetToolTip($Pill) -cne $t) { $tipControlBar.SetToolTip($Pill, $t) }
+    }
 }
 
 # Logical (96-DPI) width of text as a paint handler draws it: GDI+ with the pixel paint font.
@@ -7594,6 +7620,18 @@ $pnlDone.Controls.AddRange(@($lblDoneTitle, $lblDoneCost, $lblDoneProgress, $lbl
 $script:donePanelOn = $false
 $script:feedGrowH = 0   # how much Update-FeedLayout grew the Live canvas so the transcript keeps its minimum under the panel
 
+# The narrowest Finished panel whose name and folder row keeps the name field at 200 and the folder
+# field at 160 (Update-DoneLayout's row 3); Get-LiveMinWidth keeps the Live canvas wide enough.
+function Get-DoneMinWidth {
+    param([double]$Scale)
+    $s = $Scale
+    $nameCapW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneNameCap.Text, $lblDoneNameCap.Font).Width + [int][Math]::Round(4 * $s)
+    $folderCapW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneFolderCap.Text, $lblDoneFolderCap.Font).Width + [int][Math]::Round(4 * $s)
+    $browseW = [Math]::Max([int][Math]::Round(80 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($btnDoneBrowse.Text, $btnDoneBrowse.Font).Width + [int][Math]::Round(24 * $s))
+    return [int]([Math]::Round(12 * $s) + $nameCapW + [Math]::Round(4 * $s) + [Math]::Round(200 * $s) + [Math]::Round(16 * $s) +
+                 $folderCapW + [Math]::Round(4 * $s) + [Math]::Round(160 * $s) + [Math]::Round(8 * $s) + $browseW + [Math]::Round(16 * $s))
+}
+
 # Lays out the Finished panel's rows for a panel $Width wide at scale $Scale and returns its height.
 # Row 1 title (+ the cost on the right), row 2 progress, row 3 name and folder, row 4 the files,
 # row 5 the buttons. 12 px left and 16 px right padding.
@@ -7618,7 +7656,7 @@ function Update-DoneLayout {
     $lblDoneNameCap.Bounds = [System.Drawing.Rectangle]::new($x, $y, $capW, $rowH)
     $x += $capW + [int][Math]::Round(4 * $s)
     # The name field is 260 px, narrower (down to 200) when the folder field would get less than 160
-    # (Ruling 19 lets the Live canvas shrink to the control bar's ~714 logical px).
+    # (Ruling 19 lets the Live canvas shrink to the control bar's ~675 logical px).
     $folderCapW = [System.Windows.Forms.TextRenderer]::MeasureText($lblDoneFolderCap.Text, $lblDoneFolderCap.Font).Width + [int][Math]::Round(4 * $s)
     $browseW = [Math]::Max([int][Math]::Round(80 * $s), [System.Windows.Forms.TextRenderer]::MeasureText($btnDoneBrowse.Text, $btnDoneBrowse.Font).Width + [int][Math]::Round(24 * $s))
     $spare = $Width - $padR - $browseW - $gap - $x - [int][Math]::Round(16 * $s) - $folderCapW - [int][Math]::Round(4 * $s) - [int][Math]::Round(160 * $s)
@@ -7794,8 +7832,9 @@ function Get-LagPillSizingCaptions {
 }
 
 # Physical widths of the control bar items at scale $Scale. Text is measured at the real font
-# size. Ruling 19: the minimums are the 96 DPI text widths, so the whole bar needs about 700 logical
-# px and a 960 px window at 125% holds the Live canvas without a sideways scroll.
+# size. Ruling 19: the minimums are the 96 DPI text widths, so the whole bar needs about 660 logical
+# px and a 960 px window at 125% holds the Live canvas without a sideways scroll, also with the
+# vertical scroll bar the Finished panel brings (Test-Layout projects the real 120 DPI width).
 function Get-ControlBarWidths {
     param([double]$Scale)
     $s = $Scale
@@ -7807,11 +7846,11 @@ function Get-ControlBarWidths {
     # Both pills paint their caption with GDI+ from 24 logical px to 4 px before the right end (28 px
     # of chrome); GDI+ can be wider than TextRenderer, so the wider of the two counts, plus 2 px.
     $cap = 0
-    foreach ($t in @('TRANSCRIPT FAILED', 'CAPTURE STOPPED', 'LOADING MODEL', 'FINALIZING 100%', 'CANCELLED', 'RECORDING')) {
+    foreach ($t in (Get-StatePillCaptions)) {
         $cap = [Math]::Max($cap, [System.Windows.Forms.TextRenderer]::MeasureText($t, $FontLabel).Width)
         $cap = [Math]::Max($cap, [int][Math]::Ceiling((Get-PaintTextWidth $t $FontLabel) * $s))
     }
-    $w.Pill = [int][Math]::Max([Math]::Round(139 * $s), $cap + [Math]::Round(30 * $s))
+    $w.Pill = [int][Math]::Max([Math]::Round(99 * $s), $cap + [Math]::Round(30 * $s))
     # The lag pill is sized for its widest caption either engine can show, so it never clips and the
     # bar never shifts when Cloud starts or falls back.
     $lag = 0
@@ -7901,13 +7940,15 @@ function Update-ActionBarLayout {
     $btnSnapshot.Bounds = [System.Drawing.Rectangle]::new($btnCopyAudio.Right + $w.Gap, $by, $w.Snapshot, $bh)
 }
 
-# The Live canvas is at least 616 x 360 logical, and wide enough for the control bar and the
-# action bar (the cards keep v1's 16 px right gap); below that the viewport scrolls.
+# The Live canvas is at least 616 x 360 logical, and wide enough for the control bar, the action
+# bar and the Finished panel in the transcript card (20 + 25 px around it); the cards keep v1's
+# 16 px right gap. Below that the viewport scrolls.
 function Get-LiveMinWidth {
     $s = [Math]::Max(1.0, [double]$script:UiScale)
     $a = Get-ActionBarWidths $s
     $actions = $a.CopyAi + $a.CopyAudio + $a.Snapshot + (2 * $a.Gap) + $a.Pad
-    $need = [Math]::Max((Get-ControlBarMinWidth), $actions) + [Math]::Round(16 * $s)
+    $done = (Get-DoneMinWidth $s) + [Math]::Round(45 * $s)
+    $need = [Math]::Max([Math]::Max((Get-ControlBarMinWidth), $actions), $done) + [Math]::Round(16 * $s)
     return [int][Math]::Max([Math]::Round($LiveMinW * $s), $need)
 }
 
@@ -9270,7 +9311,7 @@ function Set-LiveEngineReady {
         foreach ($n in @($script:livePendingNotes)) { if ($null -ne $n) { try { $t.NoteMetric([string]$n) } catch { } } }
         $script:livePendingNotes = @()
     }
-    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING MODEL') { Set-Pill $pillLive 'RECORDING' 'rec' }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING') { Set-Pill $pillLive 'RECORDING' 'rec' }
 }
 
 # Spec 5.10: the per-chunk whisper-cli path in $liveTimer takes over.
@@ -9294,7 +9335,7 @@ function Switch-LiveFallback {
     $script:liveEngineState = 'fallback'
     if ($null -ne $script:liveStore) { try { $script:liveStore.Info.Engine = 'fallback' } catch { } }
     if ($null -ne $lblStreamInfo) { $lblStreamInfo.Text = 'Live engine: basic (slower)'; $lblStreamInfo.ForeColor = $Theme.InkMuted }
-    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING MODEL') { Set-Pill $pillLive 'RECORDING' 'rec' }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'LOADING') { Set-Pill $pillLive 'RECORDING' 'rec' }
     if ($Reason) { Add-Line $txtLiveFeed ('[warning] Live engine: basic (slower). ' + $Reason) }
 }
 
@@ -9347,7 +9388,7 @@ function Switch-CloudToLocal {
         return
     }
     Start-LiveServerAttempt
-    if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING' 'busy' }
     if ($null -ne $liveEngineTimer) { $liveEngineTimer.Start() }
 }
 
@@ -9478,7 +9519,7 @@ function Step-LiveEngine {
             Add-Line $txtLiveFeed ('[warning] The live engine stopped; restarting it.' + (Get-LiveServerLogTail))
             $script:liveServerAttemptsLeft = 1
             Start-LiveServerAttempt
-            if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
+            if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING' 'busy' }
             return
         }
         Switch-LiveFallback ('whisper-server stopped twice.' + (Get-LiveServerLogTail))
@@ -9508,7 +9549,7 @@ function Switch-LiveModelNow {
     $script:liveServerAttemptsLeft = 2
     Start-LiveServerAttempt
     if ($null -ne $script:liveStore) { try { $script:liveStore.Info.Model = Get-LiveModelName $small } catch { } }
-    Set-Pill $pillLive 'LOADING MODEL' 'busy'
+    Set-Pill $pillLive 'LOADING' 'busy'
     if ($null -ne $cmbLiveModel) {
         $pos = if ($cmbLiveModel.Tag -is [int[]]) { [Array]::IndexOf($cmbLiveModel.Tag, $catIndex) } else { $catIndex }
         if ($pos -ge 0 -and $pos -lt $cmbLiveModel.Items.Count) { $cmbLiveModel.SelectedIndex = $pos }
@@ -11897,7 +11938,7 @@ $vuTimer.Add_Tick({
             Add-Line $txtLiveFeed ('[warning] Capture stopped. ' + [AudioEngine.CoreAudio]::RecordError)
             $liveTimer.Stop()
             $btnRecord.Text = 'Finish'
-            Set-Pill $pillLive 'CAPTURE STOPPED' 'error'
+            Set-Pill $pillLive 'STOPPED' 'error'
         }
 
         if ($recording -and $pillLive.Tone -eq 'rec') { $pillLive.Pulse = $script:pulse; $pillLive.Invalidate() }
@@ -12213,7 +12254,8 @@ function Receive-FinalPassRunner {
         $m = [regex]::Matches($err, 'progress\s*=\s*(\d+)')
         if ($Job.State -eq 'transcribing' -and $m.Count -gt 0) {
             $Job.Progress = [int]$m[$m.Count - 1].Groups[1].Value
-            if (Test-FinalPassShown $Job) { Set-Pill $pillLive ('FINALIZING ' + $Job.Progress + '%') 'busy' }
+            # The pill stays one word (Ruling 19); the progress is in its tooltip and the Finished panel.
+            if (Test-FinalPassShown $Job) { Set-Pill $pillLive 'FINALIZING' 'busy' -Tip ('Making the final transcript' + [char]0x2026 + ' ' + $Job.Progress + '%') }
         }
     }
     if ($Job.Log.Length -gt 1048576) { [void]$Job.Log.Remove(0, $Job.Log.Length - 1048576) }
@@ -12282,7 +12324,7 @@ function Set-FinalPassFailed {
     Close-FinalPassStore $Job
     $Job.State = 'failed'
     if ($shown) {
-        Set-Pill $pillLive 'TRANSCRIPT FAILED' 'error'
+        Set-Pill $pillLive 'FAILED' 'error'
         if ($null -ne $lblStreamInfo) { $lblStreamInfo.Text = 'Audio kept. ' + $Message }
     }
 }
@@ -13670,7 +13712,7 @@ $btnRecord.Add_Click({
         } catch { Add-Line $txtLiveFeed ('[warning] Screen recording: ' + $_.Exception.Message) }
         $chkScreenRec.Enabled = $false
         Update-LiveFeed -Force
-        if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
+        if ($serverEngine -and $script:liveEngineState -eq 'loading') { Set-Pill $pillLive 'LOADING' 'busy' }
         else { Set-Pill $pillLive 'RECORDING' 'rec' }
         return
     }

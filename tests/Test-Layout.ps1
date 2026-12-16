@@ -193,9 +193,37 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($lblDuration.Font.Name -eq 'Segoe UI Semibold' -and [Math]::Abs($lblDuration.Font.SizeInPoints - 18) -lt 0.01) ('Timer font: ' + $lblDuration.Font)
                     $tw = [Windows.Forms.TextRenderer]::MeasureText('00:00:00', $lblDuration.Font)
                     Require-Layout ($tw.Width -le $lblDuration.Width -and $tw.Height -le $lblDuration.Height + 4) ('Timer does not fit: ' + $tw + ' in ' + $lblDuration.Size)
-                    foreach ($cap in @('TRANSCRIPT FAILED','CAPTURE STOPPED','LOADING MODEL','FINALIZING 100%')) {
+                    # Ruling 19 fix round 1: one-word state captions, each with its long meaning as the tooltip.
+                    $stateCaps = @(Get-StatePillCaptions)
+                    foreach ($cap in @('IDLE','RECORDING','LOADING','STOPPED','FINALIZING','COMPLETE','FAILED','CANCELLED')) {
+                        Require-Layout ($stateCaps -ccontains $cap) ('State pill caption missing from Get-StatePillCaptions: ' + $cap)
+                    }
+                    foreach ($cap in $stateCaps) {
+                        Require-Layout ($cap -cnotmatch ' ') ('State pill caption is not one word: ' + $cap)
                         $tw = [Windows.Forms.TextRenderer]::MeasureText($cap, $FontLabel).Width
                         Require-Layout ($tw -le $pillLive.Width - [Math]::Floor(28 * $scale)) ('State pill caption does not fit: ' + $cap + ' ' + $tw + ' in ' + $pillLive.Width)
+                        $pw = Get-PaintTextWidth $cap $FontLabel
+                        Require-Layout ($pw -le ($pillLive.Width / $scale) - 28) ('State pill painted caption does not fit: ' + $cap + ' ' + $pw + ' in ' + (($pillLive.Width / $scale) - 28))
+                    }
+                    $oldCap = $pillLive.Caption; $oldTone = $pillLive.Tone; $oldLag = $pillLag.Caption; $oldLagTone = $pillLag.Tone
+                    $lagTip = $tipControlBar.GetToolTip($pillLag)
+                    try {
+                        foreach ($cap in $stateCaps) {
+                            Set-Pill $pillLive $cap 'busy'
+                            $tip = $tipControlBar.GetToolTip($pillLive)
+                            if ($cap -ceq 'IDLE') { Require-Layout ($tip -ceq '') ('IDLE pill has a tooltip: ' + $tip) }
+                            else { Require-Layout ($tip.Length -gt $cap.Length) ('State pill tooltip missing for ' + $cap + ': [' + $tip + ']') }
+                        }
+                        $pTip = 'Making the final transcript' + [char]0x2026 + ' 63%'
+                        Set-Pill $pillLive 'FINALIZING' 'busy' -Tip $pTip
+                        Require-Layout ($pillLive.Caption -ceq 'FINALIZING' -and $tipControlBar.GetToolTip($pillLive) -ceq $pTip) ('Finalizing progress tooltip: ' + $tipControlBar.GetToolTip($pillLive))
+                        Set-Pill $pillLag 'FINALIZING' 'busy'
+                        Require-Layout ($tipControlBar.GetToolTip($pillLag) -ceq $lagTip) ('Set-Pill changed the lag pill tooltip: ' + $tipControlBar.GetToolTip($pillLag))
+                    } finally { Set-Pill $pillLive $oldCap $oldTone; $pillLag.Caption = $oldLag; $pillLag.Tone = $oldLagTone }
+                    # Every Set-Pill call on the Live state pill in the app uses one of those captions.
+                    foreach ($m in [regex]::Matches($source, 'Set-Pill \$pillLive (\S+)')) {
+                        $arg = $m.Groups[1].Value
+                        Require-Layout ($arg.StartsWith("'") -and $stateCaps -ccontains $arg.Trim("'")) ('Live state pill set to a caption outside Get-StatePillCaptions: ' + $m.Value)
                     }
                     # Task 25: the real captions, including the Cloud running cost (spec 5.3), fit as
                     # TextRenderer measures them and as the pill paints them (GDI+, 28 logical px of chrome).
@@ -221,19 +249,48 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($iconsW -le $lblCaptureIcons.Width) ('Capture icons do not fit: ' + $iconsW + ' in ' + $lblCaptureIcons.Width)
                 }
                 Check-Layout ($sizeLabel + ' Live tab does not scroll sideways where its canvas fits (Ruling 19)') {
-                    # The control bar fits 704 logical px, so the Live canvas needs at most 720 (bar + 16 px
-                    # gap) and a 960 px window at 125% (the owner's case: 900 px of viewport) holds all of it.
-                    # Every 960 px or wider client whose viewport holds that canvas and its side margins has
-                    # no sideways scroll; at 96 and 120 DPI that includes 960x600. The canvas minimum stays
-                    # max(616, bar + 16) logical (Get-LiveMinWidth).
+                    # The control bar fits 664 logical px, so the Live canvas needs at most 680 (bar + 16 px
+                    # gap) and a 960 px window at 125% (the owner's case: 900 px of viewport, 879 px with
+                    # the vertical scroll bar the Finished panel brings) holds all of it. Every 960 px or
+                    # wider client whose viewport holds that canvas, its side margins and a vertical scroll
+                    # bar has no sideways scroll; at 96 and 120 DPI that includes 960x600. The canvas
+                    # minimum stays max(616, bar + 16) logical (Get-LiveMinWidth).
                     $bar = Get-ControlBarMinWidth
-                    Require-Layout ($bar -le [Math]::Round(704 * $scale)) ('Control bar needs ' + $bar + ' px, more than 704 logical px at ' + $targetDpi + ' DPI')
-                    Require-Layout ((Get-LiveMinWidth) -le [Math]::Max([Math]::Round(616 * $scale), $bar + [Math]::Round(16 * $scale))) ('Live canvas minimum: ' + (Get-LiveMinWidth))
+                    Require-Layout ($bar -le [Math]::Round(664 * $scale)) ('Control bar needs ' + $bar + ' px, more than 664 logical px at ' + $targetDpi + ' DPI')
+                    # (or the Finished panel's name and folder row, which only binds at the emulated DPIs,
+                    # where text keeps the host size while the field minimums scale)
+                    $doneNeed = (Get-DoneMinWidth $scale) + [Math]::Round(61 * $scale)
+                    Require-Layout ((Get-LiveMinWidth) -le [Math]::Max([Math]::Max([Math]::Round(616 * $scale), $bar + [Math]::Round(16 * $scale)), $doneNeed)) ('Live canvas minimum: ' + (Get-LiveMinWidth))
                     $sideMargins = 2 * [Math]::Round($M * $scale)
-                    if ($targetDpi -le 120 -and $form.ClientSize.Width -eq 960) { Require-Layout ($contentViewport.ClientSize.Width -ge [Math]::Round(720 * $scale) + $sideMargins) ('960x600 viewport: ' + $contentViewport.ClientSize) }
-                    if ($form.ClientSize.Width -ge 960 -and $contentViewport.ClientSize.Width -ge [Math]::Round(720 * $scale) + $sideMargins) {
+                    # The vertical scroll bar at this DPI (the host's scaled like the rest of the case).
+                    $vsb = [int][Math]::Ceiling([Windows.Forms.SystemInformation]::VerticalScrollBarWidth * $targetDpi / $hostDpi)
+                    if ($targetDpi -le 120 -and $form.ClientSize.Width -eq 960) { Require-Layout ($contentViewport.ClientSize.Width -ge [Math]::Round(680 * $scale) + $sideMargins + $vsb) ('960x600 viewport: ' + $contentViewport.ClientSize) }
+                    if ($form.ClientSize.Width -ge 960 -and $contentViewport.ClientSize.Width -ge [Math]::Round(680 * $scale) + $sideMargins + $vsb) {
                         Require-Layout ($contentViewport.AutoScrollMinSize.Width -le $contentViewport.ClientSize.Width) ('The Live tab scrolls sideways: needs ' + $contentViewport.AutoScrollMinSize.Width + ' in ' + $contentViewport.ClientSize.Width)
                         Require-Layout ($pnlLive.Right -le $contentViewport.ClientSize.Width) ('The Live canvas is wider than the viewport: ' + $pnlLive.Bounds + ' in ' + $contentViewport.ClientSize)
+                        # Review I1: the Finished panel (and the lag banner) after Stop make the canvas taller
+                        # than a short viewport, so a vertical scroll bar takes its width; the canvas minimum
+                        # must still fit beside it. The harness form is never shown, so the bar is counted here.
+                        $btnBannerAction.Text = 'Switch to Small now'; $btnBannerAlt.Text = ''
+                        Set-DonePanel $true; Set-FeedBanner $true
+                        try {
+                            $vertical = ($contentViewport.AutoScrollMinSize.Height -gt $contentViewport.ClientSize.Height)
+                            $room = $contentViewport.Width - $(if ($vertical) { $vsb } else { 0 })
+                            Require-Layout ((Get-LiveMinWidth) + $sideMargins -le $room) ('The Live tab scrolls sideways under the Finished panel: needs ' + ((Get-LiveMinWidth) + $sideMargins) + ' in ' + $room + ' (vertical scroll bar: ' + $vertical + ')')
+                        } finally { Set-FeedBanner $false; Set-DonePanel $false }
+                    }
+                    # Review I1: the emulated DPIs measure text at the host's size, so the real width at 125%
+                    # is projected from a case whose text is measured for real (target DPI = host DPI): every
+                    # width is text + chrome and both scale with the DPI. A 960 px window at 100% and 125%
+                    # must hold the canvas, its side margins and a vertical scroll bar, with 16 px to spare
+                    # for font hinting.
+                    if ([int]$targetDpi -eq [int][Math]::Round($hostDpi)) {
+                        $logical = (Get-LiveMinWidth) / $scale
+                        foreach ($d in @(96, 120)) {
+                            $k = $d / 96.0
+                            $need = [int][Math]::Ceiling($logical * $k) + 2 * [Math]::Round($M * $k) + [int][Math]::Ceiling(17 * $k)
+                            Require-Layout ($need + 16 -le 960) ('At a real ' + $d + ' DPI a 960 px window needs ' + $need + ' px (+16 spare) for the Live tab with a vertical scroll bar')
+                        }
                     }
                 }
                 Check-Layout ($sizeLabel + ' transcript fills the rest') {

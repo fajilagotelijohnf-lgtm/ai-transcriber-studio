@@ -133,7 +133,7 @@ $form=New-Object Windows.Forms.Form
 $txtLiveFeed=New-Object Windows.Forms.RichTextBox;$txtLiveFeed.ReadOnly=$true;$txtLiveFeed.ForeColor=$Theme.Ink;$txtLiveFeed.DetectUrls=$false
 $form.Controls.Add($txtLiveFeed);$null=$txtLiveFeed.Handle
 $lblStreamInfo=New-Object Windows.Forms.Label
-$pillLive=[pscustomobject]@{Caption='';Tone='idle'}
+$pillLive=[pscustomobject]@{Caption='';Tone='idle';Tip=''}
 $pillLag=[pscustomobject]@{Caption='';Tone='idle';Visible=$false}
 $pnlBanner=New-Object Windows.Forms.Panel;$pnlBanner.Visible=$false
 $lblBanner=New-Object Windows.Forms.Label;$pnlBanner.Controls.Add($lblBanner)
@@ -161,7 +161,7 @@ $btnSelAudio=New-Object Windows.Forms.Button;$btnSelText=New-Object Windows.Form
 $mnuFeed=New-Object Windows.Forms.ContextMenuStrip;$mnuFeedAudio=New-Object Windows.Forms.ToolStripMenuItem;$mnuFeedText=New-Object Windows.Forms.ToolStripMenuItem
 [void]$mnuFeed.Items.Add($mnuFeedAudio);[void]$mnuFeed.Items.Add($mnuFeedText)
 function Update-FeedLayout{}   # shell-range layout; Test-Layout checks it
-function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle'){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone}}
+function Set-Pill($Pill,[string]$Caption,[string]$Tone='idle',[string]$Tip=''){if($Pill){$Pill.Caption=$Caption;$Pill.Tone=$Tone;if($Pill.PSObject.Properties['Tip']){$Pill.Tip=$Tip}}}
 $liveEngineTimer=$null
 $WhisperDir=Join-Path $fixture 'app';[void][IO.Directory]::CreateDirectory($WhisperDir)
 foreach($f in @('whisper-server.exe','ggml-silero-v6.2.0.bin','ggml-small.bin')){[IO.File]::WriteAllText((Join-Path $WhisperDir $f),'stub')}
@@ -737,13 +737,15 @@ Check 'final pass runs as a polled job and Record is usable right after Stop' {
    $before=$job.State;$sw=[Diagnostics.Stopwatch]::StartNew();Step-FinalPassJobs;$ms=$sw.ElapsedMilliseconds
    if($before -ne 'formatting' -and $ms -ge 300){$slow+=("{0}->{1} {2} ms" -f $before,$job.State,$ms)}
    if($states.Count -eq 0 -or $states[$states.Count-1] -ne $job.State){[void]$states.Add($job.State)}
-   [void]$pills.Add($pillLive.Caption)
+   [void]$pills.Add($pillLive.Caption+'|'+$pillLive.Tip)
   }
   Require (($states -join ',') -eq 'converting,transcribing,formatting,done') ('states '+($states -join ','))
   Require ($slow.Count -eq 0) ('slow ticks: '+($slow -join '; '))
   Require ($script:jobStarts.Count -eq 2 -and $script:jobStarts[0].File -eq $script:FfmpegPath -and $script:jobStarts[1].File -eq $WhisperExe) 'not ffmpeg then whisper-cli'
   Require ($script:jobStarts[1].Args.Contains('-f '+$job.TempWav)) ('whisper did not read the converted wav: '+$script:jobStarts[1].Args)
-  Require ($job.Progress -eq 50 -and $pills -contains 'FINALIZING 50%') ('progress '+$job.Progress+' pills '+($pills -join ','))
+  # Ruling 19: the pill stays one word; the progress goes to its tooltip.
+  Require ($job.Progress -eq 50 -and $pills -contains ('FINALIZING|Making the final transcript'+[char]0x2026+' 50%')) ('progress '+$job.Progress+' pills '+($pills -join ','))
+  Require (@($pills|Where-Object{$_ -match '%' -and $_ -notmatch '^FINALIZING\|'}).Count -eq 0) ('a pill caption shows the progress: '+($pills -join ','))
   Require ($pillLive.Caption -eq 'COMPLETE') "pill [$($pillLive.Caption)]"
   $txt=[IO.Path]::ChangeExtension($master,$null).TrimEnd('.')+'_Transcript.txt'
   Require (Test-Path -LiteralPath $txt) 'no transcript'
@@ -920,7 +922,7 @@ Check 'failed jobs keep the v1 messages and log' {
    Require ($lt.Contains("`r`n"+$c.Expect.Substring(8)+"`r`nAudio: "+$master)) "$($c.Name): log [$lt]"
    Require (Test-StoreDisposed $store) "$($c.Name): store not disposed"
    Require ((Read-JobStatus $master).finished -eq $true) "$($c.Name): status not finished"
-   Require ($pillLive.Caption -eq 'TRANSCRIPT FAILED') "$($c.Name): pill [$($pillLive.Caption)]"
+   Require ($pillLive.Caption -eq 'FAILED') "$($c.Name): pill [$($pillLive.Caption)]"
   }
   Require ($script:jobStarts.Count -eq 0) ('a failed check still started: '+(($script:jobStarts|ForEach-Object{$_.File}) -join ','))
  }finally{foreach($s in $stores){$s.Dispose()}}
@@ -2124,7 +2126,7 @@ Check 'switch to small restarts the server without using the automatic restart' 
   Require ($script:liveServerRestarts -eq 0) "restarts $($script:liveServerRestarts)"
   Require ([object]::ReferenceEquals($t,$script:liveTranscriber)) 'the transcriber was replaced'
   Require ($script:liveStore.Info.Model -eq 'small') "store model [$($script:liveStore.Info.Model)]"
-  Require ($pillLive.Caption -eq 'LOADING MODEL') "pill [$($pillLive.Caption)]"
+  Require ($pillLive.Caption -eq 'LOADING') "pill [$($pillLive.Caption)]"
   Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('combo '+(Get-SelectedModel $cmbLiveModel).File)
   Step-LiveEngine
   Require ($script:liveEngineState -eq 'ready' -and $pillLive.Caption -eq 'RECORDING') "after load: state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
@@ -2190,7 +2192,7 @@ Check 'switch to small works while the model is still loading' {
   Require ($script:runners[0].Killed) 'the loading Medium server was not killed'
   Require ($script:liveServerRestarts -eq 0) "restarts $($script:liveServerRestarts)"
   Require ($script:liveModel.File -eq 'ggml-small.bin' -and $script:liveStore.Info.Model -eq 'small') "model [$($script:liveModel.File)] store [$($script:liveStore.Info.Model)]"
-  Require ($script:liveEngineState -eq 'loading' -and $pillLive.Caption -eq 'LOADING MODEL') "state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
+  Require ($script:liveEngineState -eq 'loading' -and $pillLive.Caption -eq 'LOADING') "state [$($script:liveEngineState)] pill [$($pillLive.Caption)]"
   Step-LiveEngine
   Require ($script:liveEngineState -eq 'ready' -and $null -ne $script:liveTranscriber) "Small did not become ready: [$($script:liveEngineState)]"
   # The notes made before the transcriber existed still reach live-metrics.csv.

@@ -291,7 +291,7 @@ function Wait-RecordingSmokeJobs([double]$Seconds,[string]$What) {
                 'MissingModel' { 'model|failed|exit' }
             }
             Assert-RecordingSmoke ($txtLiveFeed.Text -match '\[error\]' -and $txtLiveFeed.Text -match $expected) ('Missing actionable error diagnostic. '+$txtLiveFeed.Text)
-            Assert-RecordingSmoke ($pillLive.Caption -eq 'TRANSCRIPT FAILED') 'Failed finalization did not display its failure state'
+            Assert-RecordingSmoke ($pillLive.Caption -eq 'FAILED') 'Failed finalization did not display its failure state'
             if ($Case -eq 'ZeroModels') {
                 foreach ($item in $selection) { Assert-RecordingSmoke ($null -eq $item.File) 'Zero-model selection returned a model' }
             }
