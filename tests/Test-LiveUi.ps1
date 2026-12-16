@@ -524,6 +524,16 @@ Check 'text cut to fit stops at a word boundary with no ellipsis glyph' {
   Require ($one.Length -gt 0 -and 'Supercalifragilisticexpialidocious'.StartsWith($one) -and [Windows.Forms.TextRenderer]::MeasureText($one,$f).Width -le 40) "one long word [$one]"
   foreach($x in @($cut,$one)){Require (-not $x.EndsWith('...') -and -not $x.Contains([string][char]0x2026)) "glyph in [$x]"}
   Require ((Get-FitText 'Waiting for the device: C:\very\long\path' $f ([Windows.Forms.TextRenderer]::MeasureText('Waiting for the device:',$f).Width+2)) -ceq 'Waiting for the device') 'a cut keeps a trailing colon'
+  # An unbalanced opening bracket is cut back with its word (m2).
+  $dev='Realtek HD Audio 2nd output (Realtek(R) Audio)'
+  $w2=[Windows.Forms.TextRenderer]::MeasureText('Realtek HD Audio 2nd output (Realtek(R)',$f).Width+2
+  $b=Get-FitText $dev $f $w2
+  Require ($b -ceq 'Realtek HD Audio 2nd output') "bracket cut [$b]"
+  $w3=[Windows.Forms.TextRenderer]::MeasureText('Mic [USB Audio Device] x',$f).Width
+  $b3=Get-FitText 'Mic [USB Audio Device] extra words' $f ([Windows.Forms.TextRenderer]::MeasureText('Mic [USB Audio',$f).Width+2)
+  Require ($b3 -ceq 'Mic') "square bracket cut [$b3]"
+  $b4=Get-FitText 'Headset (Realtek) Audio output device' $f ([Windows.Forms.TextRenderer]::MeasureText('Headset (Realtek) Audio output',$f).Width+2)
+  Require ($b4 -ceq 'Headset (Realtek) Audio output') "balanced brackets kept [$b4]"
  }finally{$f.Dispose()}
  $l=New-Object Windows.Forms.Label;$l.Width=120;$tip=New-Object Windows.Forms.ToolTip
  try{

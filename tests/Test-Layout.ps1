@@ -1072,6 +1072,23 @@ foreach ($targetDpi in @(96,120,144,192)) {
                                 # A list row (not the closed box) is drawn whole and leaves the closed text alone.
                                 Invoke-DeviceComboDraw $c (New-Object Windows.Forms.DrawItemEventArgs($g, $c.Font, [Drawing.Rectangle]::new(0, 0, $c.DropDownWidth, $c.ItemHeight), 1, [Windows.Forms.DrawItemState]::None))
                                 Require-Layout ([string]$c.ClosedText -ceq 'Speakers (Short)') 'Drawing a list row changed the closed text'
+                                # A real paint reaches the hook: the DrawItem handler (not this test) sets the tooltip.
+                                # The main form is never shown here, so the real combo is borrowed by a shown scratch form.
+                                $origParent = $c.Parent; $homeLoc = $c.Location; $homeSize = $c.Size
+                                $pf = New-Object Windows.Forms.Form
+                                try {
+                                    $pf.StartPosition = 'Manual'; $pf.Location = [Drawing.Point]::new(40, 40); $pf.ClientSize = [Drawing.Size]::new([Math]::Max(300, $c.Width + 40), 120); $pf.ShowInTaskbar = $false
+                                    $pf.Controls.Add($c); $c.Location = [Drawing.Point]::new(10, 10)
+                                    $pf.Show(); [Windows.Forms.Application]::DoEvents()
+                                    $c.SelectedIndex = 1
+                                    $tipControlBar.SetToolTip($c, ''); $c.ClosedText = ''
+                                    $c.Refresh(); $c.Update(); [Windows.Forms.Application]::DoEvents()
+                                } finally { $origParent.Controls.Add($c); $c.Location = $homeLoc; $c.Size = $homeSize; $pf.Dispose() }
+                                Require-Layout ($tipControlBar.GetToolTip($c) -ceq $long -and [string]$c.ClosedText.Length -gt 0) ('A real paint did not run the DrawItem hook: tip [' + $tipControlBar.GetToolTip($c) + '] closed [' + $c.ClosedText + ']')
+                                # An emptied list leaves no stale tooltip (index -1).
+                                $c.Items.Clear()
+                                Invoke-DeviceComboDraw $c (New-Object Windows.Forms.DrawItemEventArgs($g, $c.Font, $editRect, -1, [Windows.Forms.DrawItemState]::ComboBoxEdit))
+                                Require-Layout ($tipControlBar.GetToolTip($c) -eq '') ('An emptied device list kept the tooltip: [' + $tipControlBar.GetToolTip($c) + ']')
                             } finally { $g.Dispose(); $bmp.Dispose() }
                         } finally { $c.Items.Clear(); foreach ($i in $keep) { [void]$c.Items.Add($i) }; if ($keepIdx -lt $c.Items.Count) { $c.SelectedIndex = $keepIdx }; $tipControlBar.SetToolTip($c, '') }
                     }

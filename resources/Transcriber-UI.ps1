@@ -6724,8 +6724,23 @@ function Get-FitText {
         $i = $cut.LastIndexOf(' ')
         if ($i -le 0) { break }
         $cut = $cut.Substring(0, $i).TrimEnd($trim)
-        if ($cut.Length -gt 0 -and [System.Windows.Forms.TextRenderer]::MeasureText($cut, $Font, $big, $flags).Width -le $Width) { return $cut }
         if ($cut.Length -eq 0) { break }
+        if ([System.Windows.Forms.TextRenderer]::MeasureText($cut, $Font, $big, $flags).Width -le $Width) {
+            # A cut that leaves a bracket open goes back to before the last unmatched opener's word.
+            while ($cut.Length -gt 0) {
+                $open = New-Object System.Collections.Generic.List[int]
+                for ($k = 0; $k -lt $cut.Length; $k++) {
+                    $ch = $cut[$k]
+                    if ($ch -eq '(' -or $ch -eq '[') { $open.Add($k) }
+                    elseif (($ch -eq ')' -or $ch -eq ']') -and $open.Count -gt 0) { $open.RemoveAt($open.Count - 1) }
+                }
+                if ($open.Count -eq 0) { break }
+                $sp = $cut.LastIndexOf(' ', $open[$open.Count - 1])
+                $cut = if ($sp -gt 0) { $cut.Substring(0, $sp).TrimEnd($trim) } else { '' }
+            }
+            if ($cut.Length -gt 0) { return $cut }
+            break
+        }
     }
     $word = $t.TrimStart()
     $sp = $word.IndexOf(' ')
@@ -6788,7 +6803,16 @@ function Initialize-DeviceCombo {
 function Invoke-DeviceComboDraw {
     param($Combo, [System.Windows.Forms.DrawItemEventArgs]$E)
     $E.DrawBackground()
-    if ($E.Index -lt 0 -or $E.Index -ge $Combo.Items.Count) { return }
+    if ($E.Index -lt 0 -or $E.Index -ge $Combo.Items.Count) {
+        # No item (an emptied list): the closed box shows nothing, so no name is left in the tooltip.
+        $S0 = [System.Windows.Forms.DrawItemState]
+        if (($E.State -band $S0::ComboBoxEdit) -eq $S0::ComboBoxEdit) {
+            if ($null -ne $Combo.PSObject.Properties['ClosedText']) { $Combo.ClosedText = '' }
+            $tip0 = if ($null -ne $Combo.PSObject.Properties['FitTip']) { $Combo.FitTip } else { $null }
+            if ($null -ne $tip0 -and $tip0.GetToolTip($Combo) -cne '') { $tip0.SetToolTip($Combo, '') }
+        }
+        return
+    }
     $full = [string]$Combo.GetItemText($Combo.Items[$E.Index])
     $text = $full
     $S = [System.Windows.Forms.DrawItemState]
