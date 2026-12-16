@@ -9239,7 +9239,7 @@ function Get-LiveModelLabel {
     if ($null -eq $Model) { return '' }
     $text = [string]$Model.Display
     if ($Model.File -eq 'ggml-small.bin') { return $text + ' (Recommended for Live)' }
-    if ([int]$Model.Rank -ge 3) { return $text + ' (Slow for Live on This PC)' }
+    if ([int]$Model.Rank -ge 3) { return $text + ' (Slow on PC)' }
     return $text
 }
 
@@ -13687,7 +13687,7 @@ function Complete-SessionMove {
     $recording = [bool]$script:recordingSessionActive
     try { if ([AudioEngine.CoreAudio]::IsRecording) { $recording = $true } } catch { }
     if ($current -and -not $recording) {
-        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { $why['Copy Audio'] = $_.Exception.Message; [void]$failed.Add('Copy Audio') }
+        try { [AudioEngine.CoreAudio]::SetFinishedWavPath($newWav) } catch { $why['copy audio'] = $_.Exception.Message; [void]$failed.Add('copy audio') }
         $script:masterWav = $newWav
         if ($oldDir) { $script:liveSessionDir = $newDir }
         $snapNow = [string]$script:liveLatestSnapshot
@@ -14653,7 +14653,7 @@ $form.Add_Shown({
     Add-Line $txtLiveFeed 'Ready. Choose your sources and press Record.'
     Add-Line $txtStatus 'Ready. Select a media file, or drag one onto this window.'
     if ($script:ModelCatalog.Count -eq 0) {
-        Add-Line $txtLiveFeed "[Warning] No ggml-*.bin models were found in $WhisperDir."
+        Add-Line $txtLiveFeed "[Warning] No ggml-*.bin models were found in this folder: $WhisperDir"
     }
     if (-not $script:FfmpegPath) {
         Add-Line $txtStatus '[Warning] FFmpeg was not found, so only WAV input will work. Install it with: winget install Gyan.FFmpeg'

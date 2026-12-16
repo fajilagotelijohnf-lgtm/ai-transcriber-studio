@@ -35,7 +35,7 @@ public partial class InstallerTests {
  }
  // Ruling 28 (owner, 2026-12-15): no ellipsis in any setup text, label-style text in Title Case, and no
  // grid cell cut to fit (a cut DataGridView cell ends in an ellipsis).
- static readonly string[] TitleMinor={"a","an","the","and","but","or","nor","so","yet","as","at","by","for","from","in","into","of","off","on","onto","out","over","per","to","up","via","with"};
+ static readonly string[] TitleMinor={"a","an","the","and","but","or","nor","so","yet","as","at","by","for","from","in","into","of","off","on","onto","out","over","per","to","via","with"};
  static string TitleCaseError(string text){
   var words=text.Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries).Select(w=>w.Trim('(',')',',',';',':','&','/','\u2022')).Where(w=>w.Any(char.IsLetter)).ToArray();
   for(int i=0;i<words.Length;i++){
@@ -58,6 +58,7 @@ public partial class InstallerTests {
   }
   var heading=f.Controls[0].Controls[0].Controls[0].Text;
   Check(TitleCaseError(heading)==null,"setup heading is Title Case: "+heading);
+  Check(!heading.Contains(" up "),"setup heading capitalises the verb particle (Set Up): "+heading);
   var grid=(DataGridView)typeof(SetupForm).GetField("models",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(f);
   foreach(DataGridViewColumn col in grid.Columns) if(col.HeaderText.Length>0) Check(TitleCaseError(col.HeaderText)==null,"setup column header is Title Case: "+col.HeaderText);
   foreach(DataGridViewRow row in grid.Rows) for(int i=1;i<grid.Columns.Count;i++){

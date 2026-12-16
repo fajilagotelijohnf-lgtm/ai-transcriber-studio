@@ -26,7 +26,7 @@ namespace AITranscriberInstaller {
    root.RowStyles.Add(new RowStyle(SizeType.Absolute,42)); root.RowStyles.Add(new RowStyle(SizeType.Absolute,50));
    root.RowStyles.Add(new RowStyle(SizeType.Absolute,90)); root.RowStyles.Add(new RowStyle(SizeType.Absolute,50)); Controls.Add(root);
    var heading=new Panel{Dock=DockStyle.Fill};
-   heading.Controls.Add(new Label{Text=manager?"Manage Whisper Models":"Set up AI Transcriber Studio",Font=new Font("Segoe UI",21,FontStyle.Bold),ForeColor=Color.FromArgb(27,48,79),AutoSize=true,Location=new Point(0,0)});
+   heading.Controls.Add(new Label{Text=manager?"Manage Whisper Models":"Set Up AI Transcriber Studio",Font=new Font("Segoe UI",21,FontStyle.Bold),ForeColor=Color.FromArgb(27,48,79),AutoSize=true,Location=new Point(0,0)});
    heading.Controls.Add(new Label{Text=manager?"Add models any time. Close this window to refresh the transcriber when idle.":"Choose a folder and models. Setup downloads Whisper and FFmpeg for you.",AutoSize=true,Location=new Point(2,47)});root.Controls.Add(heading,0,0);
    var folderPanel=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=2};folderPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));folderPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,100));
    folderPanel.Controls.Add(new Label{Text="Installation Folder",AutoSize=true},0,0);folderPanel.SetColumnSpan(folderPanel.GetControlFromPosition(0,0),2);

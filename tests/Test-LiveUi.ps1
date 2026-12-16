@@ -1246,7 +1246,7 @@ $catTiny=New-CatModel 'ggml-tiny.bin' 0 'Tiny (Multilingual)  -  75 MB'
 $catSmall=New-CatModel 'ggml-small.bin' 2 'Small (Multilingual)  -  465 MB'
 $catSmallEn=New-CatModel 'ggml-small.en.bin' 2 'Small (English Only)  -  465 MB'
 $catMedium=New-CatModel 'ggml-medium.bin' 3 'Medium (Multilingual)  -  1463 MB'
-$liveSuffix=' (Recommended for Live)';$slowSuffix=' (Slow for Live on This PC)'
+$liveSuffix=' (Recommended for Live)';$slowSuffix=' (Slow on PC)'
 function New-ModelCombos{
  $script:t3Live=New-Object Windows.Forms.ComboBox;$script:t3Final=New-Object Windows.Forms.ComboBox;$script:t3File=New-Object Windows.Forms.ComboBox
 }
@@ -1277,7 +1277,7 @@ Check 'realtime list puts Small first and labels speed' {
  Require ($cmbLiveModel.Items[0].EndsWith('(Recommended for Live)')) "first item [$($cmbLiveModel.Items[0])]"
  Require ([string]$cmbLiveModel.Items[0] -ceq $catSmall.Display+$liveSuffix) "small label [$($cmbLiveModel.Items[0])]"
  Require ([string]$cmbLiveModel.Items[1] -ceq $catTiny.Display) "tiny label [$($cmbLiveModel.Items[1])]"
- Require ($cmbLiveModel.Items[2].EndsWith('(Slow for Live on This PC)')) "medium item [$($cmbLiveModel.Items[2])]"
+ Require ($cmbLiveModel.Items[2].EndsWith('(Slow on PC)')) "medium item [$($cmbLiveModel.Items[2])]"
  $cmbLiveModel.SelectedIndex=0
  Require ((Get-SelectedModel $cmbLiveModel).File -eq 'ggml-small.bin') ('selected '+(Get-SelectedModel $cmbLiveModel).File)
  $cmbLiveModel.SelectedIndex=1
@@ -4763,6 +4763,14 @@ Check 'a second launch ends before startup recovery and leaves pending-save.json
   Require ($source.IndexOf('Exit-SingleInstance $script:singleInstanceHeld') -gt $source.IndexOf('[void]$form.ShowDialog()')) 'the names are not let go after the window closes'
  }finally{if($null -ne $win){$win.Dispose()};Exit-SingleInstance $held}
 }
+Check 'Ruling 29: the failure part names are lower case inside the sentence and the no-models warning ends in a path after a colon' {
+ Require ($source -cmatch '\[void\]\$failed\.Add\(''copy audio''\)') "the Copy Audio failure part is not 'copy audio'"
+ Require ($source -cnotmatch '\$failed\.Add\(''Copy Audio''\)') "a capitalised 'Copy Audio' failure part is still fed into the warning sentence"
+ Require ($source.Contains('No ggml-*.bin models were found in this folder: $WhisperDir"')) 'the no-models warning does not end with the folder after a colon'
+ Require (-not $source.Contains('models were found in $WhisperDir.')) 'the no-models warning still ends a path with a full stop'
+ Require ((Get-LiveModelLabel ([pscustomobject]@{File='ggml-medium.bin';Rank=3;Display='Medium (Multilingual)  -  1463 MB'})) -ceq 'Medium (Multilingual)  -  1463 MB (Slow on PC)') 'the slow label is not the short form'
+}
+
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
  try{if($doneForm){$doneForm.Dispose()}}catch{}

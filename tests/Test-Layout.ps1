@@ -52,7 +52,7 @@ if ($null -eq $showTab) { throw 'Cannot find Show-Tab' }
 . ([scriptblock]::Create($showTab.Extent.Text))
 function Sync-MicMonitor { }   # no audio devices here
 # Show-Toast and Hide-Toast live after STATE too; the banner area checks call them.
-foreach ($fnName in @('Show-Toast','Hide-Toast','Get-LagPillText')) {
+foreach ($fnName in @('Show-Toast','Hide-Toast','Get-LagPillText','Get-LiveModelLabel')) {
     $fnAst = $sourceAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
     if ($null -ne $fnAst) { . ([scriptblock]::Create($fnAst.Extent.Text)) }
 }
@@ -385,6 +385,35 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     }
                     $iconsW = Get-CaptureIconsWidth
                     Require-Layout ($iconsW -le $lblCaptureIcons.Width) ('Capture icons do not fit: ' + $iconsW + ' in ' + $lblCaptureIcons.Width)
+                }
+                Check-Layout ($sizeLabel + ' Every live-model item fits the closed combo (Ruling 29)') {
+                    # Every label the realtime model combo can hold (each catalog model, at its real
+                    # size, through Get-LiveModelLabel) is measured at the combo's own font against the
+                    # item area GetComboBoxInfo reports (the width less the drop button and edges), so
+                    # no closed item is clipped at this DPI. A probe combo is used as for the language selector.
+                    $liveDeps = (Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'resources\dependencies.json') -Raw | ConvertFrom-Json)
+                    $liveProbe = New-Object Windows.Forms.ComboBox
+                    try {
+                        $liveProbe.DropDownStyle = $cmbLiveModel.DropDownStyle; $liveProbe.FlatStyle = $cmbLiveModel.FlatStyle
+                        $liveProbe.DrawMode = $cmbLiveModel.DrawMode; $liveProbe.Font = $cmbLiveModel.Font; $liveProbe.Width = $cmbLiveModel.Width
+                        $liveItemW = [LayoutTests.ComboItemArea]::Width($liveProbe.Handle)
+                    } finally { $liveProbe.Dispose() }
+                    Require-Layout ($liveItemW -gt 0) ('GetComboBoxInfo failed for the live model combo: ' + $liveItemW)
+                    $liveSeen = 0
+                    foreach ($dm in @($liveDeps.Models)) {
+                        $liveBase = ([string]$dm.FileName) -replace '^ggml-', '' -replace '\.bin$', ''
+                        $liveEn = $liveBase -match '\.en$'
+                        $liveRank = switch -Regex ($liveBase) { '^tiny' { 0 } '^base' { 1 } '^small' { 2 } '^medium' { 3 } '^large' { 4 } default { 5 } }
+                        $livePretty = $liveBase -replace '\.en$', ''
+                        $livePretty = $livePretty.Substring(0, 1).ToUpper() + $livePretty.Substring(1)
+                        $liveKind = if ($liveEn) { 'English Only' } else { 'Multilingual' }
+                        $liveModel = [pscustomobject]@{ File = [string]$dm.FileName; Rank = $liveRank; Display = ('{0} ({1})  -  {2} MB' -f $livePretty, $liveKind, [Math]::Round([double]$dm.DownloadBytes / 1MB)) }
+                        $liveLabel = Get-LiveModelLabel $liveModel
+                        $liveTw = [Windows.Forms.TextRenderer]::MeasureText($liveLabel, $cmbLiveModel.Font).Width
+                        Require-Layout ($liveTw -le $liveItemW) ('Live model item is clipped by the closed combo: ' + $liveLabel + ' ' + $liveTw + ' px in an item area of ' + $liveItemW + ' (combo ' + $cmbLiveModel.Width + ')')
+                        $liveSeen++
+                    }
+                    Require-Layout ($liveSeen -eq 10) ('Expected 10 catalog models, measured ' + $liveSeen)
                 }
                 Check-Layout ($sizeLabel + ' Live tab does not scroll sideways where its canvas fits (Ruling 19)') {
                     # The control bar fits 664 logical px, so the Live canvas needs at most 680 (bar + 16 px
