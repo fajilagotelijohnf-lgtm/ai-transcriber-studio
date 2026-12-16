@@ -90,9 +90,9 @@ namespace AITranscriberInstaller {
     long bytes=record.OwnedFiles.Select(p=>Installation.SafePath(record.InstallDirectory,p)).Where(File.Exists).Sum(p=>new FileInfo(p).Length);k.SetValue("EstimatedSize",(int)Math.Min(int.MaxValue,bytes/1024),RegistryValueKind.DWord);
    }
   }
-  static bool KnownOwned(string relative) {
-   if(new[]{"installation.json",".ats-modify.lock",".ats-session.lock",".ats-install.log","AITranscriber.exe","Transcriber-UI.ps1","THIRD-PARTY-NOTICES.md","whisper-cli.exe","whisper.dll","ggml.dll","ggml-base.dll"}.Contains(relative,StringComparer.OrdinalIgnoreCase))return true;
-   if(System.Text.RegularExpressions.Regex.IsMatch(relative,@"^ggml-cpu-[a-z0-9]+\.dll$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return true;
+  internal static bool KnownOwned(string relative) {
+   if(new[]{"installation.json",".ats-modify.lock",".ats-session.lock",".ats-install.log","AITranscriber.exe","Transcriber-UI.ps1","THIRD-PARTY-NOTICES.md","whisper-cli.exe","whisper-server.exe","ggml-silero-v6.2.0.bin","whisper.dll","ggml.dll","ggml-base.dll"}.Contains(relative,StringComparer.OrdinalIgnoreCase))return true;
+   if(System.Text.RegularExpressions.Regex.IsMatch(relative,@"^ggml-cpu-[a-z0-9-]+\.dll$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return true;
    if(relative.Equals("ffmpeg.exe",StringComparison.OrdinalIgnoreCase)||Catalog.Embedded().Models.Any(m=>m.FileName.Equals(relative,StringComparison.OrdinalIgnoreCase)))return true;
    return Path.GetDirectoryName(relative)=="licenses"&&(Path.GetFileName(relative)=="Whisper-LICENSE.txt"||Path.GetFileName(relative).StartsWith("ffmpeg-notice-",StringComparison.OrdinalIgnoreCase));
   }
@@ -122,6 +122,30 @@ namespace AITranscriberInstaller {
    }
    return new RemovalResult{Success=!failed,RemovedPaths=removed.ToArray(),RetainedPaths=retained.ToArray(),Message=failed?"Some app files are in use or inaccessible. Close the app and retry removal.":"App removed. Recordings, transcripts, settings, and unrelated files were preserved."};
   }
+  public static int EndMcpProcesses(string directory) {return EndProcesses(directory,"AITranscriber.exe",c=>c.IndexOf(" --mcp",StringComparison.OrdinalIgnoreCase)>=0);}
+  public static int EndRuntimeOrphans(string directory) {
+   return EndProcesses(directory,"whisper-server.exe",c=>true)+EndProcesses(directory,"ffmpeg.exe",c=>c.IndexOf("ddagrab",StringComparison.OrdinalIgnoreCase)>=0||c.IndexOf("gfxcapture",StringComparison.OrdinalIgnoreCase)>=0);
+  }
+  static int EndProcesses(string directory,string exeName,Func<string,bool> commandLine) {
+   int ended=0;
+   try {
+    string wanted=Path.GetFullPath(Path.Combine(directory,exeName));
+    using(var searcher=new System.Management.ManagementObjectSearcher("SELECT ProcessId,ExecutablePath,CommandLine FROM Win32_Process WHERE Name='"+exeName+"'"))
+    using(var found=searcher.Get())
+    foreach(System.Management.ManagementBaseObject item in found) {
+     try {
+      string path=item["ExecutablePath"] as string;if(path==null)continue;
+      if(!string.Equals(Path.GetFullPath(path),wanted,StringComparison.OrdinalIgnoreCase))continue;
+      if(!commandLine((item["CommandLine"] as string)??""))continue;
+      using(var p=Process.GetProcessById(Convert.ToInt32(item["ProcessId"]))) {p.Kill();if(p.WaitForExit(3000))ended++;}
+     }
+     catch(Exception) {}
+     finally{item.Dispose();}
+    }
+   }
+   catch(Exception) {}
+   return ended;
+  }
   public static void BeginUninstall(string directory) {
    var r=InstallationRecord.Read(directory);
    if(MessageBox.Show("Remove AI Transcriber Studio from:\r\n"+directory+"\r\n\r\nYour recordings, transcripts, settings and unrelated files will be kept.","Remove AI Transcriber Studio",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
@@ -130,13 +154,25 @@ namespace AITranscriberInstaller {
    string worker=Path.Combine(temp,"Remove.exe");File.Copy(System.Reflection.Assembly.GetExecutingAssembly().Location,worker);
    Process.Start(new ProcessStartInfo(worker,"--uninstall-worker --install-dir "+Quote(directory)+" --install-id "+Quote(r.InstallId)+" --parent-pid "+Process.GetCurrentProcess().Id){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=temp});
   }
+  // Live v2 (spec 5.3, gaps 3.4): the paid Soniox key must not outlive the app. Deletes only
+  // <localAppData>\AITranscriberStudio\cloud-key.bin (and the .tmp a broken save may have left);
+  // settings, the session pointer and the log stay. True when no key file is left.
+  public static bool RemoveCloudKey(string localAppData) {
+   if(string.IsNullOrEmpty(localAppData))return false;
+   string key=Path.Combine(localAppData,"AITranscriberStudio","cloud-key.bin");bool ok=true;
+   foreach(string file in new[]{key,key+".tmp"}) {
+    try{if(File.Exists(file))File.Delete(file);}catch(IOException){ok=false;}catch(UnauthorizedAccessException){ok=false;}
+   }
+   return ok&&!File.Exists(key);
+  }
   public static void UninstallWorker(string directory,string id,int parentPid) {
    try{using(var parent=Process.GetProcessById(parentPid))if(!parent.WaitForExit(15000))throw new IOException("The uninstall launcher is still open. Try again.");}catch(ArgumentException){}
-   var r=InstallationRecord.Read(directory);if(r.InstallId!=id)throw new IOException("Installation identity mismatch.");var result=RemoveOwnedFiles(r);
+   var r=InstallationRecord.Read(directory);if(r.InstallId!=id)throw new IOException("Installation identity mismatch.");EndMcpProcesses(directory);EndRuntimeOrphans(directory);var result=RemoveOwnedFiles(r);
    if(result.Success) {
     string exe=Path.Combine(directory,"AITranscriber.exe");var allowed=ShortcutPaths();
     foreach(string shortcut in r.Shortcuts)if(allowed.Contains(shortcut,StringComparer.OrdinalIgnoreCase)&&ShortcutMatches(shortcut,exe))File.Delete(shortcut);
     if(Directory.Exists(MenuFolder())&&!Directory.EnumerateFileSystemEntries(MenuFolder()).Any())Directory.Delete(MenuFolder());
+    RemoveCloudKey(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
     using(var key=Registry.CurrentUser.OpenSubKey(UninstallKey)) {if(key!=null && (string)key.GetValue("InstallId")==id && string.Equals((string)key.GetValue("InstallLocation"),directory,StringComparison.OrdinalIgnoreCase)){key.Close();Registry.CurrentUser.DeleteSubKeyTree(UninstallKey,false);}}
    }
    MessageBox.Show(result.Message+(result.RetainedPaths.Length>0?"\r\n\r\n"+string.Join("\r\n",result.RetainedPaths):""),"AI Transcriber Studio",MessageBoxButtons.OK,result.Success?MessageBoxIcon.Information:MessageBoxIcon.Warning);

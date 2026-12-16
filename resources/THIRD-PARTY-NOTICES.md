@@ -27,15 +27,22 @@ SOFTWARE.
 Whisper CPU runtime: ggml-org/whisper.cpp build b5454, MIT license.
 Release and corresponding source: https://github.com/ggml-org/whisper.cpp/tree/b5454
 The full MIT text is included in Whisper-LICENSE.txt.
-The downloaded CLI's Windows activation manifest is amended locally to use
-UTF-8 as its process code page. This fixes non-ASCII model/output paths on
-supported Windows builds. Native program instructions are unchanged.
+The downloaded whisper-cli.exe and whisper-server.exe Windows activation
+manifests are amended locally to use UTF-8 as their process code page. This
+fixes non-ASCII model/output paths on supported Windows builds. Native program
+instructions are unchanged.
 The archive SHA-256 is verified before this documented resource
-change; the derived executable's SHA-256 is stored in installation.json.
+change; the derived executables' SHA-256 values are stored in installation.json.
 
 Models: ggerganov/whisper.cpp at revision 5359861c739e955e79d9a303bcbc70fb988958b1.
 https://huggingface.co/ggerganov/whisper.cpp/tree/5359861c739e955e79d9a303bcbc70fb988958b1
 Whisper model weights and original code: https://github.com/openai/whisper (MIT).
+
+Voice activity detection model: Silero VAD (MIT license, snakers4/silero-vad),
+converted for whisper.cpp as ggml-silero-v6.2.0.bin and downloaded from
+ggml-org/whisper-vad at revision 9ffd54a1e1ee413ddf265af9913beaf518d1639b.
+https://huggingface.co/ggml-org/whisper-vad
+https://github.com/snakers4/silero-vad
 
 FFmpeg: Gyan.dev 9.0.2 essentials Windows build. Downloaded directly from the
 provider's release: https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2

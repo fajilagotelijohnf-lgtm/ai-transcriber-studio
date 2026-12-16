@@ -2,7 +2,7 @@ param(
     [string]$RuntimeDir,
     [string]$SourceScript,
     [string]$SetupExe,
-    [ValidateSet('All','ZeroModels','SingleModel','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization')][string[]]$Cases=@('All'),
+    [ValidateSet('All','ZeroModels','SingleModel','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization','CloseWithFinalPass','BackToBack')][string[]]$Cases=@('All'),
     [int]$TimeoutSeconds=300,
     [switch]$SkipPackageIntegrity
 )
@@ -11,7 +11,7 @@ $root=Split-Path -Parent $PSScriptRoot
 if (-not $RuntimeDir) { $RuntimeDir=Join-Path $root ('test-results\actual install '+[string][char]0x65e5+[char]0x672c+[char]0x8a9e) }
 if (-not $SourceScript) { $SourceScript=Join-Path $root 'resources\Transcriber-UI.ps1' }
 if (-not $SetupExe) { $SetupExe=Join-Path $root 'build\AI-Transcriber-Setup.exe' }
-if ($Cases -contains 'All') { $Cases=@('SingleModel','ZeroModels','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization') }
+if ($Cases -contains 'All') { $Cases=@('SingleModel','ZeroModels','MultipleModels','MissingEngine','EngineFailure','MalformedJson','MissingModel','CloseDuringFinalization','CloseWithFinalPass','BackToBack') }
 $results=Join-Path $root ('test-results\recording-smoke-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($results)
 $tokens=$null;$parseErrors=$null
@@ -46,6 +46,9 @@ foreach ($case in $Cases) {
     $appdata=Join-Path $caseDir 'isolated-appdata'
     $settings=Join-Path $appdata 'AITranscriberStudio'
     [void][IO.Directory]::CreateDirectory($settings)
+    # The pointer and the cloud key live in LOCALAPPDATA: the startup scan must never read the owner's.
+    $localappdata=Join-Path $caseDir 'isolated-localappdata'
+    [void][IO.Directory]::CreateDirectory($localappdata)
     @{UseSystem=$false;UseMic=$false;FileModel='ggml-small.bin';LiveModel='ggml-small.bin';FinalModel='ggml-small.bin';SaveFolder=$output} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settings 'settings.json') -Encoding UTF8
     $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments='-NoProfile -STA -ExecutionPolicy Bypass -File '+(Quote-RecordingArgument (Join-Path $PSScriptRoot 'Recording-Smoke-Harness.ps1'))+' -InstallDir '+(Quote-RecordingArgument $install)+' -ResultDir '+(Quote-RecordingArgument $output)+' -Case '+$case
@@ -53,6 +56,7 @@ foreach ($case in $Cases) {
     $info=New-Object Diagnostics.ProcessStartInfo($ps,$arguments)
     $info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.WindowStyle='Hidden';$info.WorkingDirectory=$install
     $info.EnvironmentVariables['APPDATA']=$appdata
+    $info.EnvironmentVariables['LOCALAPPDATA']=$localappdata
     $info.EnvironmentVariables['PATH']=$install+';'+$info.EnvironmentVariables['PATH']
     $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
     $process=New-Object Diagnostics.Process

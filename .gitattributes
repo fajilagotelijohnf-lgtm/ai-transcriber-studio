@@ -1,3 +1,4 @@
 resources/Transcriber-UI.ps1 -text
 *.ico binary
 *.png binary
+tests/fixtures/live-session/* -text

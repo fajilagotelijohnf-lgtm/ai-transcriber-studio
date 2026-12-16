@@ -23,14 +23,14 @@ public partial class InstallerTests {
  static InstallResult InstallFixture(Installation engine,string dir,Catalog c) {return engine.InstallAsync(new InstallRequest{Directory=dir,ModelIds=new[]{"small"}},c,null,CancellationToken.None).GetAwaiter().GetResult();}
  static Catalog NextRuntime(RoutingHttp http) {
   var c=FixtureCatalog(http);byte[] archive;
-  using(var m=new MemoryStream()) {using(var z=new ZipArchive(m,ZipArchiveMode.Create,true))foreach(string name in new[]{"whisper-cli.exe","whisper.dll","ggml.dll","ggml-base.dll"})using(var w=new StreamWriter(z.CreateEntry(name).Open()))w.Write("version B "+name);archive=m.ToArray();}
+  using(var m=new MemoryStream()) {using(var z=new ZipArchive(m,ZipArchiveMode.Create,true))foreach(string name in new[]{"whisper-cli.exe","whisper-server.exe","whisper.dll","ggml.dll","ggml-base.dll"})using(var w=new StreamWriter(z.CreateEntry(name).Open()))w.Write("version B "+name);archive=m.ToArray();}
   c.Whisper=Route(http,"whisper-B",archive);return c;
  }
  static Dictionary<string,string> Snapshot(string dir) {return InstallationRecord.Read(dir).OwnedFiles.Where(p=>File.Exists(Path.Combine(dir,p))).Where(p=>!p.EndsWith(".lock")&&!p.EndsWith(".log")).ToDictionary(p=>p,p=>Payload.HashFile(Path.Combine(dir,p)));}
  static void AssertSnapshot(string dir,Dictionary<string,string> before,string name) {Check(before.All(p=>File.Exists(Path.Combine(dir,p.Key))&&Payload.HashFile(Path.Combine(dir,p.Key))==p.Value),name);}
  static void TestPublicationSafety() {
   var failures=new List<Exception>();
-  foreach(var test in new Action[]{TestLatePublicationRollback,TestLateCollisionRollback,TestUnownedModelPreservation,TestBorrowedModelPreservation,TestPartialJournalRecovery,TestRecoveryFailureRetainsBackups,TestUnsafeJournalRefused,TestJournalBeforeReplacementRecovery,TestInvalidInstallationRecordsRejected})try{test();}catch(Exception e){Console.WriteLine(e.Message);failures.Add(e);}
+  foreach(var test in new Action[]{TestLatePublicationRollback,TestLateCollisionRollback,TestUnownedModelPreservation,TestBorrowedModelPreservation,TestPartialJournalRecovery,TestRecoveryFailureRetainsBackups,TestUnsafeJournalRefused,TestJournalBeforeReplacementRecovery,TestInvalidInstallationRecordsRejected,TestRuntimeFileAllowList,TestRuntimeArchiveRequiresServer})try{test();}catch(Exception e){Console.WriteLine(e.Message);failures.Add(e);}
   if(failures.Count!=0)throw new AggregateException("Publication safety regressions failed",failures);
  }
  static void TestLatePublicationRollback() {
@@ -95,6 +95,23 @@ public partial class InstallerTests {
    Check(engine.AddModelsAsync(dir,new[]{"small"},c,null,CancellationToken.None).GetAwaiter().GetResult().Success,"journal persisted before atomic replacement recovers without a not-yet-created backup");
    Check(InstallationRecord.Read(dir).Complete&&!File.Exists(Path.Combine(dir,".ats-transaction.json")),"pre-replacement recovery restores metadata and cleans journal");
   }
+ }
+ static void TestRuntimeArchiveRequiresServer() {
+  string dir=Path.Combine(Fixture(),"no server app");var http=new RoutingHttp();var c=FixtureCatalog(http);
+  c.Whisper=Route(http,"whisper-no-server",Zip("Release/whisper-cli.exe","Release/whisper.dll","Release/ggml.dll","Release/ggml-base.dll"));
+  using(var tr=new Transfers(new HttpClient(http))) {
+   var result=InstallFixture(new Installation(tr,p=>{}),dir,c);
+   Check(!result.Success&&result.Message.Contains("whisper-server.exe"),"runtime archive without whisper-server.exe is refused by name: "+result.Message);
+   Check(!File.Exists(Path.Combine(dir,"whisper-cli.exe")),"runtime without whisper-server.exe is not published");
+  }
+ }
+ static void TestRuntimeFileAllowList() {
+  string dir=Path.Combine(Fixture(),"allow list app");var record=PermissionRecord(dir);
+  foreach(string name in new[]{"whisper-server.exe","ggml-silero-v6.2.0.bin"}){string source=PermissionSource(dir,"candidate.payload","fixture "+name);using(var transaction=new PublicationTransaction(record)){transaction.Publish(source,name);record.Save();transaction.Commit();}Check(File.Exists(Path.Combine(dir,name)),"publication allowed: "+name);}
+  string stream=PermissionSource(dir,"stream.payload","stream");bool refused=false;
+  using(var transaction=new PublicationTransaction(record)){try{transaction.Publish(stream,"whisper-stream.exe");}catch(IOException e){refused=e.Message.Contains("Unrecognized publication path");}}
+  Check(refused,"whisper-stream.exe still rejected");
+  Check(WindowsIntegration.KnownOwned("ggml-cpu-x64-v2.dll")&&WindowsIntegration.KnownOwned("whisper-server.exe")&&WindowsIntegration.KnownOwned("ggml-silero-v6.2.0.bin"),"KnownOwned accepts new runtime files and ggml-cpu-x64-v2.dll");
  }
  static void TestInvalidInstallationRecordsRejected() {
   string dir=Path.Combine(Fixture(),"invalid record app");var http=new RoutingHttp();var c=FixtureCatalog(http);

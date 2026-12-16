@@ -33,5 +33,24 @@ Check 'noisy child output is bounded and includes its final diagnostics' {
   if($out.Length -gt 262146 -or $out -notmatch 'FINAL_OUTPUT_MARKER' -or $err -notmatch 'FINAL_ERROR_MARKER'){throw 'Unbounded output or lost terminal diagnostics'}
  }finally{$runner.Dispose()}
 }
+Check 'ProcRunner stdin: StartWithInput + WriteInput reach the child' {
+ $runner=New-Object AudioEngine.ProcRunner
+ try {
+  if($runner.WriteInput('x')){throw 'WriteInput before start must return false'}
+  $exe=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $command='$l=[Console]::In.ReadLine();[Console]::WriteLine("GOT:"+$l)'
+  $args='-NoProfile -NonInteractive -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+  if(-not $runner.StartWithInput($exe,$args,$fixture)){throw $runner.Error}
+  if(-not $runner.WriteInput("hello`n")){throw 'WriteInput failed on a running child'}
+  $clock=[Diagnostics.Stopwatch]::StartNew();while(-not $runner.HasExited){if($clock.Elapsed.TotalSeconds -gt 20){$runner.Kill();throw 'child never read stdin'};Start-Sleep -Milliseconds 20}
+  # .NET Framework may put the console input encoding's BOM first on the pipe; FFmpeg ignores those bytes as unknown keys.
+  $got=$runner.DrainOutput().Replace([string][char]0xFEFF,'')
+  if($got -notmatch 'GOT:hello'){throw ('child did not receive the input: '+$got)}
+  if($runner.ExitCode -ne 0){throw ('exit code '+$runner.ExitCode)}
+  if($runner.WriteInput('q')){throw 'WriteInput after exit must return false'}
+ }finally{$runner.Dispose()}
+ $plain=New-Object AudioEngine.ProcRunner
+ try{if(-not $plain.Start((Join-Path $env:WINDIR 'System32\cmd.exe'),'/c exit 0',$fixture,$true)){throw $plain.Error};if($plain.WriteInput('q')){throw 'Start without input must not accept WriteInput'};$plain.WaitForExit(5000)}finally{$plain.Dispose()}
+}
 "AUDIO CORE RESULT $pass passed, $fail failed"
 if($fail){exit 1}

@@ -24,7 +24,8 @@ public partial class InstallerTests {
   var a=TestArtifact(bytes); a.Id=id; a.Url="https://fixture.invalid/"+id; http.Files[a.Url]=bytes; return a;
  }
  static Catalog FixtureCatalog(RoutingHttp http) {
-  var c=Catalog.Embedded(); c.Whisper=Route(http,"whisper",Zip("Release/whisper-cli.exe","Release/whisper.dll","Release/ggml.dll","Release/ggml-base.dll"));
+  var c=Catalog.Embedded(); c.Whisper=Route(http,"whisper",Zip("Release/whisper-cli.exe","Release/whisper-server.exe","Release/whisper.dll","Release/ggml.dll","Release/ggml-base.dll"));
+  c.Vad=Route(http,"vad",System.Text.Encoding.UTF8.GetBytes("fixture vad model"));
   c.Ffmpeg=Route(http,"ffmpeg",Zip("build/bin/ffmpeg.exe","build/LICENSE","build/README.txt"));
   foreach(var m in c.Models) {var a=Route(http,m.Id,System.Text.Encoding.UTF8.GetBytes("fixture model "+m.Id)); m.Url=a.Url; m.DownloadBytes=a.DownloadBytes; m.ExpandedBytes=a.ExpandedBytes; m.Hash=a.Hash;}
   return c;
@@ -36,6 +37,10 @@ public partial class InstallerTests {
    var result=engine.InstallAsync(new InstallRequest{Directory=dir,ModelIds=new[]{"small"}},c,null,CancellationToken.None).GetAwaiter().GetResult();
    Check(result.Success,"fresh install Small only");
    Check(File.Exists(Path.Combine(dir,"ggml-small.bin"))&&!File.Exists(Path.Combine(dir,"ggml-medium.bin")),"only selected model installed");
+   var fresh=InstallationRecord.Read(dir);
+   Check(File.Exists(Path.Combine(dir,"whisper-server.exe"))&&File.Exists(Path.Combine(dir,"ggml-silero-v6.2.0.bin")),"whisper-server and VAD model installed");
+   Check(fresh.OwnedFiles.Contains("whisper-server.exe")&&fresh.OwnedFiles.Contains("ggml-silero-v6.2.0.bin")&&fresh.FileHashes.Any(f=>f.Path=="whisper-server.exe")&&fresh.FileHashes.Any(f=>f.Path=="ggml-silero-v6.2.0.bin"),"whisper-server and VAD model owned with hashes");
+   Check(fresh.RuntimeVersion.EndsWith("/utf8-manifest-v2"),"runtime tag utf8-manifest-v2");
    Check(Payload.HashFile(Path.Combine(dir,"Transcriber-UI.ps1")).Equals(c.ScriptSha256,StringComparison.OrdinalIgnoreCase),"installed source byte-for-byte unchanged");
    var added=engine.AddModelsAsync(dir,new[]{"medium"},c,null,CancellationToken.None).GetAwaiter().GetResult();
    Check(added.Success&&File.Exists(Path.Combine(dir,"ggml-medium.bin")),"add Medium through same manager core");

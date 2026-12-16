@@ -3,3 +3,4 @@
 /test-results/
 /tests/assets/
 *.log
+/.superpowers/

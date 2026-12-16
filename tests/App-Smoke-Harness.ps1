@@ -78,6 +78,8 @@ function Get-SmokeManagerChildren {
     return $children
 }
 function Open-SmokeManager {
+    # The button lives in the Settings panel; PerformClick does nothing on a hidden button.
+    Show-SettingsPanel -Section 'models'
     $btnManageModels.PerformClick()
     Wait-SmokeCondition { $null -ne $script:modelManagerProcess } 'The main UI did not start its model manager'
     $owned=[Diagnostics.Process]::GetProcessById($script:modelManagerProcess.Id)
@@ -100,7 +102,7 @@ function Close-SmokeManager {
 }
 function Assert-SmokeTranscript {
     param([string]$BaseName)
-    if ($script:fileBusy -or $pillFile.Caption -ne 'COMPLETE') { throw ('File transcription did not complete. Status: '+$txtStatus.Text) }
+    if ($script:fileBusy -or $pillFile.Caption -ne 'Complete') { throw ('File transcription did not complete. Status: '+$txtStatus.Text) }
     $transcript=Join-Path $ResultDir ($BaseName+'_Transcript.txt')
     $jsonPath=Join-Path $ResultDir ($BaseName+'.json')
     if (-not (Test-Path -LiteralPath $transcript -PathType Leaf)) { throw ('No fresh transcript. Status: '+$txtStatus.Text) }

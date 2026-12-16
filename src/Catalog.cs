@@ -28,6 +28,7 @@ namespace AITranscriberInstaller {
   [DataMember] public string OriginalScriptSha256;
   [DataMember] public Artifact Whisper;
   [DataMember] public Artifact Ffmpeg;
+  [DataMember] public Artifact Vad;
   [DataMember] public Artifact VcRuntime;
   [DataMember] public Model[] Models;
   public static Catalog Load(Stream json) {
@@ -40,10 +41,10 @@ namespace AITranscriberInstaller {
    return c;
   }
   public void Validate() {
-   if(Models == null || Models.Length != 9 || Models.Select(m=>m.Id).Distinct().Count()!=9 ||
-      Models.Select(m=>m.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=9 ||
+   if(Models == null || Models.Length != 10 || Models.Select(m=>m.Id).Distinct().Count()!=10 ||
+      Models.Select(m=>m.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=10 ||
       !Models.Any(m=>m.Id==DefaultModelId) || DefaultModelId!="small") throw new InvalidDataException("Invalid model catalog.");
-   foreach(var a in Models.Cast<Artifact>().Concat(new[]{Whisper,Ffmpeg,VcRuntime})) {
+   foreach(var a in Models.Cast<Artifact>().Concat(new[]{Whisper,Ffmpeg,VcRuntime,Vad})) {
     Uri uri;
     if(a==null || !Uri.TryCreate(a.Url,UriKind.Absolute,out uri) || uri.Scheme!="https" ||
        a.HashAlgorithm!="SHA256" || !Regex.IsMatch(a.Hash??"", "^[a-fA-F0-9]{64}$") || a.DownloadBytes<=0)
