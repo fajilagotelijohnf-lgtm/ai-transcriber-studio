@@ -27,6 +27,24 @@ namespace LayoutTests {
 }
 '@
 }
+# Ruling 32 F1: a real WM_MOUSEWHEEL, sent to a control's window the way Windows delivers a wheel notch.
+if (-not ('LayoutTests.Wheel' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace LayoutTests {
+    public static class Wheel {
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        // delta: +120 one notch up, -120 one notch down; x, y: the pointer in screen pixels.
+        public static void Send(IntPtr hwnd, int delta, int x, int y) {
+            long w = (long)(((uint)delta & 0xFFFFu) << 16);
+            long l = (long)((((uint)y & 0xFFFFu) << 16) | ((uint)x & 0xFFFFu));
+            SendMessage(hwnd, 0x020A, new IntPtr(w), new IntPtr(l));
+        }
+    }
+}
+'@
+}
 [Windows.Forms.Application]::EnableVisualStyles()
 $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath($SourcePath))
 $tokens = $null; $parseErrors = $null
@@ -142,6 +160,67 @@ Check-Layout 'source has no ellipsis glyph, no user-facing ... and no AutoEllips
         $text = $source.Split("`n")[$line - 1]
         Require-Layout ($text.Contains('WordPunct')) ('A C# string still has an ellipsis at line ' + $line + ': ' + $m.Value)
     }
+}
+
+# Ruling 32 F1 (owner's real use: scrolling Settings over a closed combo changed Default Language):
+# every combo the app makes comes from New-AppCombo, which hooks the wheel, so none is missed.
+Check-Layout 'every ComboBox is made by New-AppCombo, which guards the wheel (Ruling 32 F1)' {
+    $fn = $sourceAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'New-AppCombo' }, $true) | Select-Object -First 1
+    Require-Layout ($null -ne $fn) 'New-AppCombo not found'
+    $from = $fn.Extent.StartOffset; $to = $fn.Extent.EndOffset
+    $made = @([regex]::Matches($source, '(?i)New-Object\s+(?:-TypeName\s+)?(?:System\.)?(?:Windows\.Forms\.)?ComboBox\b|ComboBox\]::new|\bnew\s+(?:System\.Windows\.Forms\.)?ComboBox\s*\('))
+    Require-Layout ($made.Count -ge 1) 'No ComboBox creation found'
+    foreach ($m in $made) {
+        $line = $source.Substring(0, $m.Index).Split("`n").Count
+        Require-Layout ($m.Index -ge $from -and $m.Index -lt $to) ('A ComboBox is made outside New-AppCombo at line ' + $line + ': ' + $m.Value)
+    }
+    Require-Layout ($fn.Extent.Text -match 'Add_MouseWheel\(\{[^}]*Invoke-ComboWheel') 'New-AppCombo does not route the wheel through Invoke-ComboWheel'
+    # The installer (src\*.cs) makes no combo; if one is added it needs the same guard.
+    foreach ($cs in @(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'src') -Filter '*.cs')) {
+        $text = [IO.File]::ReadAllText($cs.FullName)
+        Require-Layout ($text -notmatch '\bComboBox\b') ('The installer has a ComboBox without the wheel guard: ' + $cs.Name)
+    }
+}
+Check-Layout 'the wheel over a closed combo scrolls the panel and keeps the value (Ruling 32 F1)' {
+    $wf = New-Object Windows.Forms.Form
+    try {
+        $wf.StartPosition = 'Manual'; $wf.Location = [Drawing.Point]::new(-4000, -4000)
+        $wf.ShowInTaskbar = $false; $wf.FormBorderStyle = 'None'; $wf.ClientSize = [Drawing.Size]::new(360, 240)
+        $wp = New-Object Windows.Forms.Panel; $wp.Dock = 'Fill'; $wp.AutoScroll = $true
+        $wtop = New-Object Windows.Forms.Panel; $wtop.Dock = 'Top'; $wtop.Height = 40   # not scrollable, like the control bar
+        $wf.Controls.Add($wp); $wf.Controls.Add($wtop)
+        $wc = New-AppCombo -X 10 -Y 20 -W 200
+        $wb = New-AppCombo -X 10 -Y 6 -W 200
+        foreach ($c in @($wc, $wb)) { foreach ($it in @('English', 'Auto Detect (Lock)', 'Tagalog', 'Taglish (Tagalog + English)')) { [void]$c.Items.Add($it) } }
+        $wp.Controls.Add($wc); $wtop.Controls.Add($wb)
+        $tall = New-Object Windows.Forms.Label; $tall.Location = [Drawing.Point]::new(10, 1200); $tall.Size = [Drawing.Size]::new(40, 20); $wp.Controls.Add($tall)
+        $wf.Show(); [Windows.Forms.Application]::DoEvents()
+        $wc.SelectedIndex = 0; $wb.SelectedIndex = 0
+        Require-Layout ($wp.VerticalScroll.Visible -and $wp.VerticalScroll.Value -eq 0) ('Test panel does not scroll: ' + $wp.VerticalScroll.Value)
+        $pt = $wc.PointToScreen([Drawing.Point]::new(20, 8))
+        [LayoutTests.Wheel]::Send($wc.Handle, -120, $pt.X, $pt.Y); [Windows.Forms.Application]::DoEvents()
+        Require-Layout ($wc.SelectedIndex -eq 0) ('A wheel notch down changed the closed combo to ' + $wc.SelectedItem)
+        $down = $wp.VerticalScroll.Value
+        Require-Layout ($down -gt 0) 'A wheel notch down over the closed combo did not scroll the panel'
+        $pt = $wc.PointToScreen([Drawing.Point]::new(20, 8))
+        [LayoutTests.Wheel]::Send($wc.Handle, 120, $pt.X, $pt.Y); [Windows.Forms.Application]::DoEvents()
+        Require-Layout ($wc.SelectedIndex -eq 0) ('A wheel notch up changed the closed combo to ' + $wc.SelectedItem)
+        Require-Layout ($wp.VerticalScroll.Value -lt $down) ('A wheel notch up over the closed combo did not scroll the panel back: ' + $wp.VerticalScroll.Value)
+        # A combo with no scrolling ancestor (the control bar's language box): the wheel does nothing.
+        $pt = $wb.PointToScreen([Drawing.Point]::new(20, 8))
+        [LayoutTests.Wheel]::Send($wb.Handle, -120, $pt.X, $pt.Y); [LayoutTests.Wheel]::Send($wb.Handle, -120, $pt.X, $pt.Y); [Windows.Forms.Application]::DoEvents()
+        Require-Layout ($wb.SelectedIndex -eq 0) ('The wheel changed a closed combo outside a scrolling panel to ' + $wb.SelectedItem)
+        # With the list open the combo keeps the notch (its list scrolls) and the panel stays put.
+        $wp.AutoScrollPosition = [Drawing.Point]::Empty; [Windows.Forms.Application]::DoEvents()
+        $wf.Activate(); [void]$wc.Focus(); $wc.DroppedDown = $true; [Windows.Forms.Application]::DoEvents()
+        try {
+            if ($wc.DroppedDown) {
+                $pt = $wc.PointToScreen([Drawing.Point]::new(20, 8))
+                [LayoutTests.Wheel]::Send($wc.Handle, -120, $pt.X, $pt.Y); [Windows.Forms.Application]::DoEvents()
+                Require-Layout ($wp.VerticalScroll.Value -eq 0) ('The panel scrolled while the combo list was open: ' + $wp.VerticalScroll.Value)
+            } else { Write-Output 'INFO the test combo list did not open (no foreground); the open-list case is not measured' }
+        } finally { $wc.DroppedDown = $false }
+    } finally { $wf.Dispose() }
 }
 
 # These exercise the same WinForms DPI scale operation without changing the
@@ -925,6 +1004,33 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Hide-SettingsPanel
                         Require-Layout (-not $script:settingsOn) 'Hide-SettingsPanel did not hide the panel'
                     } finally { Hide-SettingsPanel; $pnlSettings.AutoScrollPosition = [Drawing.Point]::Empty; Update-AppLayout -WorkingArea $area }
+                }
+                Check-Layout ($sizeLabel + ' the wheel over a closed Settings combo scrolls Settings, not the value (Ruling 32 F1)') {
+                    $oldLang = $cmbDefaultLang.SelectedIndex
+                    try {
+                        Show-SettingsPanel -Section 'lang'
+                        $pnlSettings.AutoScrollPosition = [Drawing.Point]::Empty
+                        Require-Layout ($cmbDefaultLang.Items.Count -ge 3) ('Default Language has ' + $cmbDefaultLang.Items.Count + ' items')
+                        $cmbDefaultLang.SelectedIndex = 0
+                        $canScroll = $pnlSettings.VerticalScroll.Visible
+                        $before = $pnlSettings.VerticalScroll.Value
+                        foreach ($notch in @(-120, -120, 120)) {
+                            $pt = $cmbDefaultLang.PointToScreen([Drawing.Point]::new(20, 8))
+                            [LayoutTests.Wheel]::Send($cmbDefaultLang.Handle, $notch, $pt.X, $pt.Y)
+                            Require-Layout ($cmbDefaultLang.SelectedIndex -eq 0) ('The wheel changed Default Language to ' + $cmbDefaultLang.SelectedItem)
+                        }
+                        if (-not $canScroll) { Write-Output ('INFO ' + $sizeLabel + ': Settings fits, so the wheel scroll is not measured here') }
+                        if ($canScroll) { Require-Layout ($pnlSettings.VerticalScroll.Value -gt $before) ('The wheel over Default Language did not scroll Settings: ' + $before + ' -> ' + $pnlSettings.VerticalScroll.Value) }
+                        foreach ($c in @($cmbOutputDev, $cmbInputDev, $cmbLiveModel, $cmbLiveThreads, $cmbFinalModel, $cmbSnapTarget, $cmbLang, $cmbModel, $cmbFileLang)) {
+                            if ($c.Items.Count -lt 2) { continue }
+                            $keep = $c.SelectedIndex; $c.SelectedIndex = 0
+                            try {
+                                $pt = $c.PointToScreen([Drawing.Point]::new(20, 8))
+                                [LayoutTests.Wheel]::Send($c.Handle, -120, $pt.X, $pt.Y)
+                                Require-Layout ($c.SelectedIndex -eq 0) ('The wheel changed a closed combo to ' + $c.SelectedItem)
+                            } finally { $c.SelectedIndex = $keep }
+                        }
+                    } finally { $cmbDefaultLang.SelectedIndex = $oldLang; Hide-SettingsPanel; $pnlSettings.AutoScrollPosition = [Drawing.Point]::Empty; Update-AppLayout -WorkingArea $area }
                 }
             }
         } catch {

@@ -6932,6 +6932,28 @@ function New-AppButton {
     return $b
 }
 
+# Ruling 32 F1: the wheel never changes a closed combo (scrolling Settings with the pointer over
+# one changed the owner's Default Language). While its list is closed the notch is marked handled,
+# so the native combo never sees it, and goes to the nearest ancestor that can scroll, as if the
+# pointer were over that panel; with no such ancestor (the control bar) it does nothing. With the
+# list open the combo keeps the notch and scrolls its list as usual. The MouseWheel event is raised
+# from the combo's own window procedure, on the UI thread.
+function Invoke-ComboWheel {
+    param($Combo, [System.Windows.Forms.MouseEventArgs]$E)
+    if ($null -eq $Combo -or $Combo.DroppedDown) { return }
+    if ($E -is [System.Windows.Forms.HandledMouseEventArgs]) { $E.Handled = $true }
+    $p = $Combo.Parent
+    while ($null -ne $p -and -not ($p -is [System.Windows.Forms.ScrollableControl] -and $p.AutoScroll -and $p.VerticalScroll.Visible)) { $p = $p.Parent }
+    if ($null -eq $p) { return }
+    try {
+        $at = $p.PointToClient($Combo.PointToScreen($E.Location))
+        $fwd = New-Object System.Windows.Forms.HandledMouseEventArgs($E.Button, $E.Clicks, $at.X, $at.Y, $E.Delta)
+        $onWheel = [System.Windows.Forms.Control].GetMethod('OnMouseWheel', [System.Reflection.BindingFlags]'NonPublic, Instance')
+        [void]$onWheel.Invoke($p, [object[]]@([System.Windows.Forms.MouseEventArgs]$fwd))
+    } catch { }   # the notch is already kept from the combo; a failed scroll is only a lost notch
+}
+
+# Every combo in the app is made here (Test-Layout checks it), so each one has the wheel guard.
 function New-AppCombo {
     param([int]$X, [int]$Y, [int]$W)
     $c = New-Object System.Windows.Forms.ComboBox
@@ -6942,6 +6964,7 @@ function New-AppCombo {
     $c.Font = $FontUI
     $c.BackColor = $Theme.Inset
     $c.ForeColor = $Theme.Ink
+    $c.Add_MouseWheel({ param($s, $e) Invoke-ComboWheel $s $e })
     return $c
 }
 
