@@ -47,7 +47,12 @@ namespace CloudFakes
         public int DelayMs;                // sleep before every message the fake sends
         public bool NeverFinish;           // the empty text frame never gets {"finished":true}
         public bool EchoAuthInError;       // each connection gets an error message quoting its Authorization header, then a close
-        public bool RefuseAfterFirst;      // once the first connection ends, the listener closes (later connects fail)
+        public int EchoErrorCode = 400;    // the error_code of that message
+        // Once the first connection ends, every later upgrade is refused at once with HTTP 503 (counted in
+        // RefusedCount, not ConnectionCount). Not a closed port: Windows takes about 2 s to report a refused
+        // loopback connect, which would hide how many reconnects ran.
+        public bool RefuseAfterFirst;
+        public bool DropOnEmptyText;       // the empty text frame (the client's Stop) gets an abort instead of {"finished":true}
         public readonly List<FakeStep> Script = new List<FakeStep>();
 
         // ---- observations ----
@@ -57,8 +62,10 @@ namespace CloudFakes
         readonly List<int> _frames = new List<int>();
         readonly List<int> _firstSamples = new List<int>();
         long _bytes;
-        int _connections;
+        int _connections, _refused;
+        volatile bool _firstEnded;
         public int ConnectionCount { get { return Interlocked.CompareExchange(ref _connections, 0, 0); } }
+        public int RefusedCount { get { return Interlocked.CompareExchange(ref _refused, 0, 0); } }
         public long BytesReceived { get { return Interlocked.Read(ref _bytes); } }
         public int[] FrameSizes() { lock (_lock) return _frames.ToArray(); }
         public int[] FirstSamples() { lock (_lock) return _firstSamples.ToArray(); }
@@ -109,6 +116,7 @@ namespace CloudFakes
                 try { ctx = _l.GetContext(); } catch (Exception) { return; }
                 try
                 {
+                    if (RefuseAfterFirst && _firstEnded) { Interlocked.Increment(ref _refused); ctx.Response.StatusCode = 503; ctx.Response.Close(); continue; }
                     Interlocked.Increment(ref _connections);
                     Path = ctx.Request.Url.AbsolutePath;
                     AuthHeader = ctx.Request.Headers["Authorization"];
@@ -141,7 +149,7 @@ namespace CloudFakes
             {
                 if (EchoAuthInError)
                 {
-                    Enqueue(box, "{\"error_code\":400,\"error_type\":\"bad_request\",\"error_message\":\"Bad header: " + (AuthHeader ?? "").Replace("\"", "'") + "\"}");
+                    Enqueue(box, "{\"error_code\":" + EchoErrorCode.ToString(CultureInfo.InvariantCulture) + ",\"error_type\":\"bad_request\",\"error_message\":\"Bad header: " + (AuthHeader ?? "").Replace("\"", "'") + "\"}");
                     WaitDrained(box, 5000);
                     try { ws.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "error", CancellationToken.None).Wait(2000); } catch (Exception) { }
                 }
@@ -169,6 +177,7 @@ namespace CloudFakes
                         if (data.Length == 0)
                         {
                             GotEmptyText = true;
+                            if (DropOnEmptyText) { ws.Abort(); break; }
                             lock (_lock) foreach (FakeStep s in Script) if (s.Conn == conn && !s.Sent && s.AfterBytes < 0) { s.Sent = true; Enqueue(box, s.Json); }
                             if (!NeverFinish) Enqueue(box, "{\"tokens\":[],\"final_audio_proc_ms\":0,\"total_audio_proc_ms\":0,\"finished\":true}");
                         }
@@ -194,7 +203,7 @@ namespace CloudFakes
             {
                 lock (box) { box.Done = true; Monitor.PulseAll(box); }
                 Closed = true;
-                if (RefuseAfterFirst && conn == 0) { _stop = true; try { _l.Close(); } catch (Exception) { } }
+                if (conn == 0) _firstEnded = true;
             }
         }
 
@@ -264,6 +273,8 @@ function New-Cloud($name,$fake,[int16[]]$pcm,$speed=1.0,$metrics=$null){
  $fake.Start()
  $r=New-Store $name
  $o=New-Object AudioEngine.CloudOptions;$o.Endpoint=$fake.Url;$o.StartLocal=$liveStart;$o.MetricsCsvPath=$metrics
+ # Task 22 test options: short backoff and give-up times (a test changes $x.Options before Start when it needs others).
+ $o.BackoffMs=[int[]]@(50,50,50);$o.GiveUpMs=2000
  $audio=New-Object TestFakes.FakeAudio($pcm,[double]$speed,[long]-1)
  $c=New-Object AudioEngine.CloudTranscriber($audio,$r[0],$o,$testKey)
  @{Store=$r[0];Dir=$r[1];Audio=$audio;Cloud=$c;Fake=$fake;Options=$o}
@@ -442,6 +453,192 @@ Check 'both engines satisfy one interface' {
   [void]$d.Invoke(0)
   if($x.Cloud.State -ne 'stopped'){throw "state $($x.Cloud.State)"}
  }finally{Close-Cloud $x}
+}
+
+# ---- Task 22: reconnect, give-up, watchdog and the key probe ----
+
+Check 'disconnect after an end marker resumes without duplicate or lost lines' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.Add(0,16000,(Msg @((Tok 'line one' 100 400 $true 'en'),(EndTok))))
+  $f.DropAfterBytes=19200
+  $f.Add(1,6400,(Msg @((Tok 'line two' 100 500 $true 'en'),(EndTok))))
+  $x=New-Cloud 'resume-end' $f ([CloudFakes.Pcm]::Ramp(3.0,30000)) 2.0
+  $x.Cloud.Start()
+  $script:atDrop=-1
+  Wait-For {if($script:atDrop -lt 0 -and $x.Store.Lines().Count -ge 1){$script:atDrop=$x.Cloud.FirstUnfinalSample};$x.Store.Lines().Count -ge 2} 8000 'two lines'
+  if(-not $x.Cloud.Stop(10000)){throw "Stop returned false: $($x.Cloud.LastError)"}
+  if(((Texts $x) -join ',') -ne 'line one,line two'){throw "lines $((Texts $x) -join '|')"}
+  if($f.ConnectionCount -ne 2){throw "connections $($f.ConnectionCount)"}
+  if($script:atDrop -ne 6400){throw "FirstUnfinalSample at the drop $($script:atDrop)"}
+  $first=$f.FirstSamples()
+  if($first.Count -lt 2 -or $first[1] -ne ($script:atDrop % 30000)){throw "2nd connection's first sample $($first -join ',') vs $($script:atDrop % 30000)"}
+  $l=$x.Store.Lines()[1]
+  if($l.StartSample -ne 6400+1600 -or $l.EndSample -ne 6400+8000){throw "line two samples $($l.StartSample)-$($l.EndSample)"}
+  if($x.Cloud.ReconnectAttempts -ne 1 -or $x.Cloud.GaveUp){throw "attempts $($x.Cloud.ReconnectAttempts) gave up $($x.Cloud.GaveUp)"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'disconnect in the middle of a line commits it once with the old start' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.Add(0,54400,(Msg @((Tok 'isang' 1000 1300),(Tok ' linya' 1300 1600))))
+  $f.DropAfterBytes=54400
+  $f.Add(1,6400,(Msg @((Tok ' pa' 0 200),(EndTok))))
+  $x=New-Cloud 'resume-mid' $f ([CloudFakes.Pcm]::Ramp(4.0,30000)) 2.0
+  $x.Cloud.Start()
+  Wait-For {$x.Store.Lines().Count -ge 1} 8000 'the line'
+  if(-not $x.Cloud.Stop(10000)){throw "Stop returned false: $($x.Cloud.LastError)"}
+  if(((Texts $x) -join '|') -ne 'isang linya pa'){throw "lines $((Texts $x) -join '|')"}
+  $l=$x.Store.Lines()[0]
+  if($l.StartSample -ne 16000){throw "start $($l.StartSample)"}
+  if($l.EndSample -ne 25600+3200){throw "end $($l.EndSample)"}
+  if($l.WallClock -ne $liveStart.AddSeconds(1)){throw "wall clock $($l.WallClock)"}
+  if($f.ConnectionCount -ne 2){throw "connections $($f.ConnectionCount)"}
+  $first=$f.FirstSamples()
+  if($first.Count -lt 2 -or $first[1] -ne (25600 % 30000)){throw "2nd connection's first sample $($first -join ',')"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'auth failure gives up at once' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.RejectCode=401
+  $x=New-Cloud 'auth' $f ([CloudFakes.Pcm]::Tone(1.0,0.2)) 2.0
+  $x.Cloud.Start()
+  Wait-For {$x.Cloud.GaveUp} 3000 'give up'
+  if($x.Cloud.AuthErrorCode -ne 401){throw "auth code $($x.Cloud.AuthErrorCode)"}
+  Start-Sleep -Milliseconds 300
+  if($f.ConnectionCount -ne 1){throw "connections $($f.ConnectionCount)"}
+  if($x.Cloud.ReconnectAttempts -ne 0){throw "attempts $($x.Cloud.ReconnectAttempts)"}
+  if($x.Cloud.State -ne 'failed'){throw "state $($x.Cloud.State)"}
+  if(-not $x.Cloud.LastError){throw 'no LastError'}
+  if($x.Cloud.LastError.Contains($testKey)){throw "the key is in LastError: $($x.Cloud.LastError)"}
+ }finally{Close-Cloud $x}
+ # Soniox's own error reply after the upgrade (error_code 402) gives up the same way
+ $f=New-Fake;$x=$null
+ try{
+  $f.EchoAuthInError=$true;$f.EchoErrorCode=402
+  $x=New-Cloud 'auth-reply' $f ([CloudFakes.Pcm]::Tone(1.0,0.2)) 2.0
+  $x.Cloud.Start()
+  Wait-For {$x.Cloud.GaveUp} 3000 'give up on the error reply'
+  if($x.Cloud.AuthErrorCode -ne 402){throw "reply auth code $($x.Cloud.AuthErrorCode)"}
+  Start-Sleep -Milliseconds 300
+  if($f.ConnectionCount -ne 1 -or $x.Cloud.ReconnectAttempts -ne 0){throw "reply: connections $($f.ConnectionCount) attempts $($x.Cloud.ReconnectAttempts)"}
+  if($x.Cloud.LastError.Contains($testKey)){throw "the key is in LastError: $($x.Cloud.LastError)"}
+  $p=[AudioEngine.CloudTranscriber]::BeginTest($f.Url,$testKey)
+  Wait-For {$p.Done} 15000 'the probe'
+  if($p.Ok -or $p.Code -ne 402 -or $p.Message -ne 'The Soniox account has no balance left.'){throw "reply probe: $($p.Ok) $($p.Code) [$($p.Message)]"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'falls back after 3 failed reconnects' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.DropAfterBytes=6400;$f.RefuseAfterFirst=$true
+  $x=New-Cloud 'refuse' $f ([CloudFakes.Pcm]::Tone(3.0,0.2)) 2.0
+  $x.Cloud.Start()
+  Wait-For {$f.Closed} 5000 'the drop'
+  Wait-For {$x.Cloud.GaveUp} 3000 'give up'
+  if($f.ConnectionCount -ne 1){throw "connections $($f.ConnectionCount)"}
+  if($x.Cloud.ReconnectAttempts -ne 3 -or $f.RefusedCount -ne 3){throw "attempts $($x.Cloud.ReconnectAttempts), refused $($f.RefusedCount)"}
+  if($x.Cloud.AuthErrorCode -ne 0){throw "auth code $($x.Cloud.AuthErrorCode)"}
+  if($x.Cloud.State -ne 'failed'){throw "state $($x.Cloud.State)"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'gives up after GiveUpMs without a connection' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.DropAfterBytes=6400
+  $x=New-Cloud 'giveup' $f ([CloudFakes.Pcm]::Tone(3.0,0.2)) 2.0
+  $x.Options.BackoffMs=[int[]]@(5000);$x.Options.GiveUpMs=300
+  $x.Cloud.Start()
+  Wait-For {$f.Closed} 5000 'the drop'
+  Wait-For {$x.Cloud.GaveUp} 1000 'give up'
+  if($f.ConnectionCount -ne 1){throw "connections $($f.ConnectionCount)"}
+  if($x.Cloud.ReconnectAttempts -ne 0){throw "attempts $($x.Cloud.ReconnectAttempts)"}
+  if($x.Cloud.State -ne 'failed'){throw "state $($x.Cloud.State)"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'watchdog closes a silent socket' {
+ $f=New-Fake;$x=$null
+ try{
+  $x=New-Cloud 'watchdog' $f ([CloudFakes.Pcm]::Tone(0.5,0.2)) 4.0
+  $x.Options.WatchdogMs=300
+  $x.Cloud.Start()
+  Wait-For {$x.Audio.Ended -and $f.BytesReceived -ge 16000} 5000 'the audio'
+  Wait-For {$f.Closed} 1000 'the watchdog close'
+  if($f.GotEmptyText){throw 'the socket was ended by a Stop, not the watchdog'}
+  # no audio is growing, so the engine does not open another socket
+  Start-Sleep -Milliseconds 400
+  if($f.ConnectionCount -ne 1){throw "connections $($f.ConnectionCount)"}
+  if($x.Cloud.GaveUp -or $x.Cloud.State -ne 'reconnecting'){throw "gave up $($x.Cloud.GaveUp) state $($x.Cloud.State)"}
+  if($x.Cloud.LastError -notlike 'No audio was sent to Soniox*'){throw "LastError [$($x.Cloud.LastError)]"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'no reconnect after Stop' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.DropOnEmptyText=$true
+  $x=New-Cloud 'afterstop' $f ([CloudFakes.Pcm]::Tone(1.0,0.2)) 4.0
+  $x.Cloud.Start()
+  Wait-For {$f.BytesReceived -ge 6400} 5000 'audio'
+  if($x.Cloud.Stop(2000)){throw 'Stop returned true without finished'}
+  if(-not $f.GotEmptyText){throw 'no empty text frame'}
+  Wait-For {$f.Closed} 1000 'the drop'
+  $n=$f.ConnectionCount
+  Start-Sleep -Milliseconds 500
+  if($n -ne 1 -or $f.ConnectionCount -ne $n){throw "connections $n then $($f.ConnectionCount)"}
+  if($x.Cloud.ReconnectAttempts -ne 0 -or $x.Cloud.GaveUp -or $x.Cloud.State -ne 'stopped'){throw "attempts $($x.Cloud.ReconnectAttempts) gave up $($x.Cloud.GaveUp) state $($x.Cloud.State)"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'the key never appears in errors' {
+ $f=New-Fake;$x=$null
+ try{
+  $f.EchoAuthInError=$true
+  $x=New-Cloud 'echo' $f ([CloudFakes.Pcm]::Tone(3.0,0.2)) 2.0
+  $x.Cloud.Start()
+  Wait-For {$x.Cloud.GaveUp} 5000 'give up'
+  $e=$x.Cloud.LastError
+  if(-not $e -or $e.Contains($testKey)){throw "LastError [$e]"}
+  $p=[AudioEngine.CloudTranscriber]::BeginTest($f.Url,$testKey)
+  Wait-For {$p.Done} 15000 'the probe'
+  if(-not $p.Message -or $p.Message.Contains($testKey)){throw "probe message [$($p.Message)]"}
+  if($p.Ok -or $p.Code -ne 400 -or -not $p.Message.StartsWith('Soniox error 400: ')){throw "probe $($p.Ok) $($p.Code) [$($p.Message)]"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'probe messages' {
+ $want=@{401='The Soniox key is wrong or expired.';402='The Soniox account has no balance left.';429='Soniox rate limit reached; try again later.'}
+ foreach($code in @(401,402,429)){
+  $f=New-Fake
+  try{
+   $f.RejectCode=$code;$f.Start()
+   $p=[AudioEngine.CloudTranscriber]::BeginTest($f.Url,$testKey)
+   Wait-For {$p.Done} 15000 "the $code probe"
+   if($p.Ok -or $p.Code -ne $code -or $p.Message -ne $want[$code]){throw "$code probe: $($p.Ok) $($p.Code) [$($p.Message)]"}
+  }finally{$f.Dispose()}
+ }
+ $f=New-Fake
+ try{
+  $f.Start()
+  $p=[AudioEngine.CloudTranscriber]::BeginTest($f.Url,$testKey)
+  Wait-For {$p.Done} 15000 'the ok probe'
+  if(-not $p.Ok -or $p.Code -ne 0 -or $p.Message -ne 'The key works.'){throw "ok probe: $($p.Ok) $($p.Code) [$($p.Message)]"}
+  if($f.AuthHeader -ne "Bearer $testKey"){throw "probe auth header [$($f.AuthHeader)]"}
+  if(-not $f.StartJson -or $f.StartJson.Contains($testKey) -or -not $f.StartJson.Contains('"model":"stt-rt-v6"')){throw "probe start [$($f.StartJson)]"}
+  if(-not $f.GotEmptyText){throw 'the probe did not end its stream'}
+  $sec=$f.BytesReceived/32000.0
+  if($sec -lt 1.9 -or $sec -gt 2.1){throw "probe sent $sec s of audio"}
+ }finally{$f.Dispose()}
+ $t=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,0);$t.Start();$port=$t.LocalEndpoint.Port;$t.Stop()
+ $p=[AudioEngine.CloudTranscriber]::BeginTest("ws://127.0.0.1:$port/transcribe-websocket",$testKey)
+ Wait-For {$p.Done} 15000 'the no-listener probe'
+ if($p.Ok -or $p.Message -ne 'Cannot reach Soniox. Check the internet connection.'){throw "no-listener probe: $($p.Ok) $($p.Code) [$($p.Message)]"}
 }
 }finally{
  Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue

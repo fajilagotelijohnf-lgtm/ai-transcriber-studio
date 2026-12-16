@@ -3612,6 +3612,11 @@ namespace AudioEngine
         public int ConnectTimeoutMs = 10000;
     }
 
+    // The answer of CloudTranscriber.BeginTest (the key test button). Poll Done from a UI timer; Ok, Code and
+    // Message are written before Done. Code: 0 when the key works, the HTTP or Soniox error code when Soniox
+    // refused, -1 when Soniox could not be reached. Message is English and never holds the key.
+    public sealed class CloudProbe { public volatile bool Done; public bool Ok; public int Code; public string Message; }
+
     /// <summary>
     /// Streams the recording to Soniox real-time STT over one ClientWebSocket (spec 5.3) and writes its tokens
     /// into the LiveStore: the pending finals plus the non-final text as the partial, and the finals up to each
@@ -3626,6 +3631,17 @@ namespace AudioEngine
         const int MaxFrameBytes = 2097144;     // Soniox limit per message
         const int MaxDrainMs = 10000;
         const int IdleMs = 20;
+        const int MaxReconnects = 3;           // failed reconnects in a row before GaveUp (spec 5.3)
+        const int HealthyMs = 10000;           // a connection that lived this long counts as working even without a reply
+
+        // Key probe (the Settings test button) answers: English, safe to show, never holding the key.
+        public const string ProbeOkText = "The key works.";
+        public const string ProbeBadKeyText = "The Soniox key is wrong or expired.";
+        public const string ProbeNoBalanceText = "The Soniox account has no balance left.";
+        public const string ProbeRateLimitText = "Soniox rate limit reached; try again later.";
+        public const string ProbeNetworkText = "Cannot reach Soniox. Check the internet connection.";
+        public const string ProbeNoKeyText = "Enter a Soniox API key first.";
+        const int ProbeFrames = 20;            // 2 s of silence in 100 ms frames
 
         sealed class Tok { public string Text; public long Start; public long End; public string Lang; }
         sealed class Conn
@@ -3636,6 +3652,11 @@ namespace AudioEngine
             public volatile bool Finished;     // {"finished":true} arrived
             public volatile bool Dead;         // the receiver has ended (error, close or finished)
             public volatile bool SentEnd;      // the empty text frame went out
+            public volatile bool Opened;       // connected and the start message went out
+            public long OpenedMs;              // engine clock when Opened was set
+            public volatile bool GotReply;     // a reply that is not an error arrived
+            public volatile bool Retired;      // the sender has given this connection up: its replies are ignored
+            public volatile bool WatchdogClosed;   // aborted by the watchdog (no audio sent for WatchdogMs)
         }
 
         readonly ILiveAudio _audio;
@@ -3649,6 +3670,7 @@ namespace AudioEngine
         readonly object _metricsLock = new object();
         readonly AutoResetEvent _wake = new AutoResetEvent(false);
         readonly ManualResetEvent _receiverEvent = new ManualResetEvent(false);   // finished arrived, or the receiver ended
+        readonly Stopwatch _clock = Stopwatch.StartNew();   // engine clock for the watchdog and connection ages
         Thread _sender;
         volatile Conn _conn;
 
@@ -3674,6 +3696,8 @@ namespace AudioEngine
         long _flushTarget;           // Interlocked; Available when Stop was called
         int _failures;               // Interlocked
         int _authCode;               // Interlocked
+        int _reconnects;             // Interlocked; reconnect attempts made since Start
+        long _lastSendMs;            // Interlocked; engine clock of the last audio frame (or of the connection opening)
         volatile string _lastError;
         volatile string _state = "connecting";
         volatile bool _gaveUp;
@@ -3696,8 +3720,11 @@ namespace AudioEngine
 
         public string EngineName { get { return "cloud"; } }
         public double StreamedSeconds { get { return Interlocked.Read(ref _sentSamples) / (double)Rate; } }
-        // True once the engine has stopped trying (no reconnect yet: any connection failure).
+        // True once the engine has stopped trying: a 401/402 refusal, 3 failed reconnects in a row, or GiveUpMs
+        // without a connection. The UI then switches to the local engine (Task 23).
         public bool GaveUp { get { return _gaveUp; } }
+        // Reconnect attempts made since Start (diagnostics and tests).
+        public int ReconnectAttempts { get { return Interlocked.CompareExchange(ref _reconnects, 0, 0); } }
         // 401 or 402 when Soniox refused the key or the account; otherwise 0.
         public int AuthErrorCode { get { return Interlocked.CompareExchange(ref _authCode, 0, 0); } }
         // The end of the last final token: everything before it has final text.
@@ -3766,13 +3793,18 @@ namespace AudioEngine
                 t.IsBackground = true;
                 t.Name = "CloudTranscriber";
                 _sender = t;
+                Thread w = new Thread(Watch);
+                w.IsBackground = true;
+                w.Name = "CloudTranscriber watchdog";
                 t.Start();
+                w.Start();
             }
         }
 
         // Sends the audio up to the Available at call time, then the empty text frame, and reads until
         // {"finished":true} or min(drainMs, 10 s); commits finals left without an <end>; then closes the socket
         // (Abort on timeout) and disposes it. True only when finished arrived. Safe to call twice, any thread.
+        // A reconnect waiting for its backoff is cancelled, and no reconnect starts once Stop was called.
         public bool Stop(int drainMs)
         {
             lock (_stopGate)
@@ -3788,6 +3820,7 @@ namespace AudioEngine
                 {
                     Interlocked.Exchange(ref _flushTarget, SafeAvailable());
                     _stopRequested = true;
+                    Thread.MemoryBarrier();   // pairs with Connect: either it sees the stop, or the _conn read below sees it
                     try { _wake.Set(); } catch (Exception) { }
                     if (sender != null)
                     {
@@ -3877,17 +3910,31 @@ namespace AudioEngine
             try { return _audio.Available; } catch (Exception) { return -1; }
         }
 
-        string Redact(string s)
+        string Redact(string s) { return RedactKey(s, _key); }
+
+        static string RedactKey(string s, string key)
         {
-            if (s == null) return null;
-            return s.Replace(_key, "[key]");
+            if (s == null || string.IsNullOrEmpty(key)) return s;
+            return s.Replace(key, "[key]");
         }
 
+        // One failure on a connection: recorded, and the sender thread decides whether to reconnect.
         void Fail(string message)
         {
             if (_stopRequested) return;   // errors after Stop come from closing the socket on purpose
             _lastError = Redact(message);
             Interlocked.Increment(ref _failures);
+        }
+
+        // The engine stops trying for good (State failed). A null reason keeps the LastError already set.
+        void GiveUp(string reason)
+        {
+            if (_stopRequested) return;
+            if (reason != null)
+            {
+                string prev = _lastError;
+                _lastError = Redact(string.IsNullOrEmpty(prev) ? reason : reason + " Last error: " + prev);
+            }
             _state = "failed";
             _gaveUp = true;
         }
@@ -3936,46 +3983,161 @@ namespace AudioEngine
         //   token after the segment's finals; an error reply has error_code and error_message, then the server closes;
         // - the stream ends with an empty text frame (an empty binary frame does not end it); the last reply has
         //   "finished": true and the server then closes. A "finalize" message only flushes finals.
-        string StartMessage()
+        static string StartMessage(CloudOptions o)
         {
             StringBuilder sb = new StringBuilder(256);
-            sb.Append("{\"model\":").Append(JsonLite.Quote(_o.Model));
+            sb.Append("{\"model\":").Append(JsonLite.Quote(o.Model));
             sb.Append(",\"audio_format\":\"pcm_s16le\",\"sample_rate\":16000,\"num_channels\":1");
             sb.Append(",\"language_hints\":[");
-            string[] hints = _o.LanguageHints ?? new string[0];
+            string[] hints = o.LanguageHints ?? new string[0];
             for (int i = 0; i < hints.Length; i++) { if (i > 0) sb.Append(','); sb.Append(JsonLite.Quote(hints[i])); }
             sb.Append("],\"enable_language_identification\":true,\"enable_endpoint_detection\":true");
-            sb.Append(",\"max_endpoint_delay_ms\":").Append(_o.MaxEndpointDelayMs.ToString(CultureInfo.InvariantCulture));
+            sb.Append(",\"max_endpoint_delay_ms\":").Append(o.MaxEndpointDelayMs.ToString(CultureInfo.InvariantCulture));
             sb.Append('}');
             return sb.ToString();
         }
 
         // ---------------- sender thread ----------------
 
+        // Connects, streams, and on a lost connection (a socket error, or a close before Stop) reconnects with
+        // BackoffMs, resuming at FirstUnfinalSample (spec 5.3). Gives up (GaveUp, State failed) on a 401/402,
+        // after MaxReconnects failed reconnects in a row, or after GiveUpMs without a connection. Never
+        // reconnects once Stop was called.
         void Run()
         {
             try
             {
-                Conn c = Connect(_sent);
-                if (c != null) SendLoop(c);
+                Stopwatch lost = Stopwatch.StartNew();   // time without a connection: since Start, or since the last one ended
+                int failed = 0;                          // reconnects in a row that gave no working connection
+                bool retry = false;                      // the next connect is a reconnect
+                bool now = false;                        // reconnect without a backoff (after a watchdog close)
+                while (!_stopRequested)
+                {
+                    if (retry)
+                    {
+                        if (!now)
+                        {
+                            if (failed >= MaxReconnects)
+                            {
+                                GiveUp("Soniox: " + MaxReconnects.ToString(CultureInfo.InvariantCulture) + " reconnects failed.");
+                                return;
+                            }
+                            _state = "reconnecting";
+                            if (!WaitBackoff(BackoffAt(failed), lost)) return;
+                        }
+                        now = false;
+                        Interlocked.Increment(ref _reconnects);
+                        failed++;
+                        _sent = FirstUnfinalSample;   // the new connection's audio, and its base, start here
+                    }
+                    long giveLeft = _o.GiveUpMs - lost.ElapsedMilliseconds;
+                    if (retry && giveLeft <= 0) { GiveUp(NoConnectionText()); return; }
+                    int connectMs = (int)Math.Max(1L, Math.Min((long)_o.ConnectTimeoutMs, giveLeft > 0 ? giveLeft : _o.ConnectTimeoutMs));
+                    Conn c = Connect(_sent, connectMs);
+                    if (c != null)
+                    {
+                        try { SendLoop(c); }
+                        catch (Exception ex) { Fail("Soniox send failed: " + Describe(ex)); }
+                        if (_stopRequested) return;
+                        bool healthy = c.GotReply || _clock.ElapsedMilliseconds - c.OpenedMs >= HealthyMs;
+                        bool watchdog = c.WatchdogClosed;
+                        Retire(c);
+                        if (healthy) failed = 0;
+                        if (watchdog)
+                        {
+                            // Nothing to send: wait for new audio before opening another socket.
+                            _state = "reconnecting";
+                            if (!WaitForAudio(_sent)) return;
+                            failed = 0;
+                            now = true;
+                        }
+                        lost.Restart();
+                    }
+                    if (_stopRequested) return;
+                    if (AuthErrorCode != 0) { GiveUp(null); return; }
+                    retry = true;
+                }
             }
-            catch (Exception ex) { Fail("Soniox send failed: " + Describe(ex)); }
+            catch (Exception ex) { GiveUp("Soniox send failed: " + Describe(ex)); }
+        }
+
+        int BackoffAt(int i)
+        {
+            int[] b = _o.BackoffMs;
+            if (b == null || b.Length == 0) return 0;
+            return Math.Max(0, b[Math.Min(i, b.Length - 1)]);
+        }
+
+        string NoConnectionText()
+        {
+            return "Soniox: no connection for " + (_o.GiveUpMs / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " s.";
+        }
+
+        // Waits out one backoff. False when Stop was requested, or when GiveUpMs ran out first (then GaveUp is set).
+        bool WaitBackoff(int ms, Stopwatch lost)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (true)
+            {
+                if (_stopRequested) return false;
+                long giveLeft = _o.GiveUpMs - lost.ElapsedMilliseconds;
+                if (giveLeft <= 0) { GiveUp(NoConnectionText()); return false; }
+                long left = ms - sw.ElapsedMilliseconds;
+                if (left <= 0) return true;
+                _wake.WaitOne((int)Math.Min(Math.Min(left, giveLeft), 50L));
+            }
+        }
+
+        // After a watchdog close: waits until audio past `sent` exists. False when Stop was requested.
+        bool WaitForAudio(long sent)
+        {
+            while (!_stopRequested)
+            {
+                if (SafeAvailable() > sent) return true;
+                _wake.WaitOne(100);
+            }
+            return false;
+        }
+
+        // Ends a lost connection for good: its replies are ignored from now on, the socket is aborted and
+        // disposed, and the non-final text is dropped (the new connection hears that audio again). Pending
+        // final tokens keep their absolute samples, so a line that spans the drop is committed once.
+        void Retire(Conn c)
+        {
+            c.Retired = true;
+            try { c.Ws.Abort(); } catch (Exception) { }
+            try { if (c.Receiver != null) c.Receiver.Join(1000); } catch (Exception) { }
+            try { c.Ws.Dispose(); } catch (Exception) { }
+            lock (_lock)
+            {
+                if (_abandoned) return;
+                _nonFinals.Clear();
+                if (_finals.Count == 0) { _uttFirstAvail = -1; _uttFirstStart = -1; }
+                PublishPendingLocked();
+                long fu = Interlocked.Read(ref _firstUnfinal);
+                if (Interlocked.Read(ref _lastTokenEnd) > fu) Interlocked.Exchange(ref _lastTokenEnd, fu);
+                _store.SetPartial(PartialLocked());
+            }
         }
 
         // Opens a connection whose audio starts at sample `from`, sends the start message and starts its
-        // receiver. Returns null (State failed, LastError set) when it cannot.
-        Conn Connect(long from)
+        // receiver. Returns null (LastError set, AuthErrorCode set on a 401/402) when it cannot.
+        Conn Connect(long from, int timeoutMs)
         {
-            if (!_stopRequested) _state = "connecting";
+            if (_stopRequested) return null;
             System.Net.WebSockets.ClientWebSocket ws = new System.Net.WebSockets.ClientWebSocket();
             Conn c = new Conn();
             c.Ws = ws; c.Base = from;
+            try { _receiverEvent.Reset(); } catch (Exception) { }   // an earlier connection's end must not wake Stop's drain wait
             _conn = c;
+            Thread.MemoryBarrier();   // pairs with Stop: a Stop that missed this connection is seen here
+            if (_stopRequested) { c.Dead = true; try { ws.Dispose(); } catch (Exception) { } return null; }
+            if (_state != "reconnecting") _state = "connecting";
             try
             {
                 ws.Options.SetRequestHeader("Authorization", "Bearer " + _key);
-                Wait(ws.ConnectAsync(new Uri(_o.Endpoint), CancellationToken.None), _o.ConnectTimeoutMs, "connect");
-                SendText(c, StartMessage());
+                Wait(ws.ConnectAsync(new Uri(_o.Endpoint), CancellationToken.None), timeoutMs, "connect");
+                SendText(c, StartMessage(_o));
             }
             catch (Exception ex)
             {
@@ -3983,11 +4145,16 @@ namespace AudioEngine
                 if (code == 401 || code == 402) Interlocked.Exchange(ref _authCode, code);
                 Fail(code > 0 ? "Soniox refused the connection (HTTP " + code.ToString(CultureInfo.InvariantCulture) + "): " + Describe(ex)
                               : "Soniox connection failed: " + Describe(ex));
+                c.Retired = true;
                 try { ws.Abort(); } catch (Exception) { }
+                try { ws.Dispose(); } catch (Exception) { }
                 c.Dead = true;
                 _receiverEvent.Set();
                 return null;
             }
+            c.OpenedMs = _clock.ElapsedMilliseconds;
+            Interlocked.Exchange(ref _lastSendMs, c.OpenedMs);
+            c.Opened = true;
             Thread r = new Thread(delegate() { Receive(c); });
             r.IsBackground = true;
             r.Name = "CloudTranscriber receive";
@@ -3995,6 +4162,31 @@ namespace AudioEngine
             r.Start();
             if (!_stopRequested) _state = "streaming";
             return c;
+        }
+
+        // ---------------- watchdog thread ----------------
+
+        // Spec 5.3: the socket is never left open without audio. If no audio frame went out for WatchdogMs
+        // while a connection is open (and Stop was not called), the connection is aborted.
+        void Watch()
+        {
+            try
+            {
+                while (!_stopRequested && !_gaveUp && !_stopped)
+                {
+                    int wd = _o.WatchdogMs;
+                    Thread.Sleep(wd > 0 ? Math.Max(10, Math.Min(250, wd / 4)) : 250);
+                    if (wd <= 0 || _stopRequested) continue;
+                    Conn c = _conn;
+                    if (c == null || !c.Opened || c.Dead || c.Retired || c.WatchdogClosed) continue;
+                    long idle = _clock.ElapsedMilliseconds - Interlocked.Read(ref _lastSendMs);
+                    if (idle < wd) continue;
+                    c.WatchdogClosed = true;
+                    _lastError = "No audio was sent to Soniox for " + (wd / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " s; the connection was closed.";
+                    try { c.Ws.Abort(); } catch (Exception) { }
+                }
+            }
+            catch (Exception ex) { _lastError = Redact("Soniox watchdog: " + Describe(ex)); }
         }
 
         void SendLoop(Conn c)
@@ -4044,6 +4236,7 @@ namespace AudioEngine
             Wait(c.Ws.SendAsync(new ArraySegment<byte>(bytes, 0, got * 2), System.Net.WebSockets.WebSocketMessageType.Binary, true, CancellationToken.None), _o.ConnectTimeoutMs, "send");
             _sent += got;
             Interlocked.Add(ref _sentSamples, got);
+            Interlocked.Exchange(ref _lastSendMs, _clock.ElapsedMilliseconds);
             return true;
         }
 
@@ -4088,7 +4281,7 @@ namespace AudioEngine
                     } while (!r.EndOfMessage);
                     if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
                     {
-                        if (!c.Finished) Fail("Soniox closed the connection" + (string.IsNullOrEmpty(r.CloseStatusDescription) ? "." : ": " + r.CloseStatusDescription));
+                        if (!c.Finished && !c.Retired && !c.WatchdogClosed) Fail("Soniox closed the connection" + (string.IsNullOrEmpty(r.CloseStatusDescription) ? "." : ": " + r.CloseStatusDescription));
                         return;
                     }
                     if (r.MessageType != System.Net.WebSockets.WebSocketMessageType.Text) continue;
@@ -4096,7 +4289,7 @@ namespace AudioEngine
                     if (c.Finished) return;
                 }
             }
-            catch (Exception ex) { Fail("Soniox connection lost: " + Describe(ex)); }
+            catch (Exception ex) { if (!c.Retired && !c.WatchdogClosed) Fail("Soniox connection lost: " + Describe(ex)); }
             finally
             {
                 c.Dead = true;
@@ -4107,6 +4300,7 @@ namespace AudioEngine
         // One reply. Returns false when the connection is done with (an error reply).
         bool Handle(Conn c, string json)
         {
+            if (c.Retired) return false;
             Dictionary<string, object> d = null;
             try { d = JsonLite.Parse(json) as Dictionary<string, object>; }
             catch (FormatException) { d = null; }
@@ -4125,6 +4319,7 @@ namespace AudioEngine
                 List<object> toks = v as List<object>;
                 if (toks != null && toks.Count > 0) row = OnTokens(c, toks);
             }
+            c.GotReply = true;
             Interlocked.Exchange(ref _failures, 0);
             AppendMetricRow(row);
             if (Bool(d, "finished")) { c.Finished = true; _receiverEvent.Set(); }
@@ -4138,7 +4333,7 @@ namespace AudioEngine
             StringBuilder rows = null;
             lock (_lock)
             {
-                if (_abandoned) return null;
+                if (_abandoned || c.Retired) return null;
                 long avail = SafeAvailable();
                 List<Tok> nonFinals = new List<Tok>();
                 foreach (object o in toks)
@@ -4257,6 +4452,189 @@ namespace AudioEngine
             int n;
             if (s != null && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) return n;
             return 0;
+        }
+
+        // ---------------- key probe ----------------
+
+        // Tests a key with a short stream on a worker thread: connect with the key, the start message, 2 s of
+        // silence in 100 ms frames, the empty text frame, then wait for {"finished":true} or an error reply.
+        // Returns at once; the result appears in the returned CloudProbe (never throws, never shows the key).
+        public static CloudProbe BeginTest(string endpoint, string apiKey)
+        {
+            CloudProbe p = new CloudProbe();
+            if (string.IsNullOrEmpty(apiKey))
+            {
+                p.Ok = false; p.Code = 0; p.Message = ProbeNoKeyText; p.Done = true;
+                return p;
+            }
+            string ep = string.IsNullOrEmpty(endpoint) ? new CloudOptions().Endpoint : endpoint;
+            Thread t = new Thread(delegate() { RunProbe(p, ep, apiKey); });
+            t.IsBackground = true;
+            t.Name = "CloudProbe";
+            t.Start();
+            return p;
+        }
+
+        static void RunProbe(CloudProbe p, string endpoint, string key)
+        {
+            int code = -1;
+            string detail = "";
+            System.Net.WebSockets.ClientWebSocket ws = null;
+            try
+            {
+                ws = new System.Net.WebSockets.ClientWebSocket();
+                code = Probe(ws, endpoint, key, out detail);
+            }
+            catch (Exception ex) { code = -1; detail = Describe(ex); }
+            finally
+            {
+                if (ws != null)
+                {
+                    try
+                    {
+                        System.Net.WebSockets.WebSocketState st = ws.State;
+                        if (st == System.Net.WebSockets.WebSocketState.Open || st == System.Net.WebSockets.WebSocketState.CloseReceived)
+                            ws.CloseOutputAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).Wait(1000);
+                    }
+                    catch (Exception) { }
+                    try { ws.Abort(); } catch (Exception) { }
+                    try { ws.Dispose(); } catch (Exception) { }
+                }
+                string msg;
+                try { msg = ProbeText(code, detail, key); }
+                catch (Exception) { msg = ProbeNetworkText; }
+                p.Ok = code == 0;
+                p.Code = code;
+                p.Message = msg;
+                p.Done = true;
+            }
+        }
+
+        // 0 when the stream finished, the HTTP or Soniox error code, or -1 (not reachable, closed, no answer).
+        static int Probe(System.Net.WebSockets.ClientWebSocket ws, string endpoint, string key, out string detail)
+        {
+            detail = "";
+            CloudOptions o = new CloudOptions();
+            ws.Options.SetRequestHeader("Authorization", "Bearer " + key);
+            try { Wait(ws.ConnectAsync(new Uri(endpoint), CancellationToken.None), o.ConnectTimeoutMs, "connect"); }
+            catch (Exception ex)
+            {
+                detail = Describe(ex);
+                int status = HttpStatus(ex);
+                return status > 0 ? status : -1;
+            }
+            ProbeReader rd = new ProbeReader(ws);
+            int result;
+            if (!TrySend(ws, Encoding.UTF8.GetBytes(StartMessage(o)), System.Net.WebSockets.WebSocketMessageType.Text, o.ConnectTimeoutMs, ref detail))
+                return AfterSendFailure(rd, ref detail);
+            byte[] silence = new byte[3200];   // 100 ms of 16 kHz mono PCM16
+            for (int i = 0; i < ProbeFrames; i++)
+            {
+                if (!TrySend(ws, silence, System.Net.WebSockets.WebSocketMessageType.Binary, o.ConnectTimeoutMs, ref detail))
+                    return AfterSendFailure(rd, ref detail);
+                if (ProbeReplies(rd, 100, out result, ref detail)) return result;   // also paces the frames at 100 ms
+            }
+            if (!TrySend(ws, new byte[0], System.Net.WebSockets.WebSocketMessageType.Text, o.ConnectTimeoutMs, ref detail))
+                return AfterSendFailure(rd, ref detail);
+            if (ProbeReplies(rd, MaxDrainMs, out result, ref detail)) return result;
+            detail = "Soniox did not finish the test stream.";
+            return -1;
+        }
+
+        static bool TrySend(System.Net.WebSockets.ClientWebSocket ws, byte[] b, System.Net.WebSockets.WebSocketMessageType type, int ms, ref string detail)
+        {
+            try { Wait(ws.SendAsync(new ArraySegment<byte>(b), type, true, CancellationToken.None), ms, "send"); return true; }
+            catch (Exception ex) { detail = Describe(ex); return false; }
+        }
+
+        // A send failed: Soniox may have sent its reason (an error reply) before closing, so read it if it is there.
+        static int AfterSendFailure(ProbeReader rd, ref string detail)
+        {
+            try
+            {
+                int r;
+                if (ProbeReplies(rd, 1000, out r, ref detail)) return r;
+            }
+            catch (Exception) { }
+            return -1;
+        }
+
+        // Reads replies for up to waitMs. True (with result) on finished, an error reply or a close.
+        static bool ProbeReplies(ProbeReader rd, int waitMs, out int result, ref string detail)
+        {
+            result = -1;
+            Stopwatch sw = Stopwatch.StartNew();
+            while (true)
+            {
+                int left = (int)Math.Max(0L, waitMs - sw.ElapsedMilliseconds);
+                string json = rd.Next(left);
+                if (json == null)
+                {
+                    if (rd.Closed) { detail = "Soniox closed the connection."; result = -1; return true; }
+                    if (left <= 0 || sw.ElapsedMilliseconds >= waitMs) return false;
+                    continue;
+                }
+                Dictionary<string, object> d = null;
+                try { d = JsonLite.Parse(json) as Dictionary<string, object>; }
+                catch (FormatException) { d = null; }
+                if (d == null) continue;
+                object v;
+                if (d.TryGetValue("error_code", out v) && v != null)
+                {
+                    result = ToInt(v);
+                    if (result == 0) result = -1;
+                    detail = Str(d, "error_message");
+                    return true;
+                }
+                if (Bool(d, "finished")) { result = 0; return true; }
+            }
+        }
+
+        static string ProbeText(int code, string detail, string key)
+        {
+            switch (code)
+            {
+                case 0: return ProbeOkText;
+                case 401: return ProbeBadKeyText;
+                case 402: return ProbeNoBalanceText;
+                case 429: return ProbeRateLimitText;
+                case -1: return ProbeNetworkText;
+            }
+            return RedactKey("Soniox error " + code.ToString(CultureInfo.InvariantCulture) + ": " + (detail ?? ""), key);
+        }
+
+        // Keeps one ReceiveAsync outstanding so the probe can send and read on one thread.
+        sealed class ProbeReader
+        {
+            readonly System.Net.WebSockets.ClientWebSocket _ws;
+            readonly byte[] _buf = new byte[16384];
+            readonly MemoryStream _ms = new MemoryStream();
+            System.Threading.Tasks.Task<System.Net.WebSockets.WebSocketReceiveResult> _t;
+            public bool Closed;
+
+            public ProbeReader(System.Net.WebSockets.ClientWebSocket ws) { _ws = ws; }
+
+            // The next whole text message, or null when none arrived within waitMs (Closed set if the server closed).
+            public string Next(int waitMs)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                while (!Closed)
+                {
+                    if (_t == null) _t = _ws.ReceiveAsync(new ArraySegment<byte>(_buf), CancellationToken.None);
+                    int left = (int)Math.Max(0L, waitMs - sw.ElapsedMilliseconds);
+                    if (!_t.Wait(left)) return null;
+                    System.Net.WebSockets.WebSocketReceiveResult r = _t.Result;
+                    _t = null;
+                    if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) { Closed = true; return null; }
+                    _ms.Write(_buf, 0, r.Count);
+                    if (_ms.Length > 16L * 1024 * 1024) throw new InvalidDataException("Soniox sent a reply larger than 16 MB.");
+                    if (!r.EndOfMessage) continue;
+                    string s = r.MessageType == System.Net.WebSockets.WebSocketMessageType.Text ? Encoding.UTF8.GetString(_ms.GetBuffer(), 0, (int)_ms.Length) : null;
+                    _ms.SetLength(0);
+                    if (s != null) return s;
+                }
+                return null;
+            }
         }
 
         // ---------------- live-metrics.csv ----------------
