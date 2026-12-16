@@ -37,6 +37,24 @@ namespace CloudFakes
         public static short[] Ramp(double sec, int mod) { int n = (int)(sec * 16000); short[] b = new short[n]; for (int i = 0; i < n; i++) b[i] = (short)(i % mod); return b; }
     }
 
+    // A capture that stalls without ending: Available is whatever the test sets in Limit (capped at the array), Ended stays false.
+    public sealed class StallAudio : AudioEngine.ILiveAudio
+    {
+        readonly short[] _pcm; long _limit;
+        public StallAudio(short[] pcm, long limit) { _pcm = pcm; _limit = limit; }
+        public long Limit { get { return Interlocked.Read(ref _limit); } set { Interlocked.Exchange(ref _limit, value); } }
+        public long Available { get { long l = Limit; return l > _pcm.Length ? _pcm.Length : l; } }
+        public bool Ended { get { return false; } }
+        public int Read(long from, short[] dst, int count)
+        {
+            long av = Available;
+            if (from < 0 || count <= 0 || from >= av) return 0;
+            int n = (int)Math.Min(Math.Min((long)count, av - from), (long)dst.Length);
+            Array.Copy(_pcm, from, dst, 0, n);
+            return n;
+        }
+    }
+
     public sealed class FakeStep { public int Conn; public long AfterBytes; public string Json; public bool Sent; }
 
     public sealed class FakeSoniox : IDisposable
@@ -576,6 +594,32 @@ Check 'watchdog closes a silent socket' {
   if($f.ConnectionCount -ne 1){throw "connections $($f.ConnectionCount)"}
   if($x.Cloud.GaveUp -or $x.Cloud.State -ne 'reconnecting'){throw "gave up $($x.Cloud.GaveUp) state $($x.Cloud.State)"}
   if($x.Cloud.LastError -notlike 'No audio was sent to Soniox*'){throw "LastError [$($x.Cloud.LastError)]"}
+ }finally{Close-Cloud $x}
+}
+
+Check 'watchdog waits for a full frame after a stall' {
+ $f=New-Fake;$x=$null
+ try{
+  # The capture stalls (not ended) 700 samples past the 5th frame: a sub-frame tail the sender never sends.
+  $x=New-Cloud 'stall' $f ([CloudFakes.Pcm]::Tone(2.0,0.2)) 4.0
+  $x.Options.WatchdogMs=300
+  $stall=New-Object CloudFakes.StallAudio(([CloudFakes.Pcm]::Tone(2.0,0.2)),[long](5*1600+700))
+  $x.Audio=$stall
+  $x.Cloud=New-Object AudioEngine.CloudTranscriber($stall,$x.Store,$x.Options,$testKey)
+  $x.Cloud.Start()
+  Wait-For {$f.BytesReceived -ge 16000} 5000 'the 5 frames'
+  Wait-For {$f.Closed} 2000 'the watchdog close'
+  # Several watchdog periods with only the sub-frame tail: no new socket.
+  Start-Sleep -Milliseconds 1200
+  if($f.ConnectionCount -ne 1 -or $x.Cloud.ReconnectAttempts -ne 0){throw "during the stall: connections $($f.ConnectionCount) attempts $($x.Cloud.ReconnectAttempts)"}
+  if($f.BytesReceived -ne 16000){throw "bytes during the stall $($f.BytesReceived)"}
+  if($x.Cloud.GaveUp -or $x.Cloud.State -ne 'reconnecting'){throw "gave up $($x.Cloud.GaveUp) state $($x.Cloud.State)"}
+  # The capture resumes: one reconnect, which resends from FirstUnfinalSample and carries the new audio.
+  $stall.Limit=32000
+  Wait-For {$f.ConnectionCount -ge 2} 3000 'the reconnect after the stall'
+  Wait-For {$f.BytesReceived -ge 16000+64000} 5000 'the resumed audio'
+  if($x.Cloud.ReconnectAttempts -ne 1){throw "attempts $($x.Cloud.ReconnectAttempts)"}
+  if($x.Cloud.GaveUp){throw 'gave up after the stall'}
  }finally{Close-Cloud $x}
 }
 

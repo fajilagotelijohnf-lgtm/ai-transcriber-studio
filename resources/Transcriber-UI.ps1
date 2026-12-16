@@ -4088,12 +4088,18 @@ namespace AudioEngine
             }
         }
 
-        // After a watchdog close: waits until audio past `sent` exists. False when Stop was requested.
+        // After a watchdog close: waits until there is audio SendLoop would send past `sent` - a full frame,
+        // or a tail once the capture has ended. A stalled capture leaves a sub-frame remainder that SendLoop
+        // never sends; reconnecting for it would only reopen a socket the watchdog closes again.
+        // False when Stop was requested.
         bool WaitForAudio(long sent)
         {
             while (!_stopRequested)
             {
-                if (SafeAvailable() > sent) return true;
+                bool ended = false;
+                try { ended = _audio.Ended; } catch (Exception) { }   // read before Available: when ended, Available is final
+                long avail = SafeAvailable();
+                if (avail - sent >= _frameSamples || (ended && avail > sent)) return true;
                 _wake.WaitOne(100);
             }
             return false;
