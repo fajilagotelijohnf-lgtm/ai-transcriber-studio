@@ -112,6 +112,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
  'Get-CloudEndpoint','Get-CloudKeyPresent','Get-CloudKeyStatusText','Update-CloudKeyStatus','Get-CloudNoticeText','Set-EngineChoice','Sync-EngineRadios',
  'Invoke-CloudKeyTest','Step-CloudKeyTest','Remove-CloudKey','Test-CloudKeyCopyKey','Initialize-CloudKeyBox','Switch-CloudKeyShown',
+ 'Resolve-RecordEngine','Get-CloudCostText',
  'Update-LevelDots',
  'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
  'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText','Invoke-FeedCaretPick')
@@ -1332,7 +1333,8 @@ function Assert-PromptFits($cases){
     foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("k=$k outside the dialog: "+$c.Text+' '+$c.Bounds+' in '+$cs)}
     for($i=0;$i -lt $ctls.Count;$i++){for($j=$i+1;$j -lt $ctls.Count;$j++){Require (-not $ctls[$i].Bounds.IntersectsWith($ctls[$j].Bounds)) ("k=$k overlap: "+$ctls[$i].Text+' / '+$ctls[$j].Text)}}
     Require ($labels[0].PreferredSize.Height -le $labels[0].Height) ("k=$k label clipped: preferred $($labels[0].PreferredSize.Height) > $($labels[0].Height)")
-    if($k -eq 1.0){Require ($labels[0].PreferredSize.Height -gt $labels[0].Font.Height) 'label does not wrap at 520 px'}
+    # A short prompt (OneLine) fits on one line; the others must wrap, which proves the label is measured at 520 px.
+    if($k -eq 1.0 -and -not $case.OneLine){Require ($labels[0].PreferredSize.Height -gt $labels[0].Font.Height) 'label does not wrap at 520 px'}
     foreach($b in $buttons){$w=[Windows.Forms.TextRenderer]::MeasureText($b.Text,$b.Font).Width;Require ($w+16 -le $b.Width) ("k=$k button text '"+$b.Text+"' needs $w px in "+$b.Width)}
     Require ([Math]::Abs($cs.Width-[int](520*$k)) -le 2) "k=$k width $($cs.Width)"
     $right=($buttons|Measure-Object Right -Maximum).Maximum
@@ -3923,6 +3925,287 @@ Check 'transcript floats and menu are wired in the shell' {
 }
 $txtLiveFeed=$feedBoxSaved
 try{$feedForm.Dispose()}catch{}
+
+# ---- Live v2 Task 25: Cloud at Record (spec 5.3): the prompt, the engine start, the cost, the key and host guards ----
+$script:t25RecordText='Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.'
+$script:t25RecordButtons=@('Yes, Cloud','Local instead','Cancel')
+$script:t25NoKeyText='No Soniox key is saved. Enter it in Settings, Live engine.'
+# The Task 21 fake Soniox (CloudFakes.FakeSoniox), taken from Test-CloudEngine.ps1 and compiled against this run's engine DLL.
+$script:t25FakesError=$null
+try{
+ $cf=[regex]::Match([IO.File]::ReadAllText((Join-Path $root 'tests\Test-CloudEngine.ps1')),"\`$cloudFakes=@'\r?\n([\s\S]*?)\r?\n'@")
+ if(-not $cf.Success){throw 'the cloud fakes were not found in Test-CloudEngine.ps1'}
+ Add-Type -TypeDefinition $cf.Groups[1].Value -ReferencedAssemblies $engineDll
+}catch{$script:t25FakesError=$_.Exception.Message}
+function New-T25Fake{if($script:t25FakesError){throw "cloud fakes do not compile: $($script:t25FakesError)"};New-Object CloudFakes.FakeSoniox}
+# $Seconds of a 440 Hz tone in the capture ring, as if the recording had captured it.
+function Set-T25Ring([int]$Seconds){
+ $tail=Get-CoreField '_tail';$n=16000*$Seconds
+ for($i=0;$i -lt $n;$i++){$tail[$i]=[int16](9830*[Math]::Sin(2*[Math]::PI*440*$i/16000.0))}
+ Set-CoreField '_totalSamples' ([long]$n)
+}
+function Clear-T25Ring{$tail=Get-CoreField '_tail';[Array]::Clear($tail,0,$tail.Length);Set-CoreField '_totalSamples' ([long]0)}
+function Wait-T25([scriptblock]$Cond,[int]$Ms){$sw=[Diagnostics.Stopwatch]::StartNew();while(-not (& $Cond) -and $sw.ElapsedMilliseconds -lt $Ms){Start-Sleep -Milliseconds 20};[bool](& $Cond)}
+# True when $Bytes hold the key as ASCII/UTF-8 or as UTF-16.
+function Test-T25HasKey([byte[]]$Bytes,[string]$Key){
+ if($null -eq $Bytes -or $Bytes.Length -eq 0){return $false}
+ $l1=[Text.Encoding]::GetEncoding(28591);$raw=$l1.GetString($Bytes)
+ foreach($enc in @([Text.Encoding]::ASCII,[Text.Encoding]::Unicode)){if($raw.Contains($l1.GetString($enc.GetBytes($Key)))){return $true}}
+ return $false
+}
+
+Check 'Record asks every time while Cloud is selected' {
+ try{
+  Reset-CloudKeyFixture
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-record')
+  $script:liveEngineChoice='cloud'
+  $script:PromptAnswers=@{'cloud-record'=@('Local instead','Yes, Cloud','Cancel')}
+  $r=Resolve-RecordEngine;Require ($r -ceq 'local') "first answer gave [$r]"
+  Require ($script:liveEngineChoice -eq 'cloud') 'Local instead changed the choice'
+  $r=Resolve-RecordEngine;Require ($r -ceq 'cloud') "second answer gave [$r]"
+  Require ($script:liveEngineChoice -eq 'cloud') 'Yes, Cloud changed the choice'
+  $r=Resolve-RecordEngine;Require ($null -eq $r) "Cancel gave [$r]"
+  Require ($script:liveEngineChoice -eq 'cloud') 'Cancel changed the choice'
+  Require (@($script:PromptLog|Where-Object{$_ -eq 'cloud-record'}).Count -eq 3) ('prompt log: '+($script:PromptLog -join ','))
+  # A closed prompt records nothing either.
+  $script:PromptAnswers=@{'cloud-record'=@()}
+  $r=Resolve-RecordEngine;Require ($null -eq $r -and $script:liveEngineChoice -eq 'cloud') "closed prompt gave [$r]"
+  # Local: no question at all.
+  $script:liveEngineChoice='local';$n=$script:PromptLog.Count
+  $r=Resolve-RecordEngine;Require ($r -ceq 'local' -and $script:PromptLog.Count -eq $n) "local gave [$r], prompts $($script:PromptLog.Count - $n)"
+  $fn=$functions|Where-Object Name -eq 'Resolve-RecordEngine'|Select-Object -First 1
+  $want="Show-AppPrompt -Id 'cloud-record' -Text '"+$script:t25RecordText+"' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')"
+  Require ($fn.Extent.Text.Contains($want)) 'Resolve-RecordEngine does not ask the exact cloud-record prompt'
+ }finally{Reset-CloudKeyFixture}
+}
+
+Check 'Record is the only start path and goes through the prompt' {
+ $n=([regex]::Matches($source,'StartRecording\(')).Count
+ Require ($n -eq 2) "StartRecording( appears $n times"
+ $start=$source.IndexOf('$btnRecord.Add_Click(');$stop=$source.IndexOf('# ---------------- stop ----------------',$start)
+ Require ($start -gt 0 -and $stop -gt $start) 'record handler not found'
+ $sp=$source.Substring($start,$stop-$start)
+ Require ($sp.Contains('[AudioEngine.CoreAudio]::StartRecording(')) 'the StartRecording call is not in the Record handler'
+ $last=-1
+ foreach($o in @('$engine = Resolve-RecordEngine','Invoke-SmallSuggestion','Suspend-FinalPassJobs','[AudioEngine.CoreAudio]::StartRecording(','Start-LiveEngine -Engine $engine')){
+  $i=$sp.IndexOf($o);Require ($i -gt $last) "out of order or missing: $o";$last=$i
+ }
+ Require ($sp -match 'if \(\$null -eq \$engine\) \{ return \}') 'a declined prompt does not stop the start'
+ Require ($sp -match "if \(\`$engine -eq 'local'\) \{ Invoke-SmallSuggestion \}") 'the Small suggestion is not limited to the local engine'
+ $v=$sp.IndexOf('$script:ModelCatalog.Count -eq 0');Require ($v -gt 0 -and $v -lt $sp.IndexOf('Resolve-RecordEngine')) 'the prompt comes before the validations'
+}
+
+Check 'only one non-loopback host in the app' {
+ $hosts=@([regex]::Matches($source,'(?:https?|wss?)://([A-Za-z0-9.-]+)')|ForEach-Object{$_.Groups[1].Value}|Sort-Object -Unique)
+ Require ($hosts.Count -ge 1) 'no URL found at all'
+ foreach($h in $hosts){Require (@('127.0.0.1','stt-rt.soniox.com','soniox.com') -contains $h) "unexpected host [$h]"}
+ $one=[regex]::Matches($source,'stt-rt\.soniox\.com')
+ Require ($one.Count -eq 1) "stt-rt.soniox.com appears $($one.Count) times"
+ $ls=$source.LastIndexOf("`n",$one[0].Index)+1;$line=$source.Substring($ls,$source.IndexOf("`n",$one[0].Index)-$ls)
+ Require ($line -match 'public string Endpoint = "wss://stt-rt\.soniox\.com/') "the host is not the CloudOptions.Endpoint default [$line]"
+ foreach($u in [regex]::Matches($source,'(?:https?|wss?)://soniox\.com[^\s''"]*')){
+  $ls=$source.LastIndexOf("`n",$u.Index)+1;$line=$source.Substring($ls,$source.IndexOf("`n",$u.Index)-$ls)
+  Require ($line.Contains('Start-Process')) "a soniox.com URL outside Start-Process [$line]"
+ }
+ Require (-not ($source -match '(?:https?|wss?)://docs\.soniox\.com')) 'a docs.soniox.com URL carries a scheme'
+}
+
+Check 'the key never appears in any written file' {
+ $fake=New-T25Fake
+ $key='sk-test-'+[guid]::NewGuid().ToString('N')
+ $savedSettings=$script:Settings;$t=$null;$clip='';$dir=New-SessionDir
+ try{
+  Reset-CloudKeyFixture;Reset-Done
+  $script:Settings=@{LiveThreads=0;CloudNoticeAccepted=$true;SaveFolder=(Join-Path $fixture 'save-default');LastSaveFolder=''}
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,$key)
+  $msg=[CloudFakes.FakeSoniox]::Message(@([CloudFakes.FakeSoniox]::Token('kumusta',100,600,$true,'tl'),[CloudFakes.FakeSoniox]::Token(' po',600,900,$true,'tl'),[CloudFakes.FakeSoniox]::Token('<end>',0,0,$true,'')))
+  $fake.Add(0,32000,$msg)
+  $fake.Start();$script:CloudEndpointOverride=$fake.Url
+  Set-T25Ring 3
+  $r=Start-LiveEngine -Engine 'cloud' -Model $model -Language 'taglish' -Vocabulary '' -SessionDir $dir
+  Require ($r -eq $true) "start returned [$r]"
+  Require ($script:liveEngine -eq 'cloud' -and $script:liveEngineState -eq 'ready') "engine [$($script:liveEngine)/$($script:liveEngineState)]"
+  $t=$script:liveTranscriber
+  Require ($t -is [AudioEngine.CloudTranscriber]) 'the transcriber is not the cloud engine'
+  Require ($script:liveStore.Info.Engine -ceq 'cloud' -and $script:liveStore.Info.Model -ceq 'stt-rt-v6') "store [$($script:liveStore.Info.Engine)/$($script:liveStore.Info.Model)]"
+  Require (Wait-T25 {$fake.BytesReceived -ge 96000} 10000) "the fake got $($fake.BytesReceived) bytes"
+  Require (Wait-T25 {$script:liveStore.Lines().Length -ge 1} 5000) 'no line from the fake'
+  Require ($fake.AuthHeader -ceq ('Bearer '+$key)) 'the key did not go in the Authorization header'
+  $script:recordingSessionActive=$true
+  Update-LiveFeed -Force
+  $script:recordingSessionActive=$false
+  $drained=Stop-LiveEngine -DrainMs 3000
+  Require ($drained -eq $true) "drained [$drained] [$($t.LastError)]"
+  Require ($script:cloudStreamedSeconds -ge 2.9) "cloud seconds $($script:cloudStreamedSeconds)"
+  Use-ClipboardGuard {
+   # Another program may hold the clipboard for a moment: try a few times.
+   $script:t25Clip=''
+   for($i=0;$i -lt 5 -and -not $script:t25Clip;$i++){
+    $script:t25CopyMsg=Copy-ForAi -Minutes 0
+    try{$script:t25Clip=[Windows.Forms.Clipboard]::GetText()}catch{$script:t25Clip=''}
+    if(-not $script:t25Clip){Start-Sleep -Milliseconds 200}
+   }
+  }
+  $clip=[string]$script:t25Clip
+  Require ($clip.Contains('kumusta po')) "Copy for AI did not copy the transcript [$clip] [$($script:t25CopyMsg)] lines $($script:liveStore.Lines().Length)"
+  # The written files: the session folder, settings.json, pending-save.json, the pointer and the app log.
+  Export-AppSettings
+  $s=New-DoneSession -SessionDir $dir -MasterWav '' -StartLocal $script:liveStore.Info.StartLocal -Duration '00:00:03' -Store $script:liveStore -CloudSeconds $script:cloudStreamedSeconds
+  $e=New-DoneEntry -Session $s -Job $null;$e.State='waiting';Write-PendingSaves
+  $files=@(Get-ChildItem -LiteralPath $dir -Recurse -File|ForEach-Object FullName)
+  Require (@($files|Where-Object{$_ -like '*transcript.md'}).Count -eq 1 -and @($files|Where-Object{$_ -like '*status.json'}).Count -eq 1 -and @($files|Where-Object{$_ -like '*live-metrics.csv'}).Count -eq 1) ('session files: '+($files -join ', '))
+  $files+=@($SettingsPath,$script:pendingPath,$script:LivePointerPath,$script:AppLogPath)
+  foreach($p in @($SettingsPath,$script:pendingPath,$script:LivePointerPath)){Require ([IO.File]::Exists($p)) "not written: $p"}
+  foreach($p in $files){
+   if(-not [IO.File]::Exists($p)){continue}
+   $fs=New-Object IO.FileStream($p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete')
+   try{$ms=New-Object IO.MemoryStream;$fs.CopyTo($ms);$bytes=$ms.ToArray()}finally{$fs.Dispose()}
+   Require (-not (Test-T25HasKey $bytes $key)) "the key is in $p"
+  }
+  # What is shown or handed on: the feed, the banner, command lines, the clipboard and the engine's error.
+  $texts=@{feed=$txtLiveFeed.Text;banner=$lblBanner.Text;commands=($script:startCalls -join ' ');clipboard=$clip;error=[string]$t.LastError;status=$lblStreamInfo.Text;pill=$pillLag.Caption}
+  foreach($k in $texts.Keys){Require (-not ([string]$texts[$k]).Contains($key)) "the key is in the $k"}
+ }finally{
+  $script:liveEngine='';try{if($t){$t.Dispose()}}catch{}
+  $fake.Dispose();$script:CloudEndpointOverride=$null;Clear-T25Ring
+  $script:Settings=$savedSettings;$script:recordingSessionActive=$false;Reset-Done;Reset-CloudKeyFixture
+ }
+}
+
+Check 'cost estimate in pill and Tapos na panel' {
+ Require ((Get-CloudCostText 900) -ceq 'Cloud: ~$0.03 (estimate)') "900 s [$(Get-CloudCostText 900)]"
+ Require ((Get-CloudCostText 600) -ceq 'Cloud: ~$0.02 (estimate)') "600 s [$(Get-CloudCostText 600)]"
+ Require ((Get-CloudCostText 36000) -ceq 'Cloud: ~$1.20 (estimate)') "10 h [$(Get-CloudCostText 36000)]"
+ $saved=[Threading.Thread]::CurrentThread.CurrentCulture
+ try{
+  [Threading.Thread]::CurrentThread.CurrentCulture=[Globalization.CultureInfo]'de-DE'
+  Require ((Get-CloudCostText 900) -ceq 'Cloud: ~$0.03 (estimate)') "de-DE [$(Get-CloudCostText 900)]"
+ }finally{[Threading.Thread]::CurrentThread.CurrentCulture=$saved}
+ try{
+  $c=Start-CloudStandIn;$c.GaveUp=$false;$c.StreamedSeconds=900.0
+  $c|Add-Member NoteProperty LagSeconds 0.9
+  $script:recordingSessionActive=$true;$script:lagClock=$null
+  Update-LiveFeed -Force
+  Require ($pillLag.Caption.EndsWith(' '+$dot+' ~$0.03')) "pill [$($pillLag.Caption)]"
+  Require ($pillLag.Caption -ceq ('Cloud '+$dot+' 0.9 s '+$dot+' ~$0.03')) "pill [$($pillLag.Caption)]"
+  # Seconds streamed before a reconnect or by an engine that is gone count too.
+  $script:cloudStreamedSeconds=900.0
+  Update-LiveFeed -Force
+  Require ($pillLag.Caption.EndsWith(' '+$dot+' ~$0.06')) "pill with earlier seconds [$($pillLag.Caption)]"
+  # The local engine shows no cost.
+  $script:liveEngine='server';$script:liveTranscriber=$null;$script:liveEngineState='ready'
+  Update-LiveFeed -Force
+  Require ($pillLag.Caption -ceq ('Live '+$dot+' 0.0 s')) "local pill [$($pillLag.Caption)]"
+ }finally{$script:recordingSessionActive=$false;Hide-Banner}
+}
+
+Check 'cloud never turns itself on' {
+ $savedModel=$script:liveModel;$savedCatalog=$script:ModelCatalog
+ try{
+  Reset-CloudKeyFixture;Hide-Banner
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-never')
+  $script:liveEngineChoice='local'
+  $script:liveModel=$model;$script:ModelCatalog=@($model);$script:liveEngine='server';$script:liveTranscriber=$null
+  $script:lagWarning=$null
+  Step-LagWarning -Lag 20 -NowMs 0;Step-LagWarning -Lag 20 -NowMs 21000
+  Require ($script:bannerMode -eq 'lag') "setup: the lag warning did not show [$($script:bannerMode)]"
+  Require ($script:liveEngineChoice -eq 'local') 'the lag warning turned Cloud on'
+  Hide-Banner;$script:lagWarning=$null
+  # The fallback changes only this recording's engine, never the choice.
+  $script:liveEngineChoice='cloud'
+  $c=Start-CloudStandIn
+  Step-LiveEngine
+  Require ($script:liveEngine -eq 'server' -and $c.Stops -eq 1) "setup: no fallback [$($script:liveEngine)]"
+  Require ($script:liveEngineChoice -eq 'cloud') "the fallback changed the choice to [$($script:liveEngineChoice)]"
+  # A restart runs STATE again: Local.
+  $a=$source.IndexOf('#  STATE');$b=$source.IndexOf('#  SMALL HELPERS',$a)
+  $lines=@([regex]::Matches($source.Substring($a,$b-$a),'(?m)^\$script:liveEngineChoice\s*=.*$')|ForEach-Object{$_.Value.TrimEnd("`r")})
+  Require ($lines.Count -eq 1) "STATE choice assignments: $($lines.Count)"
+  . ([scriptblock]::Create($lines[0]))
+  Require ($script:liveEngineChoice -eq 'local') "after a restart the choice is [$($script:liveEngineChoice)]"
+ }finally{Hide-Banner;$script:lagWarning=$null;$script:liveModel=$savedModel;$script:ModelCatalog=$savedCatalog;$script:livePendingNotes=@();Reset-CloudKeyFixture}
+}
+
+Check 'cost survives a fallback and reaches the Tapos na panel' {
+ try{
+  Reset-Done
+  $c=Start-CloudStandIn;$c.StreamedSeconds=600.0
+  Step-LiveEngine
+  Require ($script:liveEngine -eq 'server' -and $null -eq $script:liveTranscriber) "setup: no fallback [$($script:liveEngine)]"
+  $null=Stop-LiveEngine -DrainMs 0
+  Require ($script:cloudStreamedSeconds -eq 600) "cloud seconds after Stop $($script:cloudStreamedSeconds)"
+  # The stop part hands that total to the final pass job and to the session record.
+  $stop=$source.IndexOf('# ---------------- stop ----------------');$end=$source.IndexOf('$btnStart.Add_Click(',$stop)
+  $sp=$source.Substring($stop,$end-$stop)
+  $jobCall=$sp.Substring($sp.IndexOf('New-FinalPassJob '));$jobCall=$jobCall.Substring(0,$jobCall.IndexOf('Add-FinalPassJob'))
+  Require ($jobCall.Contains('-CloudSeconds $script:cloudStreamedSeconds')) "the stop part's New-FinalPassJob has no CloudSeconds [$jobCall]"
+  $doneCall=$sp.Substring($sp.IndexOf('New-DoneSession '));$doneCall=$doneCall.Substring(0,$doneCall.IndexOf('} catch'))
+  Require ($doneCall.Contains('-CloudSeconds $script:cloudStreamedSeconds')) "the stop part's New-DoneSession has no CloudSeconds [$doneCall]"
+  Require ($sp.IndexOf('Stop-LiveEngine -DrainMs 10000') -lt $sp.IndexOf('New-DoneSession ')) 'the session record is made before the cost step'
+  $job=New-FinalPassJob -Store $null -MasterWav '' -SessionDir $script:liveSessionDir -Model $model -Language 'tl' -LiveLabel '' -Vocabulary '' -Duration '00:10:00' -StartLocal ([datetime]'2026-12-11 14:21:00') -Note '' -CloudSeconds $script:cloudStreamedSeconds
+  Require ($job.CloudSeconds -eq 600) "job CloudSeconds $($job.CloudSeconds)"
+  $s=New-DoneSession -SessionDir $script:liveSessionDir -MasterWav '' -StartLocal ([datetime]'2026-12-11 14:21:00') -Duration '00:10:00' -Store $null -CloudSeconds $script:cloudStreamedSeconds
+  $e=New-DoneEntry -Session $s -Job $job
+  $lblDoneCost.Text='';$lblDoneCost.Visible=$false
+  Show-DoneEntry -Entry $e
+  Require ($lblDoneCost.Text -ceq 'Cloud: ~$0.02 (estimate)') "cost label [$($lblDoneCost.Text)]"
+  Require ($lblDoneCost.Visible) 'the cost label is hidden'
+  # A session that never used Cloud shows no cost.
+  $s2=New-DoneSession -SessionDir $script:liveSessionDir -MasterWav '' -StartLocal ([datetime]'2026-12-11 14:21:00') -Duration '00:10:00' -Store $null
+  Show-DoneEntry -Entry (New-DoneEntry -Session $s2 -Job $job)
+  Require (-not $lblDoneCost.Visible) 'a local session shows a cost'
+ }finally{Hide-Banner;Reset-Done}
+}
+
+Check 'closing the app during a cloud recording closes the socket' {
+ $fake=New-T25Fake
+ try{
+  Reset-CloudKeyFixture
+  [CloudKey.KeyStore]::Save($script:CloudKeyPath,'sk-test-close')
+  $fake.Start();$script:CloudEndpointOverride=$fake.Url
+  Set-CoreField '_recRunning' $true   # still recording: the engine keeps its socket open
+  Set-T25Ring 1
+  $r=Start-LiveEngine -Engine 'cloud' -Model $model -Language 'taglish' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($r -eq $true -and $script:liveEngine -eq 'cloud') "start [$r] engine [$($script:liveEngine)]"
+  Require (Wait-T25 {$fake.BytesReceived -ge 32000} 10000) "the fake got $($fake.BytesReceived) bytes"
+  Require (-not $fake.Closed) 'setup: the socket closed before Stop'
+  $null=Stop-LiveEngine -DrainMs 0   # what FormClosing runs
+  Require (Wait-T25 {$fake.Closed} 1000) 'the fake did not see the socket close within 1 s'
+  Start-Sleep -Milliseconds 1000
+  Require ($fake.ConnectionCount -eq 1) "connections $($fake.ConnectionCount)"
+  Require ($null -eq $script:liveTranscriber) 'the transcriber is still set'
+  $closing=$source.Substring($source.IndexOf('$form.Add_FormClosing('))
+  Require ($closing.Contains('Stop-LiveEngine -DrainMs 0')) 'FormClosing does not stop the live engine with no drain'
+ }finally{Set-CoreField '_recRunning' $false;$fake.Dispose();$script:CloudEndpointOverride=$null;Clear-T25Ring;Reset-CloudKeyFixture}
+}
+
+Check 'cloud prompts fit at every scale' {
+ Assert-PromptFits @(
+  @{Text=$script:t25RecordText;Buttons=$script:t25RecordButtons},
+  @{Text=$script:t25NoKeyText;Buttons=@('OK');OneLine=$true}
+ )
+}
+
+Check 'no key gives a plain prompt, not a MessageBox' {
+ try{
+  Reset-CloudKeyFixture
+  $script:liveEngineChoice='cloud'
+  $script:PromptAnswers=@{'cloud-record'='Yes, Cloud';'cloud-nokey'='OK'}
+  $r=Resolve-RecordEngine
+  Require ($null -eq $r) "no key gave [$r]"
+  Require ($script:PromptLog -contains 'cloud-nokey') ('prompt log: '+($script:PromptLog -join ','))
+  Require ($script:liveEngineChoice -eq 'cloud') 'the choice changed'
+  # A key file that no longer decrypts counts as no key.
+  [void][IO.Directory]::CreateDirectory((Split-Path $script:CloudKeyPath));[IO.File]::WriteAllBytes($script:CloudKeyPath,[byte[]](1,2,3,4))
+  $script:PromptLog=New-Object Collections.ArrayList
+  $r=Resolve-RecordEngine
+  Require ($null -eq $r -and $script:PromptLog -contains 'cloud-nokey') "a damaged key gave [$r] log $($script:PromptLog -join ',')"
+  $fn=$functions|Where-Object Name -eq 'Resolve-RecordEngine'|Select-Object -First 1
+  Require ($fn.Extent.Text.Contains("Show-AppPrompt -Id 'cloud-nokey' -Text '"+$script:t25NoKeyText+"' -Buttons @('OK')")) 'Resolve-RecordEngine does not ask the exact cloud-nokey prompt'
+  $n=([regex]::Matches($source,'MessageBox\]::Show\(')).Count
+  Require ($n -eq 8) "MessageBox]::Show( appears $n times"
+ }finally{Reset-CloudKeyFixture}
+}
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}
  try{if($doneForm){$doneForm.Dispose()}}catch{}

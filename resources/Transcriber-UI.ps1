@@ -8948,8 +8948,15 @@ function Get-LagBannerText {
 function Update-LagPill {
     param([double]$Lag)
     if ($null -eq $pillLag) { return }
-    $engine = if ($script:liveEngine -eq 'cloud') { 'cloud' } else { 'local' }
-    $caption = Get-LagPillText -Engine $engine -Lag $Lag
+    if ($script:liveEngine -eq 'cloud') {
+        # Spec 5.3: while Cloud records, the pill (its "Cloud" label) also shows the running cost estimate.
+        $streamed = 0.0
+        $t = $script:liveTranscriber
+        if ($null -ne $t) { try { $streamed = [double]$t.StreamedSeconds } catch { $streamed = 0.0 } }
+        $caption = Get-LagPillText -Engine 'cloud' -Lag $Lag -CostUsd (([double]$script:cloudStreamedSeconds + $streamed) * 0.12 / 3600)
+    } else {
+        $caption = Get-LagPillText -Engine 'local' -Lag $Lag
+    }
     $tone = [AudioEngine.LagWarning]::Tone($Lag)
     if ($pillLag.Caption -ne $caption -or $pillLag.Tone -ne $tone) { Set-Pill $pillLag $caption $tone }
 }
@@ -9290,8 +9297,11 @@ function Switch-CloudToLocal {
 # Creates the session folder and LiveStore, launches whisper-server and returns
 # $true when the server engine is in use (loading or ready), $false for the
 # fallback. Start-up keeps running on $liveEngineTimer; capture never waits.
+# -Engine cloud (Resolve-RecordEngine said so) streams to Soniox instead and is ready at once;
+# $Model stays the local model the Cloud -> Local fallback (Switch-CloudToLocal) loads.
 function Start-LiveEngine {
-    param($Model, [string]$Language, [string]$Vocabulary, [string]$SessionDir)
+    param($Model, [string]$Language, [string]$Vocabulary, [string]$SessionDir,
+          [ValidateSet('local', 'cloud')][string]$Engine = 'local')
     # Every recording starts at sample 0 with no Cloud cost carried over from the last one.
     $script:liveResumeSample = [long]0; $script:cloudStreamedSeconds = 0.0
     $script:liveEngine = ''; $script:liveEngineState = ''
@@ -9303,6 +9313,17 @@ function Start-LiveEngine {
     $script:liveLanguageMode = Get-LiveLanguageMode -Model $Model -Language $Language
     $script:liveVocabulary = (([string]$Vocabulary) -replace '[\r\n]+', ' ').Trim()
     $script:liveStore = $null
+    # The key is held only until the cloud engine is built. A key that no longer loads (deleted or
+    # damaged since the Record prompt) means this recording runs locally.
+    $key = $null
+    if ($Engine -eq 'cloud') {
+        try { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) } catch { $key = $null }
+        if ([string]::IsNullOrEmpty($key)) {
+            $key = $null; $Engine = 'local'
+            Add-Line $txtLiveFeed '[warning] Cloud: no Soniox key could be loaded; this recording uses the local engine.'
+        }
+    }
+    $cloud = ($Engine -eq 'cloud')
     # Decide the engine before LiveStore writes it into the transcript.md header.
     $exe = Join-Path $WhisperDir 'whisper-server.exe'
     $vad = Join-Path $WhisperDir $script:LiveVadFile
@@ -9311,9 +9332,9 @@ function Start-LiveEngine {
         $info = New-Object AudioEngine.LiveSessionInfo
         $startUtc = [AudioEngine.CoreAudio]::RecordingStartUtc
         $info.StartLocal = if ($startUtc.Ticks -gt 0) { $startUtc.ToLocalTime() } else { [DateTime]::Now }
-        $info.Model = Get-LiveModelName $Model
+        $info.Model = if ($cloud) { (New-Object AudioEngine.CloudOptions).Model } else { Get-LiveModelName $Model }
         $info.LanguageLabel = Get-LiveLanguageLabel $script:liveLanguageMode
-        $info.Engine = if ($serverOk) { 'server' } else { 'fallback' }
+        $info.Engine = if ($cloud) { 'cloud' } elseif ($serverOk) { 'server' } else { 'fallback' }
         $info.MasterWav = [string]$script:masterWav
         $info.FinalTranscript = ''
         $script:liveStore = New-Object AudioEngine.LiveStore($SessionDir, $info, [string]$script:LivePointerPath)
@@ -9321,7 +9342,34 @@ function Start-LiveEngine {
         $script:liveStore = $null
         Add-Line $txtLiveFeed ('[warning] Live transcript files could not be created in ' + $SessionDir + ': ' + $_.Exception.Message)
     }
-    if ($null -eq $script:liveStore) { Switch-LiveFallback ''; return $false }
+    if ($null -eq $script:liveStore) { $key = $null; Switch-LiveFallback ''; return $false }
+    if ($cloud) {
+        $t = $null
+        try {
+            $o = New-Object AudioEngine.CloudOptions
+            $o.Endpoint = Get-CloudEndpoint
+            $o.StartLocal = $script:liveStore.Info.StartLocal
+            $o.StartSample = [long]$script:liveResumeSample
+            $o.MetricsCsvPath = Join-Path $SessionDir 'live-metrics.csv'
+            $audio = New-Object AudioEngine.CoreAudioLiveAudio
+            $t = New-Object AudioEngine.CloudTranscriber($audio, $script:liveStore, $o, [string]$key)
+            $key = $null
+            $t.Start()
+        } catch {
+            # Only a plain message: an exception text here never reaches the user (it could name the key).
+            $key = $null
+            if ($null -ne $t) { try { $t.Dispose() } catch { } }
+            $script:liveEngine = 'cloud'
+            Switch-CloudToLocal 'the cloud engine could not start'
+            return ($script:liveEngine -eq 'server')
+        }
+        $key = $null
+        $script:liveTranscriber = $t
+        $script:liveEngine = 'cloud'
+        $script:liveEngineState = 'ready'
+        if ($null -ne $liveEngineTimer) { $liveEngineTimer.Start() }
+        return $true
+    }
     if (-not $serverOk) {
         Switch-LiveFallback 'whisper-server.exe or the VAD model is not installed; repair the app to get the fast engine.'
         return $false
@@ -9444,6 +9492,11 @@ function Stop-LiveEngine {
         try { $drained = [bool](Invoke-LiveDrain -Transcriber $t -DrainMs $wait) } catch { $drained = $false }
     } elseif ($script:liveEngine -eq 'server') {
         $drained = $false   # stopped before the model finished loading
+    }
+    # Cloud cost: read after Stop returned (so the drained tail counts) and before Dispose. Seconds an
+    # engine streamed before a fallback (Switch-CloudToLocal) are already in the total.
+    if ($null -ne $t -and $script:liveEngine -eq 'cloud') {
+        try { $script:cloudStreamedSeconds = [double]$script:cloudStreamedSeconds + [double]$t.StreamedSeconds } catch { }
     }
     if ($null -ne $script:liveGate) { $script:liveGate.Close() }
     Remove-LiveServer
@@ -11586,6 +11639,30 @@ function Get-CloudNoticeText {
     ) -join "`r`n")
 }
 
+# Spec 5.3 "asks at every Record while selected": the engine for the recording Record is starting.
+# 'local', 'cloud', or $null (do not record). Local never asks. While Cloud is selected every Record
+# asks; 'Local instead' records locally and leaves the choice on Cloud. Cloud also needs a key that
+# still loads; the key itself is not kept here (Start-LiveEngine loads it again).
+function Resolve-RecordEngine {
+    if ($script:liveEngineChoice -ne 'cloud') { return 'local' }
+    $answer = Show-AppPrompt -Id 'cloud-record' -Text 'Use Cloud for this recording? It is paid (about $0.12 per hour) and the meeting audio leaves this PC.' -Buttons @('Yes, Cloud', 'Local instead', 'Cancel')
+    if ($answer -eq 'Local instead') { return 'local' }
+    if ($answer -ne 'Yes, Cloud') { return $null }
+    $key = $null
+    try { $key = [CloudKey.KeyStore]::Load($script:CloudKeyPath) } catch { $key = $null }
+    $ok = -not [string]::IsNullOrEmpty($key)
+    $key = $null
+    if ($ok) { return 'cloud' }
+    [void](Show-AppPrompt -Id 'cloud-nokey' -Text 'No Soniox key is saved. Enter it in Settings, Live engine.' -Buttons @('OK'))
+    return $null
+}
+
+# Spec 5.3 cost display: the streamed seconds x $0.12 / 3600, labelled an estimate.
+function Get-CloudCostText {
+    param([double]$Seconds)
+    return 'Cloud: ~$' + ($Seconds * 0.12 / 3600).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture) + ' (estimate)'
+}
+
 # The radios show $script:liveEngineChoice; their CheckedChanged handlers skip while this runs.
 function Sync-EngineRadios {
     $script:engineRadioSyncing = $true
@@ -12615,7 +12692,9 @@ function Update-DonePanel {
     if ($null -eq $e) { return }
     $lblDoneTitle.Text = Get-DoneTitleText $e
     $lblDoneProgress.Text = Get-DoneProgressText $e
-    $lblDoneCost.Visible = ([double]$e.Session.CloudSeconds -gt 0)
+    $cloudSeconds = [double]$e.Session.CloudSeconds
+    $lblDoneCost.Text = if ($cloudSeconds -gt 0) { Get-CloudCostText $cloudSeconds } else { '' }
+    $lblDoneCost.Visible = ($cloudSeconds -gt 0)
     $prefix = if ($e.State -eq 'saved') { 'Nailipat: ' } else { 'Ililipat: ' }
     $lblDoneFiles.Text = $prefix + ((Get-DoneFileList $e) -join (' ' + [char]0xB7 + ' '))
     $locked = (@('moving', 'saved') -contains [string]$e.State) -or (Test-DoneJournalKept $e)
@@ -13445,9 +13524,11 @@ $btnRecord.Add_Click({
             [void][System.Windows.Forms.MessageBox]::Show("No Whisper models (ggml-*.bin) found in:`n$WhisperDir",
                 'No models', 'OK', 'Error'); return
         }
-        # Live v2 5.1.1: asked once when the realtime model is bigger than Small.
-        # Only for the local engine (the only engine until the cloud branch exists).
-        Invoke-SmallSuggestion
+        # Spec 5.3: while Cloud is selected, every Record asks first (Cancel or a missing key: no recording).
+        $engine = Resolve-RecordEngine
+        if ($null -eq $engine) { return }
+        # Live v2 5.1.1: asked once when the realtime model is bigger than Small; local engine only.
+        if ($engine -eq 'local') { Invoke-SmallSuggestion }
 
         [AudioEngine.CoreAudio]::StopMonitor()
         $script:monitorDev = $null
@@ -13517,7 +13598,7 @@ $btnRecord.Add_Click({
         # transcribed once the server is ready.
         $serverEngine = $false
         try {
-            $serverEngine = Start-LiveEngine -Model (Get-SelectedModel $cmbLiveModel) -Language (Get-LangCode $cmbLang) `
+            $serverEngine = Start-LiveEngine -Engine $engine -Model (Get-SelectedModel $cmbLiveModel) -Language (Get-LangCode $cmbLang) `
                                              -Vocabulary $txtLiveKeywords.Text -SessionDir (Join-Path $dest "Recording_${stamp}_live")
         } catch {
             try { Switch-LiveFallback ('Live engine error: ' + $_.Exception.Message) } catch { }
@@ -13609,7 +13690,8 @@ $btnRecord.Add_Click({
     $doneSession = $null
     try {
         $doneSession = New-DoneSession -SessionDir $script:liveSessionDir -MasterWav $script:masterWav -StartLocal $startLocal `
-                                       -Duration $lblDuration.Text -Store $script:liveStore -LatestSnapshot $script:liveLatestSnapshot
+                                       -Duration $lblDuration.Text -Store $script:liveStore -LatestSnapshot $script:liveLatestSnapshot `
+                                       -CloudSeconds $script:cloudStreamedSeconds
     } catch { }
     $doneJob = $null
 
@@ -13622,7 +13704,8 @@ $btnRecord.Add_Click({
         $finalModel = Get-SelectedModel $cmbFinalModel
         $job = New-FinalPassJob -Store $script:liveStore -MasterWav $script:masterWav -SessionDir $script:liveSessionDir -Model $finalModel `
                                 -Language (Get-FinalPassLanguage -Model $finalModel -Locked $finalLocked -Selected (Get-LangCode $cmbLang)) `
-                                -LiveLabel $liveLabel -Vocabulary $txtLiveKeywords.Text -Duration $lblDuration.Text -StartLocal $startLocal -Note $note
+                                -LiveLabel $liveLabel -Vocabulary $txtLiveKeywords.Text -Duration $lblDuration.Text -StartLocal $startLocal -Note $note `
+                                -CloudSeconds $script:cloudStreamedSeconds
         Add-FinalPassJob $job
         $doneJob = $job
         try { Update-LiveFeed -Force } catch { }
