@@ -41,8 +41,8 @@ namespace AITranscriberInstaller {
    return c;
   }
   public void Validate() {
-   if(Models == null || Models.Length != 9 || Models.Select(m=>m.Id).Distinct().Count()!=9 ||
-      Models.Select(m=>m.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=9 ||
+   if(Models == null || Models.Length != 10 || Models.Select(m=>m.Id).Distinct().Count()!=10 ||
+      Models.Select(m=>m.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=10 ||
       !Models.Any(m=>m.Id==DefaultModelId) || DefaultModelId!="small") throw new InvalidDataException("Invalid model catalog.");
    foreach(var a in Models.Cast<Artifact>().Concat(new[]{Whisper,Ffmpeg,VcRuntime,Vad})) {
     Uri uri;

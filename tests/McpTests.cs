@@ -59,7 +59,7 @@ public partial class InstallerTests {
   string missing=Path.Combine(Fixture(),"no-such","current-session.json");
   var init=McpJson(McpServer.Handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}",missing));
   var ir=(Dictionary<string,object>)init["result"];var si=(Dictionary<string,object>)ir["serverInfo"];
-  Check((string)ir["protocolVersion"]=="2025-06-18"&&((Dictionary<string,object>)ir["capabilities"]).ContainsKey("tools")&&(string)si["name"]=="ai-transcriber"&&(string)si["version"]=="1.3.0","mcp initialize negotiates version");
+  Check((string)ir["protocolVersion"]=="2025-06-18"&&((Dictionary<string,object>)ir["capabilities"]).ContainsKey("tools")&&(string)si["name"]=="ai-transcriber"&&(string)si["version"]=="1.4.0","mcp initialize negotiates version");
   foreach(string v in new[]{"2024-11-05","2025-03-26","2025-11-25","2026-07-28"}) Check((string)((Dictionary<string,object>)McpJson(McpServer.Handle("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\""+v+"\"}}",missing))["result"])["protocolVersion"]==v,"mcp initialize accepts "+v);
   Check((string)((Dictionary<string,object>)McpJson(McpServer.Handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",missing))["result"])["protocolVersion"]=="2026-07-28","mcp initialize falls back to 2026-07-28");
   var list=McpJson(McpServer.Handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",missing));

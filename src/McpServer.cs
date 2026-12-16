@@ -9,7 +9,7 @@ namespace AITranscriberInstaller {
  // that reads the current live session; get_audio_clip saves a WAV into its folder. Stateless: every request works without initialize. Never shows UI;
  // stdout carries JSON-RPC only, diagnostics go to stderr.
  public static class McpServer {
-  public const string ServerName = "ai-transcriber", ServerVersion = "1.3.0", LatestProtocol = "2026-07-28";
+  public const string ServerName = "ai-transcriber", ServerVersion = "1.4.0", LatestProtocol = "2026-07-28";
   static readonly string[] Protocols = { "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28" };
 
   // Entry point for --mcp (called from Program.Main before any WinForms setup).
