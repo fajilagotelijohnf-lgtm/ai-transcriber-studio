@@ -7864,7 +7864,10 @@ function Get-ControlBarWidths {
     $w.Levels = [int][Math]::Round(28 * $s)
     $lang = 0
     foreach ($t in @(@($cmbLang.Items) + @($script:LangExtraNames.Values))) { $lang = [Math]::Max($lang, [System.Windows.Forms.TextRenderer]::MeasureText([string]$t, $cmbLang.Font).Width) }
-    $w.Lang = [int][Math]::Max([Math]::Round(74 * $s), $lang + [Math]::Round(20 * $s))
+    # Ruling 22: a DropDownList draws its text in the item area, the width less the drop button
+    # (SM_CXVSCROLL, already at the process DPI) and about 3 px of edge on each side; 1 px spare.
+    # Test-Layout measures the real item area (GetComboBoxInfo).
+    $w.Lang = [int][Math]::Max([Math]::Round(74 * $s), $lang + [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth + [Math]::Round(7 * $s))
     $w.Icons = Get-CaptureIconsWidth
     $w.GapL = [int][Math]::Round(8 * $s)
     $w.GapS = [int][Math]::Round(5 * $s)

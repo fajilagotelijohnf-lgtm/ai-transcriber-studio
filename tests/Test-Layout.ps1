@@ -6,6 +6,27 @@ $ErrorActionPreference = 'Stop'
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Run with powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File tests\Test-Layout.ps1' }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# Ruling 22: the native combo's item area (COMBOBOXINFO.rcItem), where a DropDownList draws its text.
+if (-not ('LayoutTests.ComboItemArea' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace LayoutTests {
+    public static class ComboItemArea {
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] struct COMBOBOXINFO { public int cbSize; public RECT rcItem; public RECT rcButton; public int stateButton; public IntPtr hwndCombo; public IntPtr hwndItem; public IntPtr hwndList; }
+        [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr hwnd, ref COMBOBOXINFO info);
+        // The item area's width in pixels, or -1 when the call fails.
+        public static int Width(IntPtr hwnd) {
+            COMBOBOXINFO info = new COMBOBOXINFO();
+            info.cbSize = Marshal.SizeOf(typeof(COMBOBOXINFO));
+            if (!GetComboBoxInfo(hwnd, ref info)) return -1;
+            return info.rcItem.Right - info.rcItem.Left;
+        }
+    }
+}
+'@
+}
 [Windows.Forms.Application]::EnableVisualStyles()
 $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath($SourcePath))
 $tokens = $null; $parseErrors = $null
@@ -241,9 +262,20 @@ foreach ($targetDpi in @(96,120,144,192)) {
                     Require-Layout ($pillLag.Top -eq $pillLive.Top -and $pillLag.Height -eq $pillLive.Height) 'Lag pill is not aligned with the state pill'
                     Require-Layout ($lblSources.Text -ceq ('Mic ' + [char]0xB7 + ' Speakers')) ('Sources text: ' + $lblSources.Text)
                     Require-Layout ((Get-SourceSummaryWidth $lblSources.Compact) -le $lblSources.Width) ('Source summary does not fit: ' + $lblSources.Width)
+                    # Ruling 22: every language name (the four quick choices and the fifth a saved v1 code
+                    # adds) fits the selector's real item area: the combo less its drop button and edges,
+                    # as GetComboBoxInfo reports it. A probe with the same style, font and width is
+                    # measured, so the harness never creates the real control's (and form's) handle.
+                    $probeCombo = New-Object Windows.Forms.ComboBox
+                    try {
+                        $probeCombo.DropDownStyle = $cmbLang.DropDownStyle; $probeCombo.FlatStyle = $cmbLang.FlatStyle
+                        $probeCombo.DrawMode = $cmbLang.DrawMode; $probeCombo.Font = $cmbLang.Font; $probeCombo.Width = $cmbLang.Width
+                        $itemW = [LayoutTests.ComboItemArea]::Width($probeCombo.Handle)
+                    } finally { $probeCombo.Dispose() }
+                    Require-Layout ($itemW -gt 0) ('GetComboBoxInfo failed for the quick language selector: ' + $itemW)
                     foreach ($item in @($cmbLang.Items) + @($script:LangExtraNames.Values)) {
                         $tw = [Windows.Forms.TextRenderer]::MeasureText([string]$item, $cmbLang.Font).Width
-                        Require-Layout ($tw + [Math]::Floor(20 * $scale) -le $cmbLang.Width) ('Language item does not fit the quick selector: ' + $item + ' ' + $tw + ' in ' + $cmbLang.Width)
+                        Require-Layout ($tw -le $itemW) ('Language item is clipped by the quick selector: ' + $item + ' ' + $tw + ' px in an item area of ' + $itemW + ' (combo ' + $cmbLang.Width + ')')
                     }
                     $iconsW = Get-CaptureIconsWidth
                     Require-Layout ($iconsW -le $lblCaptureIcons.Width) ('Capture icons do not fit: ' + $iconsW + ' in ' + $lblCaptureIcons.Width)
