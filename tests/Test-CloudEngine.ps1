@@ -15,7 +15,7 @@ Add-Type -TypeDefinition $match.Groups[1].Value -OutputAssembly $engineDll
 Add-Type -Path $engineDll
 function Check($name,[scriptblock]$body){try{&$body;$script:pass++;"PASS $name"}catch{$script:fail++;"FAIL $name : $($_.Exception.Message)"}}
 
-# ---- fakes: audio source and an in-process Soniox stand-in (HttpListener + AcceptWebSocketAsync on 127.0.0.1) ----
+# ---- fakes: an in-process Soniox stand-in (HttpListener + AcceptWebSocketAsync on 127.0.0.1); the audio source is TestFakes.FakeAudio ----
 # Every behaviour is a plain field set before Start; the fake runs on its own threads and never calls PowerShell.
 $cloudFakes=@'
 using System;
@@ -31,23 +31,6 @@ using System.Threading;
 using System.Threading.Tasks;
 namespace CloudFakes
 {
-    // A copy of LiveFakes.FakeAudio: serves a PCM array as if it were being recorded, at `speed` x realtime.
-    public sealed class FakeAudio : AudioEngine.ILiveAudio
-    {
-        readonly short[] _pcm; readonly double _speed; readonly long _limit; readonly Stopwatch _sw = Stopwatch.StartNew();
-        public FakeAudio(short[] pcm, double speed, long endAt) { _pcm = pcm; _speed = speed; _limit = (endAt < 0 || endAt > pcm.Length) ? pcm.Length : endAt; }
-        public long Available { get { long a = (long)(_sw.Elapsed.TotalSeconds * 16000.0 * _speed); return a > _limit ? _limit : a; } }
-        public bool Ended { get { return Available >= _limit; } }
-        public int Read(long from, short[] dst, int count)
-        {
-            long av = Available;
-            if (from < 0 || count <= 0 || from >= av) return 0;
-            int n = (int)Math.Min(Math.Min((long)count, av - from), (long)dst.Length);
-            Array.Copy(_pcm, from, dst, 0, n);
-            return n;
-        }
-    }
-
     public static class Pcm
     {
         public static short[] Tone(double sec, double amp) { int n = (int)(sec * 16000); short[] b = new short[n]; for (int i = 0; i < n; i++) b[i] = (short)(amp * 32767 * Math.Sin(2 * Math.PI * 440 * i / 16000.0)); return b; }
@@ -258,7 +241,8 @@ namespace CloudFakes
 }
 '@
 $fakesError=$null
-try{Add-Type -TypeDefinition $cloudFakes -ReferencedAssemblies $engineDll}catch{$fakesError=$_.Exception.Message}
+# FakeAudio lives in tests\fakes\FakeAudio.cs, shared with Test-LiveEngine; it compiles with these fakes as one unit.
+try{Add-Type -TypeDefinition ($cloudFakes+"`n"+[IO.File]::ReadAllText((Join-Path $root 'tests\fakes\FakeAudio.cs'))) -ReferencedAssemblies $engineDll}catch{$fakesError=$_.Exception.Message}
 function Assert-Fakes{if($fakesError){throw "cloud fakes do not compile: $fakesError"}}
 
 $enc=New-Object Text.UTF8Encoding($false)
@@ -280,7 +264,7 @@ function New-Cloud($name,$fake,[int16[]]$pcm,$speed=1.0,$metrics=$null){
  $fake.Start()
  $r=New-Store $name
  $o=New-Object AudioEngine.CloudOptions;$o.Endpoint=$fake.Url;$o.StartLocal=$liveStart;$o.MetricsCsvPath=$metrics
- $audio=New-Object CloudFakes.FakeAudio($pcm,[double]$speed,[long]-1)
+ $audio=New-Object TestFakes.FakeAudio($pcm,[double]$speed,[long]-1)
  $c=New-Object AudioEngine.CloudTranscriber($audio,$r[0],$o,$testKey)
  @{Store=$r[0];Dir=$r[1];Audio=$audio;Cloud=$c;Fake=$fake;Options=$o}
 }

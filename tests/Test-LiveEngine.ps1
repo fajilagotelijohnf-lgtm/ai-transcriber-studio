@@ -541,29 +541,13 @@ using System.Diagnostics;
 using System.Threading;
 namespace LiveFakes
 {
-    // Serves a PCM array as if it were being recorded, at `speed` x realtime; stops growing at endAt.
-    public sealed class FakeAudio : AudioEngine.ILiveAudio
-    {
-        readonly short[] _pcm; readonly double _speed; readonly long _limit; readonly Stopwatch _sw = Stopwatch.StartNew();
-        public FakeAudio(short[] pcm, double speed, long endAt) { _pcm = pcm; _speed = speed; _limit = (endAt < 0 || endAt > pcm.Length) ? pcm.Length : endAt; }
-        public long Available { get { long a = (long)(_sw.Elapsed.TotalSeconds * 16000.0 * _speed); return a > _limit ? _limit : a; } }
-        public bool Ended { get { return Available >= _limit; } }
-        public int Read(long from, short[] dst, int count)
-        {
-            long av = Available;
-            if (from < 0 || count <= 0 || from >= av) return 0;
-            int n = (int)Math.Min(Math.Min((long)count, av - from), (long)dst.Length);
-            Array.Copy(_pcm, from, dst, 0, n);
-            return n;
-        }
-    }
-    // Wraps FakeAudio. FailRereads: that many reads behind the live edge (commit clips) return -1.
+    // Wraps TestFakes.FakeAudio (tests\fakes\FakeAudio.cs). FailRereads: that many reads behind the live edge (commit clips) return -1.
     // FailEdge: reads at the live edge (the segmenter feed) return -1.
     public sealed class FlakyAudio : AudioEngine.ILiveAudio
     {
-        readonly FakeAudio _a; readonly object _lock = new object(); long _edge;
+        readonly TestFakes.FakeAudio _a; readonly object _lock = new object(); long _edge;
         public int FailRereads; public int RereadFailures; public volatile bool FailEdge;
-        public FlakyAudio(FakeAudio a) { _a = a; }
+        public FlakyAudio(TestFakes.FakeAudio a) { _a = a; }
         public long Available { get { return _a.Available; } }
         public bool Ended { get { return _a.Ended; } }
         public int Read(long from, short[] dst, int count)
@@ -624,7 +608,8 @@ namespace LiveFakes
 }
 '@
 $fakesError=$null
-try{Add-Type -TypeDefinition $liveFakes -ReferencedAssemblies $engineDll}catch{$fakesError=$_.Exception.Message}
+# FakeAudio lives in tests\fakes\FakeAudio.cs, shared with Test-CloudEngine; it compiles with these fakes as one unit.
+try{Add-Type -TypeDefinition ($liveFakes+"`n"+[IO.File]::ReadAllText((Join-Path $root 'tests\fakes\FakeAudio.cs'))) -ReferencedAssemblies $engineDll}catch{$fakesError=$_.Exception.Message}
 function Assert-Fakes{if($fakesError){throw "LiveTranscriber fakes do not compile: $fakesError"}}
 $taglishSentence='Okay, so yung meeting natin today is about the budget, tapos i-review natin yung timeline.'
 $liveStart=[datetime]'2026-12-11 14:21:00'
@@ -642,7 +627,7 @@ function New-Live($name,[int16[]]$pcm,$speed,$endAt=-1,$mode='auto',$partialMs=1
  $o=New-Object AudioEngine.LiveOptions;$o.LanguageMode=$mode;$o.Vocabulary='Marco, budget';$o.PartialIntervalMs=$partialMs;$o.MetricsCsvPath=$metrics;$o.StartLocal=$liveStart
  if($maxUttMs -gt 0){$o.MaxUtteranceMs=$maxUttMs};if($engine){$o.EngineName=$engine}
  $be=New-Object LiveFakes.FakeBackend
- $audio=New-Object LiveFakes.FakeAudio($pcm,[double]$speed,[long]$endAt)
+ $audio=New-Object TestFakes.FakeAudio($pcm,[double]$speed,[long]$endAt)
  if($flaky){$audio=New-Object LiveFakes.FlakyAudio($audio)}
  $lt=New-Object AudioEngine.LiveTranscriber($audio,$be,$store,$o)
  @{Store=$store;Backend=$be;Audio=$audio;Live=$lt;Dir=$r[1]}
