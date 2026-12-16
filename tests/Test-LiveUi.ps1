@@ -112,7 +112,7 @@ $names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','
  'Set-EngineSectionLocked','Sync-LanguageCombos','Set-LiveThreadsSetting',
  'Get-CloudEndpoint','Get-CloudKeyPresent','Get-CloudKeyStatusText','Update-CloudKeyStatus','Get-CloudNoticeText','Set-EngineChoice','Sync-EngineRadios',
  'Invoke-CloudKeyTest','Step-CloudKeyTest','Stop-CloudKeyTest','Save-TypedCloudKey','Remove-CloudKey','Test-CloudKeyCopyKey','Initialize-CloudKeyBox','Switch-CloudKeyShown',
- 'Resolve-RecordEngine','Get-CloudCostText',
+ 'Resolve-RecordEngine','Get-CloudCostText','Get-SingleInstanceNames','Enter-SingleInstance','Exit-SingleInstance',
  'Update-LevelDots',
  'Enter-FeedEdit','Exit-FeedEdit','Add-FeedText','Add-FeedLine','Limit-FeedLength','Test-FeedAtBottom','Invoke-FeedNewLines','Update-NewLinesPlace','Get-FeedLineAt',
  'Get-FeedSelectionLines','Get-FeedSelectionText','Get-FeedSelectionLabel','Update-FeedSelection','Update-FeedMenu','Copy-SelectedText','Invoke-FeedCopyAudio','Invoke-FeedCopyText','Invoke-FeedCaretPick')
@@ -4501,8 +4501,91 @@ Check 'no key gives a plain prompt, not a MessageBox' {
   $fn=$functions|Where-Object Name -eq 'Resolve-RecordEngine'|Select-Object -First 1
   Require ($fn.Extent.Text.Contains("Show-AppPrompt -Id 'cloud-nokey' -Text '"+$script:t25NoKeyText+"' -Buttons @('OK')")) 'Resolve-RecordEngine does not ask the exact cloud-nokey prompt'
   $n=([regex]::Matches($source,'MessageBox\]::Show\(')).Count
-  Require ($n -eq 8) "MessageBox]::Show( appears $n times"
+  # 8, plus the 'already open' notice of a second launch, which runs before the app's UI exists.
+  Require ($n -eq 9) "MessageBox]::Show( appears $n times"
  }finally{Reset-CloudKeyFixture}
+}
+
+# Residual I2: one window per set of data folders. A second launch must not run startup recovery
+# or touch pending-save.json; it brings the open window to the front or says the app is open.
+function Invoke-SingleInstanceChild([string]$Body,[hashtable]$Env=@{},[int]$TimeoutSec=60){
+ $dir=Join-Path $fixture ('si-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($dir)
+ $fnText=(@('Get-SingleInstanceNames','Enter-SingleInstance','Exit-SingleInstance')|ForEach-Object{($functions|Where-Object Name -eq $_|Select-Object -First 1).Extent.Text}) -join "`r`n"
+ $scriptPath=Join-Path $dir 'child.ps1';$out=Join-Path $dir 'out.json'
+ [IO.File]::WriteAllText($scriptPath,("param([string]`$Out)`r`n"+$fnText+"`r`n"+$Body),(New-Object Text.UTF8Encoding($true)))
+ $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+ $info=New-Object Diagnostics.ProcessStartInfo($ps,('-NoProfile -STA -ExecutionPolicy Bypass -File "'+$scriptPath+'" -Out "'+$out+'"'))
+ $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+ foreach($k in $Env.Keys){$info.EnvironmentVariables[$k]=$Env[$k]}
+ $p=[Diagnostics.Process]::Start($info);$clock=[Diagnostics.Stopwatch]::StartNew()
+ try{
+  # Pump while waiting: the child may look at (and activate) a window of this process.
+  while(-not $p.WaitForExit(50)){
+   [Windows.Forms.Application]::DoEvents()
+   if($clock.Elapsed.TotalSeconds -gt $TimeoutSec){try{$p.Kill()}catch{};throw "the child did not end within $TimeoutSec s"}
+  }
+ }finally{$p.Dispose()}
+ if(-not [IO.File]::Exists($out)){throw 'the child wrote no result'}
+ return ([IO.File]::ReadAllText($out)|ConvertFrom-Json)
+}
+Check 'single instance: one name per data folder, stable and private' {
+ $a=@(Get-SingleInstanceNames @('C:\Users\X\AppData\Roaming\AITranscriberStudio','C:\Users\X\AppData\Local\AITranscriberStudio'))
+ Require ($a.Count -eq 2 -and $a[0] -ne $a[1]) "names [$($a -join ',')]"
+ foreach($n in $a){Require ($n -match '^Local\\AITranscriberStudio-[0-9A-F]{32}$' -and -not $n.Contains('Users')) "name [$n]"}
+ $b=@(Get-SingleInstanceNames @('c:\users\x\appdata\roaming\AITRANSCRIBERSTUDIO\','C:\Users\X\AppData\Local\AITranscriberStudio'))
+ Require ($b[0] -ceq $a[0] -and $b[1] -ceq $a[1]) 'case or a trailing slash changed the name'
+ $c=@(Get-SingleInstanceNames @((Join-Path $fixture 'other\AITranscriberStudio'),'',(Join-Path $fixture 'other\AITranscriberStudio')))
+ Require ($c.Count -eq 1 -and $a -notcontains $c[0]) "an isolated folder [$($c -join ',')]"
+}
+Check 'single instance: a second holder is refused until the first lets go' {
+ $names=@(Get-SingleInstanceNames @((Join-Path $fixture 'si-hold\roaming'),(Join-Path $fixture 'si-hold\local')))
+ $held=Enter-SingleInstance $names
+ try{
+  Require (@($held).Count -eq 2) "this process holds $(@($held).Count)"
+  $body="`$h=Enter-SingleInstance @('"+($names -join "','")+"');[IO.File]::WriteAllText(`$Out,(ConvertTo-Json @{Held=[int]@(`$h).Count;Null=(`$null -eq `$h)}));Exit-SingleInstance `$h"
+  $r=Invoke-SingleInstanceChild $body
+  Require ($r.Null -eq $true) "a second process got the names too: $($r.Held)"
+  Exit-SingleInstance $held;$held=$null
+  $r=Invoke-SingleInstanceChild $body
+  Require ($r.Null -eq $false -and $r.Held -eq 2) "after the release: null $($r.Null), held $($r.Held)"
+ }finally{if($null -ne $held){Exit-SingleInstance $held}}
+}
+Check 'a second launch ends before startup recovery and leaves pending-save.json alone' {
+ $iso=Join-Path $fixture 'si-app';$roam=Join-Path $iso 'roaming';$local=Join-Path $iso 'local'
+ $data=Join-Path $roam 'AITranscriberStudio';[void][IO.Directory]::CreateDirectory($data);[void][IO.Directory]::CreateDirectory((Join-Path $local 'AITranscriberStudio'))
+ $pending=Join-Path $data 'pending-save.json'
+ $pendingText='{"saves":[{"sessionDir":"C:\\elsewhere\\Recording_x_live","name":"Team","folder":"C:\\Pulong","state":"waiting"}]}'
+ [IO.File]::WriteAllText($pending,$pendingText)
+ $held=Enter-SingleInstance @(Get-SingleInstanceNames @($data,(Join-Path $local 'AITranscriberStudio')))
+ $win=$null
+ try{
+  Require (@($held).Count -eq 2) 'this process could not hold the names'
+  $body=@"
+`$script:PromptAnswers=@{'already-open'='OK'}
+`$clock=[Diagnostics.Stopwatch]::StartNew()
+. '$path'
+`$res=@{Log=@(`$script:PromptLog);Form=(`$null -ne `$form);Engine=[bool]('AudioEngine.CoreAudio' -as [type]);Found=[bool]`$script:singleInstanceFound;Ms=`$clock.ElapsedMilliseconds}
+[IO.File]::WriteAllText(`$Out,(ConvertTo-Json `$res))
+"@
+  $envs=@{APPDATA=$roam;LOCALAPPDATA=$local}
+  # No open window to bring forward: the launch says so and ends.
+  $r=Invoke-SingleInstanceChild $body $envs
+  Require (-not $r.Form -and -not $r.Engine) "the second launch built the app: form $($r.Form), engine $($r.Engine)"
+  Require (@($r.Log) -contains 'already-open' -and -not $r.Found) "no notice: log [$(@($r.Log) -join ',')] found $($r.Found)"
+  Require ([IO.File]::ReadAllText($pending) -ceq $pendingText) 'pending-save.json changed'
+  Require (@(Get-ChildItem -LiteralPath $data).Count -eq 1) ('the second launch wrote into the data folder: '+(@(Get-ChildItem -LiteralPath $data|ForEach-Object Name) -join ','))
+  # The open window (here a stand-in in this process): the launch finds it to bring it forward.
+  # Shown in the taskbar like the app's window: WinForms gives a ShowInTaskbar=false form a hidden owner.
+  $win=New-Object Windows.Forms.Form;$win.Text='AI Transcriber Studio';$win.StartPosition='Manual'
+  $win.Location=[Drawing.Point]::new(-4000,-4000);$win.Size=[Drawing.Size]::new(200,120);$win.Show();[Windows.Forms.Application]::DoEvents()
+  $r=Invoke-SingleInstanceChild $body $envs
+  Require ($r.Found -and -not $r.Form -and -not $r.Engine) "with a window: found $($r.Found), form $($r.Form), engine $($r.Engine)"
+  Require ([IO.File]::ReadAllText($pending) -ceq $pendingText) 'pending-save.json changed (window case)'
+  # Where it runs: before the AudioEngine block and before the Shown handler's startup recovery.
+  $g=$source.IndexOf('$script:singleInstanceHeld = Enter-SingleInstance');$ae=$source.IndexOf('#  AUDIO ENGINE')
+  Require ($g -gt 0 -and $g -lt $ae) "the guard is not before the AudioEngine block ($g, $ae)"
+  Require ($source.IndexOf('Exit-SingleInstance $script:singleInstanceHeld') -gt $source.IndexOf('[void]$form.ShowDialog()')) 'the names are not let go after the window closes'
+ }finally{if($null -ne $win){$win.Dispose()};Exit-SingleInstance $held}
 }
 }finally{
  try{if($script:liveStore){$script:liveStore.Dispose()}}catch{}

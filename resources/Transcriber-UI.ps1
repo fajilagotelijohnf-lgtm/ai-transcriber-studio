@@ -80,6 +80,157 @@ $AppDataDir = Join-Path $env:APPDATA 'AITranscriberStudio'
 $SettingsPath = Join-Path $AppDataDir 'settings.json'
 if (-not (Test-Path $AppDataDir)) { [void](New-Item -ItemType Directory -Path $AppDataDir -Force) }
 
+# --- One window per user -------------------------------------------------------
+# A second window would run startup recovery on sessions the first one still owns and rewrite
+# pending-save.json with only its own entries. So there is one window per set of data folders
+# (settings and pending saves in APPDATA; the pointer, app.log and the Cloud key in LOCALAPPDATA):
+# a named mutex per folder, named by a hash of the folder, so isolated test runs never collide.
+
+# The mutex names for these folders: Local\AITranscriberStudio-<first 16 bytes of SHA-256 of the
+# full lower-case path>, one per distinct folder (the path itself is not in the name).
+function Get-SingleInstanceNames {
+    param([string[]]$Folders)
+    $names = New-Object System.Collections.ArrayList
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($f in @($Folders)) {
+            if ([string]::IsNullOrEmpty($f)) { continue }
+            $full = ([IO.Path]::GetFullPath($f)).TrimEnd('\', '/').ToLowerInvariant()
+            $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full))
+            $n = 'Local\AITranscriberStudio-' + ([BitConverter]::ToString($hash, 0, 16) -replace '-', '')
+            if (-not $names.Contains($n)) { [void]$names.Add($n) }
+        }
+    } finally { $sha.Dispose() }
+    return @($names)
+}
+
+# Takes every named mutex: the held ones (keep them until the window closes), or $null when another
+# window holds one of them (nothing is kept then). A name that cannot be made is skipped: better a
+# window than none. An abandoned mutex (that window's process died) counts as taken over.
+function Enter-SingleInstance {
+    param([string[]]$Names)
+    $held = New-Object System.Collections.ArrayList
+    foreach ($n in @($Names)) {
+        $m = $null
+        try { $m = New-Object System.Threading.Mutex($false, $n) } catch { continue }
+        $got = $false
+        try { $got = $m.WaitOne(0) }
+        catch {
+            $x = $_.Exception
+            while ($null -ne $x -and $x -isnot [System.Threading.AbandonedMutexException]) { $x = $x.InnerException }
+            $got = ($null -ne $x)
+        }
+        if (-not $got) {
+            $m.Dispose()
+            Exit-SingleInstance @($held)
+            return $null
+        }
+        [void]$held.Add($m)
+    }
+    return , $held
+}
+
+function Exit-SingleInstance {
+    param($Held)
+    foreach ($m in @($Held)) {
+        if ($null -eq $m) { continue }
+        try { $m.ReleaseMutex() } catch { }
+        try { $m.Dispose() } catch { }
+    }
+}
+
+# A second launch: the open window comes to the front. When it cannot be found (say it is still
+# starting) or Windows does not let it come forward, a notice says the app is already open. The
+# notice is a MessageBox because the app's UI (and Show-AppPrompt) does not exist yet; a harness
+# answers it with $script:PromptAnswers['already-open'] the way it answers Show-AppPrompt.
+function Show-ExistingInstance {
+    param([int]$WaitMs = 5000)
+    $script:singleInstanceFound = $false
+    $shown = $false
+    try {
+        if (-not ('AppInstance.Windows' -as [type])) {
+            # Passed in a variable: the tests find the app's Add-Type blocks by their inline here-string.
+            $appInstanceSource = @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace AppInstance {
+    public static class Windows {
+        delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+        // The first visible top-level window that has no owner, has exactly this title and belongs
+        // to another process of the same program (powershell). IntPtr.Zero when there is none.
+        public static IntPtr Find(string title, string processName, int exceptPid) {
+            IntPtr found = IntPtr.Zero;
+            EnumProc cb = delegate(IntPtr h, IntPtr l) {
+                if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true;
+                StringBuilder sb = new StringBuilder(256);
+                GetWindowText(h, sb, sb.Capacity);
+                if (!string.Equals(sb.ToString(), title, StringComparison.Ordinal)) return true;
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if ((int)pid == exceptPid) return true;
+                try {
+                    using (Process p = Process.GetProcessById((int)pid)) {
+                        if (!string.Equals(p.ProcessName, processName, StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                } catch (Exception) { return true; }
+                found = h;
+                return false;
+            };
+            EnumWindows(cb, IntPtr.Zero);
+            GC.KeepAlive(cb);
+            return found;
+        }
+        // Restores a minimized window and asks for the foreground. False when Windows refused.
+        public static bool Activate(IntPtr hwnd) {
+            if (IsIconic(hwnd)) ShowWindowAsync(hwnd, 9);
+            return SetForegroundWindow(hwnd);
+        }
+    }
+}
+'@
+            Add-Type -TypeDefinition $appInstanceSource
+        }
+        $me = [Diagnostics.Process]::GetCurrentProcess()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $h = [AppInstance.Windows]::Find('AI Transcriber Studio', $me.ProcessName, $me.Id)
+            if ($h -ne [IntPtr]::Zero) {
+                $script:singleInstanceFound = $true
+                $shown = [AppInstance.Windows]::Activate($h)
+                break
+            }
+            if ($clock.ElapsedMilliseconds -ge $WaitMs) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    } catch { }
+    if (-not $shown) {
+        if ($null -eq $script:PromptLog) { $script:PromptLog = New-Object System.Collections.ArrayList }
+        [void]$script:PromptLog.Add('already-open')
+        if ($null -eq $script:PromptAnswers -or -not $script:PromptAnswers.ContainsKey('already-open')) {
+            [void][System.Windows.Forms.MessageBox]::Show('AI Transcriber Studio is already open. Use the window that is open now.',
+                'AI Transcriber Studio', 'OK', 'Information')
+        }
+    }
+    return $shown
+}
+
+$script:singleInstanceHeld = Enter-SingleInstance (Get-SingleInstanceNames @($AppDataDir, (Join-Path $env:LOCALAPPDATA 'AITranscriberStudio')))
+if ($null -eq $script:singleInstanceHeld) {
+    # Another window owns these folders: no startup recovery, no settings or pending-save writes.
+    [void](Show-ExistingInstance)
+    return
+}
+
 # ==============================================================================
 #  AUDIO ENGINE
 # ==============================================================================
@@ -14367,6 +14518,9 @@ Update-AppLayout -ConstrainWindow
 $form.Add_Resize({ Update-AppLayout })
 [void]$form.ShowDialog()
 $form.Dispose()
+# The window is closed (settings and pending saves written): a new launch may open now.
+Exit-SingleInstance $script:singleInstanceHeld
+$script:singleInstanceHeld = $null
 foreach ($paintFont in $script:PaintFontCache.Values) { $paintFont.Dispose() }
 $script:PaintFontCache.Clear()
 if ($null -ne $script:measureGraphics) { $script:measureGraphics.Dispose(); $script:measureBitmap.Dispose() }
