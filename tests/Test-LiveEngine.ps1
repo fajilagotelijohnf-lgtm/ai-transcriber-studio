@@ -186,6 +186,25 @@ Check 'segmenter: flush commits open utterance' {
  $e=$s.Flush();if(-not $e -or $e.Kind -ne 'Commit' -or $e.ToSample -ne $s.Position -or $s.Position -ne 48000){throw 'flush'}
  if($s.Flush()){throw 'second flush not null'}
 }
+Check 'segmenter started mid-stream emits absolute samples' {
+ $s=New-Object AudioEngine.UtteranceSegmenter(600,8000,160000)
+ if($s.Position -ne 160000){throw "position $($s.Position)"}
+ $a=[SegAudio]::Concat([SegAudio]::Silence(1),[SegAudio]::Tone(2,0.3),[SegAudio]::Silence(1))
+ $ev=Feed-All $s $a 0 1
+ $c=@($ev|?{$_.Kind -eq 'Commit'})
+ if($c.Count -ne 1){throw "commits $($c.Count)"}
+ # 172800 = tone start - pre-roll; one 480-sample frame lower, because the frame grid starts at 160000 and
+ # the frame that holds the tone onset (175840) already counts as speech.
+ if($c[0].FromSample -lt 172320 -or $c[0].FromSample -gt 176000){throw "from $($c[0].FromSample)"}
+ if($c[0].ToSample -lt 208000 -or $c[0].ToSample -gt 212800){throw "to $($c[0].ToSample)"}
+ if($s.Position -ne 224000){throw "end position $($s.Position)"}
+ # Exactly the events a segmenter started at 0 gives for the same audio, shifted by the start sample.
+ $z=Feed-All (New-Object AudioEngine.UtteranceSegmenter(600,8000)) $a 0 1
+ if($z.Count -ne $ev.Count){throw "event count $($ev.Count) vs $($z.Count)"}
+ for($i=0;$i -lt $z.Count;$i++){
+  if($ev[$i].Kind -ne $z[$i].Kind -or $ev[$i].FromSample -ne $z[$i].FromSample+160000 -or $ev[$i].ToSample -ne $z[$i].ToSample+160000){throw "event $i $($ev[$i].Kind) $($ev[$i].FromSample)-$($ev[$i].ToSample) vs $($z[$i].FromSample)-$($z[$i].ToSample)"}
+ }
+}
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -662,6 +681,31 @@ Check 'committed lines in order with no lost speech' {
   $csv=[IO.File]::ReadAllLines($metrics)
   if($csv[0] -ne $metricsHeader -or $csv.Count -ne 6){throw "metrics $($csv -join ';')"}
   foreach($row in $csv[1..5]){$f=$row.Split(',');if($f.Count -ne 11 -or [long]$f[0] -le 0 -or [int]$f[1] -lt 0 -or [int]$f[2] -lt 0){throw "row $row"}}
+ }finally{Close-Live $x}
+}
+Check 'transcriber resumes at StartSample' {
+ Assert-Fakes
+ # 20 s: tone block 1 at 5 s, tone block 2 at 12 s; the engine starts at 10 s, so only block 2 is its to transcribe.
+ $pcm=[SegAudio]::Concat([SegAudio]::Silence(5),(Tone-Block 1 1.5),[SegAudio]::Silence(5.5),(Tone-Block 2 1.5),[SegAudio]::Silence(6.5))
+ if($pcm.Length -ne 320000){throw "fixture length $($pcm.Length)"}
+ $o=New-Object AudioEngine.LiveOptions
+ if($o.StartSample -ne 0){throw "default StartSample $($o.StartSample)"}
+ $r=New-Store 'lt-resume';$store=$r[0]
+ $o.LanguageMode='auto';$o.PartialIntervalMs=0;$o.StartLocal=$liveStart;$o.StartSample=10*16000
+ $be=New-Object LiveFakes.FakeBackend
+ $audio=New-Object TestFakes.FakeAudio($pcm,[double]10,[long]-1)
+ $lt=New-Object AudioEngine.LiveTranscriber($audio,$be,$store,$o)
+ $x=@{Store=$store;Backend=$be;Audio=$audio;Live=$lt;Dir=$r[1]}
+ try{
+  if($lt.StartSample -ne 160000){throw "transcriber StartSample $($lt.StartSample)"}
+  $lt.Start()
+  Wait-For {$audio.Ended} 20000 'audio end'
+  Start-Sleep -Milliseconds 300
+  if(-not $lt.Stop(10000)){throw 'Stop returned false'}
+  $t=(Texts $x) -join '|';if($t -ne 'line 2'){throw "lines [$t]"}
+  $l=$store.Lines()[0]
+  if($l.StartSample -lt 160000){throw "start sample $($l.StartSample)"}
+  for($i=0;$i -lt $be.CallCount;$i++){if($be.Call($i).Peak -lt 0.1){throw "call $i sent no tone (peak $($be.Call($i).Peak))"}}
  }finally{Close-Live $x}
 }
 Check 'clip range vectors' {

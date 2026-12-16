@@ -1652,11 +1652,20 @@ namespace AudioEngine
         readonly List<double> _histRms = new List<double>();
         readonly List<bool> _histSpeech = new List<bool>();
         long _histBase;   // frame index of _histRms[0]
+        readonly long _base;   // absolute sample of frame 0: events carry absolute samples
 
-        public UtteranceSegmenter(int pauseMs, int maxUtteranceMs)
+        public UtteranceSegmenter(int pauseMs, int maxUtteranceMs) : this(pauseMs, maxUtteranceMs, 0) { }
+
+        // Starts mid-stream (Task 23: the local engine taking over from Cloud): the first sample fed is startSample.
+        public UtteranceSegmenter(int pauseMs, int maxUtteranceMs, long startSample)
         {
             _pauseFrames = Math.Max(1, (int)Math.Ceiling(pauseMs / 30.0));
             _maxSamples = (long)maxUtteranceMs * 16;
+            if (startSample < 0) startSample = 0;
+            _base = startSample;
+            _position = startSample;
+            _lastCommitTo = startSample;
+            _lastSpeechEnd = startSample;
         }
 
         public long Position { get { return _position; } }
@@ -1692,7 +1701,7 @@ namespace AudioEngine
 
         void ProcessFrame(List<SegmentEvent> events)
         {
-            long start = _frameCount * FrameSize;
+            long start = _base + _frameCount * FrameSize;
             long end = start + FrameSize;
             double sum = 0;
             for (int k = 0; k < FrameSize; k++) { double v = _frame[k] / 32768.0; sum += v * v; }
@@ -1746,7 +1755,7 @@ namespace AudioEngine
                 long cut = -1; double best = double.MaxValue;
                 for (int h = 0; h < _histRms.Count; h++)
                 {
-                    long fs = (_histBase + h) * FrameSize;
+                    long fs = _base + (_histBase + h) * FrameSize;
                     if (fs < end - CutWindow || fs <= _openFrom) continue;
                     if (_histRms[h] < best) { best = _histRms[h]; cut = fs; }
                 }
@@ -1760,7 +1769,7 @@ namespace AudioEngine
                 long lastSpeech = -1; int trailing = 0;
                 for (int h = 0; h < _histRms.Count; h++)
                 {
-                    long fs = (_histBase + h) * FrameSize;
+                    long fs = _base + (_histBase + h) * FrameSize;
                     if (fs < cut) continue;
                     if (_histSpeech[h]) { lastSpeech = fs + FrameSize; trailing = 0; } else trailing++;
                 }
@@ -2839,6 +2848,7 @@ namespace AudioEngine
         public string EngineName = "local";    // live-metrics.csv "engine" column
         public string MetricsCsvPath;
         public DateTime StartLocal;            // recording start (local); LiveLine.WallClock = StartLocal + StartSample/16000 s
+        public long StartSample;               // the first sample this engine reads (Task 23: Cloud -> Local resumes mid-recording)
     }
 
     /// <summary>
@@ -2870,6 +2880,7 @@ namespace AudioEngine
         readonly LiveOptions _o;
         readonly UtteranceSegmenter _seg;
         readonly string _engineName;
+        readonly long _startSample;
         readonly Stopwatch _clock = Stopwatch.StartNew();
         readonly AutoResetEvent _wake = new AutoResetEvent(false);
         readonly object _stopGate = new object();   // serializes Start/Stop
@@ -2923,12 +2934,17 @@ namespace AudioEngine
             if (o == null) throw new ArgumentNullException("o");
             _audio = audio; _backend = backend; _store = store; _o = o;
             _mode = NormalizeMode(o.LanguageMode);
-            _seg = new UtteranceSegmenter(o.PauseMs, o.MaxUtteranceMs);
+            _startSample = Math.Max(0L, o.StartSample);
+            _seg = new UtteranceSegmenter(o.PauseMs, o.MaxUtteranceMs, _startSample);
+            _cursor = _startSample;
+            _lastTextEnd = _startSample;
             MaxPartialSamples = o.MaxUtteranceMs * 16;
             _engineName = o.EngineName;
         }
 
         public string EngineName { get { return _engineName; } }
+        // The first absolute sample this transcriber reads (LiveOptions.StartSample).
+        public long StartSample { get { return _startSample; } }
         public int PartialsSkippedTotal { get { return Interlocked.CompareExchange(ref _partialsSkippedTotal, 0, 0); } }
         // Commits waiting, including the one being transcribed (it leaves the queue when it is done).
         public int QueuedCommits { get { lock (_commitLock) return _queue.Count; } }
@@ -8209,16 +8225,18 @@ $script:liveClient          = $null   # WhisperServerClient for the current port
 $script:liveGate            = $null   # LiveBackendGate the transcriber talks through
 $script:liveTranscriber     = $null
 $script:liveStore           = $null
-$script:liveEngine          = ''      # 'server', 'fallback' or ''
+$script:liveEngine          = ''      # 'server', 'cloud', 'fallback' or ''
 $script:liveEngineState     = ''      # 'loading', 'ready', 'fallback', 'stopped' or ''
 $script:liveSessionDir      = ''
 $script:liveServerRestarts  = 0
 $script:liveLockedLanguage  = $null
 $script:liveLatestSnapshot  = ''
 $script:livePendingNotes    = @()     # live-metrics.csv notes made before the transcriber exists
+$script:liveResumeSample    = [long]0 # the first sample the local transcriber reads (Cloud -> Local resumes mid-recording)
+$script:cloudStreamedSeconds = 0.0    # seconds this recording streamed to Cloud on engines that are gone (cost)
 $script:lagWarning         = $null   # AudioEngine.LagWarning for the current recording (spec 5.2)
 $script:lagClock            = $null   # Stopwatch the warning is stepped on; $null when not recording
-$script:bannerMode          = ''      # '' (hidden), 'lag' or 'offer'
+$script:bannerMode          = ''      # '' (hidden), 'lag', 'offer' or 'notice' (a message with no button)
 $script:bannerAction        = ''      # lag mode: 'small', 'settings' or ''
 $script:snapTargets         = @()     # parallel to $cmbSnapTarget.Items: Kind, Index, Exe, Title, Hwnd, Key, Label
 $script:snapSavedKey        = ''      # the user's pick (settings.json SnapshotTarget); a Main monitor fallback never replaces it
@@ -8712,12 +8730,18 @@ function New-AppPromptForm {
     return $dlg
 }
 
+# While the model loads with no transcriber yet: all the audio since the point the local engine will
+# start from (sample 0, or the Cloud fallback's resume point), never below 0.
+function Get-LiveLoadingSeconds {
+    $s = ([long][AudioEngine.CoreAudio]::RecordedSamples - [long]$script:liveResumeSample) / 16000.0
+    if ($s -gt 0) { return $s }
+    return 0.0
+}
+
 function Get-LiveDelaySeconds {
     $t = $script:liveTranscriber
     if ($null -ne $t) { try { return [double]$t.DelaySeconds } catch { return 0.0 } }
-    if ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading') {
-        return [AudioEngine.CoreAudio]::RecordedSamples / 16000.0
-    }
+    if ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading') { return Get-LiveLoadingSeconds }
     return 0.0
 }
 
@@ -8725,9 +8749,7 @@ function Get-LiveDelaySeconds {
 function Get-LiveLagSeconds {
     $t = $script:liveTranscriber
     if ($null -ne $t) { try { return [double]$t.LagSeconds } catch { return 0.0 } }
-    if ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading') {
-        return [AudioEngine.CoreAudio]::RecordedSamples / 16000.0
-    }
+    if ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading') { return Get-LiveLoadingSeconds }
     return 0.0
 }
 
@@ -8773,9 +8795,10 @@ function Update-LagPill {
     if ($pillLag.Caption -ne $caption -or $pillLag.Tone -ne $tone) { Set-Pill $pillLag $caption $tone }
 }
 
-# The banner: mode 'lag' (spec 5.2) or 'offer' (a yes/no offer, Task 14). A button with no text is hidden.
+# The banner: mode 'lag' (spec 5.2), 'offer' (a yes/no offer, Task 14) or 'notice' (a message with only x,
+# Task 23; a lag 'hide' leaves it up). A button with no text is hidden.
 function Show-Banner {
-    param([ValidateSet('lag', 'offer')][string]$Mode, [string]$Text, [string]$Action = '', [string]$ButtonText = '', [string]$AltText = '')
+    param([ValidateSet('lag', 'offer', 'notice')][string]$Mode, [string]$Text, [string]$Action = '', [string]$ButtonText = '', [string]$AltText = '')
     $script:bannerMode = $Mode
     $script:bannerAction = $Action
     $lblBanner.Text = $Text
@@ -8998,8 +9021,10 @@ function Start-LiveServerAttempt {
 }
 
 # Called once the server answers /health. The transcriber is created only once
-# per recording; it reads from absolute sample 0, so the backlog captured while
-# the model loaded is transcribed first. After a restart only the endpoint changes.
+# per recording (once more after a Cloud fallback); it reads from absolute sample
+# $script:liveResumeSample (0, or the first sample Cloud had not made final), so the
+# backlog captured while the model loaded is transcribed first. After a restart
+# only the endpoint changes.
 function Set-LiveEngineReady {
     $script:liveEngineState = 'ready'
     if ($null -eq $script:liveGate) { $script:liveGate = New-Object AudioEngine.LiveBackendGate($script:liveClient) }
@@ -9013,6 +9038,7 @@ function Set-LiveEngineReady {
         $o.LanguageMode = $script:liveLanguageMode
         $o.Vocabulary = $script:liveVocabulary
         $o.StartLocal = $script:liveStore.Info.StartLocal
+        $o.StartSample = [long]$script:liveResumeSample
         $o.MetricsCsvPath = Join-Path $script:liveSessionDir 'live-metrics.csv'
         $audio = New-Object AudioEngine.CoreAudioLiveAudio
         $t = New-Object AudioEngine.LiveTranscriber($audio, $script:liveGate, $script:liveStore, $o)
@@ -9049,12 +9075,67 @@ function Switch-LiveFallback {
     if ($Reason) { Add-Line $txtLiveFeed ('[warning] Live engine: basic (mas mabagal). ' + $Reason) }
 }
 
+# Spec 5.3 connection loss: the Cloud engine has given up (3 failed reconnects, 20 s without a
+# connection, or Soniox refused the key or the account). The local whisper-server engine takes over
+# for the rest of the recording, from the first sample Cloud had not made final, so no audio is lost
+# and none is transcribed twice. If the server cannot start, the usual chain applies (one more
+# attempt, then Switch-LiveFallback). The seconds Cloud streamed are kept for the cost estimate.
+# The engine choice ($script:liveEngineChoice) is never touched: only this recording changes.
+function Switch-CloudToLocal {
+    param([string]$Reason)
+    $t = $script:liveTranscriber
+    $auth = 0
+    if ($null -ne $t) {
+        $start = [long]0
+        try { $start = [long]$t.FirstUnfinalSample } catch { }
+        try { $script:cloudStreamedSeconds = [double]$script:cloudStreamedSeconds + [double]$t.StreamedSeconds } catch { }
+        try { $auth = [int]$t.AuthErrorCode } catch { }
+        $note = 'switched to local'
+        if ($Reason) { $note += ': ' + $Reason }
+        try { $t.NoteMetric($note) } catch { }
+        # Stop commits the finals Cloud already has; after a give-up no socket is open, so it returns at once.
+        try { [void]$t.Stop(0) } catch { }
+        try { $t.Dispose() } catch { }
+        $script:liveResumeSample = [long][Math]::Max([long]0, $start)
+    }
+    $script:liveTranscriber = $null
+    $script:liveGate = $null; $script:liveClient = $null; $script:liveServer = $null
+    $script:liveServerRestarts = 0; $script:liveServerAttemptsLeft = 2; $script:liveServerPort = 0; $script:liveServerLog = ''
+    $script:livePendingNotes = @()
+    $script:liveEngine = 'server'
+    $script:liveEngineState = ''
+    if ($null -eq $script:liveModel -and $null -ne $cmbLiveModel) { $script:liveModel = Get-SelectedModel $cmbLiveModel }
+    if ($null -ne $script:liveStore) {
+        try { $script:liveStore.Info.Engine = 'server' } catch { }
+        if ($null -ne $script:liveModel) { try { $script:liveStore.Info.Model = Get-LiveModelName $script:liveModel } catch { } }
+    }
+    $tail = ' ' + [char]0x2014 + ' switched to Local'
+    $text = switch ($auth) {
+        401 { [AudioEngine.CloudTranscriber]::ProbeBadKeyText + $tail }
+        402 { [AudioEngine.CloudTranscriber]::ProbeNoBalanceText + $tail }
+        default { 'Cloud: connection lost' + $tail }
+    }
+    Show-Banner -Mode 'notice' -Text $text
+    Add-Line $txtLiveFeed ('[warning] ' + $text)
+    $exe = Join-Path $WhisperDir 'whisper-server.exe'
+    $vad = Join-Path $WhisperDir $script:LiveVadFile
+    if ($null -eq $script:liveModel -or -not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $vad)) {
+        Switch-LiveFallback 'whisper-server.exe, the VAD model or a realtime model is not installed; repair the app to get the fast engine.'
+        return
+    }
+    Start-LiveServerAttempt
+    if ($null -ne $pillLive -and $pillLive.Caption -eq 'RECORDING') { Set-Pill $pillLive 'LOADING MODEL' 'busy' }
+    if ($null -ne $liveEngineTimer) { $liveEngineTimer.Start() }
+}
+
 # Starts the live engine for a recording that has already started capturing.
 # Creates the session folder and LiveStore, launches whisper-server and returns
 # $true when the server engine is in use (loading or ready), $false for the
 # fallback. Start-up keeps running on $liveEngineTimer; capture never waits.
 function Start-LiveEngine {
     param($Model, [string]$Language, [string]$Vocabulary, [string]$SessionDir)
+    # Every recording starts at sample 0 with no Cloud cost carried over from the last one.
+    $script:liveResumeSample = [long]0; $script:cloudStreamedSeconds = 0.0
     $script:liveEngine = ''; $script:liveEngineState = ''
     $script:liveServer = $null; $script:liveClient = $null; $script:liveGate = $null; $script:liveTranscriber = $null
     $script:liveServerRestarts = 0; $script:liveServerAttemptsLeft = 2; $script:liveServerPort = 0; $script:liveServerLog = ''
@@ -9095,8 +9176,14 @@ function Start-LiveEngine {
     return $true
 }
 
-# One tick of the server state machine (every 250 ms while recording).
+# One tick of the server state machine (every 250 ms while recording). On Cloud it only
+# watches for a give-up, which hands the recording to the local server engine.
 function Step-LiveEngine {
+    if ($script:liveEngine -eq 'cloud') {
+        $t = $script:liveTranscriber
+        if ($null -ne $t -and $t.GaveUp) { Switch-CloudToLocal ([string]$t.LastError) }
+        return
+    }
     if ($script:liveEngine -ne 'server') { return }
     Read-LiveServerLog
     while ($script:liveEngineState -eq 'loading') {

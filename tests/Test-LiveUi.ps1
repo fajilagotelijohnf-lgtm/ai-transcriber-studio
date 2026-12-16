@@ -81,10 +81,11 @@ public sealed class FakeWhisperServer : IDisposable
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'App parse errors'}
-$names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveEndNote',
+$names=@('ConvertTo-CmdArg','Resolve-Language','Add-Line','Remove-FeedPartial','Reset-LiveFeed','Update-LiveFeed','Get-LiveDelaySeconds','Get-LiveLagSeconds','Get-LiveLoadingSeconds','Get-LiveEndNote',
  'Get-FreeLoopbackPort','Get-LiveServerArgs','Test-LoopbackListening','Get-LiveLanguageMode','Start-LiveEngine','Start-LiveServerAttempt','Step-LiveEngine',
  'Set-LiveEngineReady','Switch-LiveFallback','Remove-LiveServer','Invoke-LiveDrain','Stop-LiveEngine',
  'Get-LiveLanguageLabel','Get-LiveModelName','Update-LiveLanguage','Restore-LanguageSelection','Update-ModelCombos','Get-LangCode','Get-FinalPassLanguage','Read-LiveServerLog','Get-LiveServerLogTail','Add-LiveChunkLine','Copy-ForAi','Copy-LiveAudio','Get-CopyRangeLabel','Show-Toast','Hide-Toast','Test-ClipboardBusy','Get-SplitArrowZone','Initialize-CopyAiButton','Update-ScreenSlowHint','Get-AgentConnectText','Copy-AgentConnectText','New-ConnectAgentDialog','Clear-FinishedChildren','Invoke-HotkeyTick',
+ 'Switch-CloudToLocal',
  'Get-LiveServerThreads','Get-LiveModelOrder','Get-LiveModelLabel','Get-ModelPrettyName','Get-SmallSuggestion','Invoke-SmallSuggestion','Show-AppPrompt','New-AppPromptForm','Get-SelectedModel','Export-AppSettings',
  'Get-LagPillText','Get-LagBannerText','Update-LagPill','Step-LagWarning','Reset-LagWarning','Stop-LagWarning','Switch-LiveModelNow','Set-FeedBanner','Show-Banner','Hide-Banner','Close-Banner','Invoke-BannerAction','Add-LiveMetricNote',
  'New-FinalPassJob','Add-FinalPassJob','Step-FinalPassJobs','Get-ActiveFinalPassJobs','Stop-FinalPassJobs','Confirm-CloseWithJobs','Suspend-FinalPassJobs','Resume-FinalPassJobs',
@@ -185,6 +186,7 @@ function Reset-Engine{
  $script:liveStore=$null;$script:liveEngine='';$script:liveEngineState='';$script:liveTranscriber=$null;$script:liveServer=$null
  $script:startCalls.Clear();$script:runners.Clear();$script:childProcs.Clear();$script:runnerAlive=$true
  $script:copyAudioJob=$null
+ $script:liveResumeSample=0;$script:cloudStreamedSeconds=0
  $script:LiveServerLoadTimeoutMs=15000
  Set-Item function:Get-FreeLoopbackPort $script:realFreePort
  $pillLive.Caption='';$lblStreamInfo.Text=''
@@ -465,6 +467,128 @@ Check 'Get-LiveLagSeconds mirrors the engine states' {
   $script:liveEngine='';$script:liveEngineState=''
   $v=Get-LiveLagSeconds;Require ($v -eq 0) "no engine lag $v"
  }finally{$ca.GetField('_totalSamples',$flags).SetValue($null,[long]0)}
+}
+
+# Task 23: a stand-in for a cloud engine that has given up, in a recording whose store already exists.
+function New-CloudStandIn([int]$Auth=0){
+ $c=[pscustomobject]@{GaveUp=$true;FirstUnfinalSample=[long]48000;AuthErrorCode=$Auth;StreamedSeconds=30.0;LastError='Soniox closed the connection';Stops=0;Disposed=$false;Notes=(New-Object Collections.ArrayList)}
+ $c|Add-Member ScriptMethod Stop {param($ms)$this.Stops++;return $true}
+ $c|Add-Member ScriptMethod Dispose {$this.Disposed=$true}
+ $c|Add-Member ScriptMethod NoteMetric {param($n)[void]$this.Notes.Add([string]$n)}
+ return $c
+}
+function Start-CloudStandIn([int]$Auth=0){
+ if($script:liveStore){try{$script:liveStore.Dispose()}catch{}}
+ $dir=New-SessionDir
+ $info=New-Object AudioEngine.LiveSessionInfo;$info.StartLocal=[datetime]'2026-12-11 14:21:00';$info.Model='stt-rt-v6';$info.LanguageLabel='Taglish';$info.Engine='cloud';$info.MasterWav='';$info.FinalTranscript=''
+ $script:liveStore=New-Object AudioEngine.LiveStore($dir,$info,'')
+ $script:liveSessionDir=$dir;$script:liveModel=$model;$script:liveLanguageMode='taglish';$script:liveVocabulary=''
+ $script:liveGate=$null;$script:liveClient=$null;$script:liveServer=$null;$script:livePendingNotes=@()
+ $script:liveResumeSample=0;$script:cloudStreamedSeconds=0
+ $c=New-CloudStandIn $Auth
+ $script:liveEngine='cloud';$script:liveEngineState='ready';$script:liveTranscriber=$c
+ $txtLiveFeed.Clear();Hide-Banner
+ return $c
+}
+$fallbackTail=' '+[char]0x2014+' switched to Local'
+
+Check 'cloud gives up and local takes over from the first non-final sample' {
+ $srv=New-Object FakeWhisperServer
+ try{
+  $srv.HealthStatus=503;Use-FakePort $srv.Port
+  $c=Start-CloudStandIn
+  Step-LiveEngine
+  Require ($script:startCalls.Count -eq 1) "whisper-server starts: $($script:startCalls.Count)"
+  Require ($script:liveEngine -eq 'server') "engine [$($script:liveEngine)]"
+  Require ($script:liveEngineState -eq 'loading') "state [$($script:liveEngineState)]"
+  Require ($script:liveStore.Info.Engine -eq 'server') "store engine [$($script:liveStore.Info.Engine)]"
+  Require ($c.Stops -eq 1 -and $c.Disposed) "cloud engine stops $($c.Stops) disposed $($c.Disposed)"
+  Require ($null -eq $script:liveTranscriber) 'the cloud engine is still the transcriber'
+  Require ($script:liveResumeSample -eq 48000) "resume sample $($script:liveResumeSample)"
+  Require ($script:cloudStreamedSeconds -eq 30.0) "cloud seconds $($script:cloudStreamedSeconds)"
+  Require ($lblBanner.Text -ceq ('Cloud: connection lost'+$fallbackTail)) "banner [$($lblBanner.Text)]"
+  Require ($pnlBanner.Visible -and $script:bannerMode -eq 'notice') "banner visible $($pnlBanner.Visible) mode [$($script:bannerMode)]"
+  Require ($txtLiveFeed.Text.Contains('Cloud: connection lost'+$fallbackTail)) "feed [$($txtLiveFeed.Text)]"
+  Require (@($c.Notes|Where-Object{$_ -like 'switched to local*'}).Count -eq 1) ('metric notes: '+($c.Notes -join '|'))
+  $srv.HealthStatus=200;Step-LiveEngine
+  Require ($script:liveEngineState -eq 'ready') "state after healthy [$($script:liveEngineState)]"
+  Require ($null -ne $script:liveTranscriber -and $script:liveTranscriber -is [AudioEngine.LiveTranscriber]) 'no local transcriber'
+  Require ($script:liveTranscriber.StartSample -eq 48000) "local StartSample $($script:liveTranscriber.StartSample)"
+  Require ($script:startCalls.Count -eq 1) "whisper-server starts after ready: $($script:startCalls.Count)"
+  Require ($script:liveEngine -eq 'server') "engine after ready [$($script:liveEngine)]"
+  Require ($script:cloudStreamedSeconds -eq 30.0) "cloud seconds after ready $($script:cloudStreamedSeconds)"
+ }finally{$srv.Dispose();Hide-Banner}
+}
+
+Check 'auth error switches with the plain key message' {
+ try{
+  $c=Start-CloudStandIn -Auth 401
+  Step-LiveEngine
+  Require ($lblBanner.Text -ceq ('The Soniox key is wrong or expired.'+$fallbackTail)) "401 banner [$($lblBanner.Text)]"
+  Require ($lblBanner.Text -ceq ([AudioEngine.CloudTranscriber]::ProbeBadKeyText+$fallbackTail)) 'not the probe message'
+  Require ($script:liveEngine -eq 'server') "401 engine [$($script:liveEngine)]"
+  $null=Stop-LiveEngine -DrainMs 0
+  $c=Start-CloudStandIn -Auth 402
+  Step-LiveEngine
+  Require ($lblBanner.Text -ceq ([AudioEngine.CloudTranscriber]::ProbeNoBalanceText+$fallbackTail)) "402 banner [$($lblBanner.Text)]"
+ }finally{Hide-Banner}
+}
+
+Check 'a cloud engine that has not given up keeps running' {
+ try{
+  $c=Start-CloudStandIn;$c.GaveUp=$false
+  Step-LiveEngine
+  Require ($script:liveEngine -eq 'cloud' -and $script:liveTranscriber -eq $c) "engine [$($script:liveEngine)]"
+  Require ($script:startCalls.Count -eq 0 -and $c.Stops -eq 0) 'switched without a give-up'
+ }finally{Hide-Banner}
+}
+
+Check 'lag after a fallback counts only from the resume point' {
+ $flags=[Reflection.BindingFlags]'Static,NonPublic';$ca=[AudioEngine.CoreAudio]
+ try{
+  $c=Start-CloudStandIn
+  Step-LiveEngine
+  Require ($script:liveEngine -eq 'server' -and $script:liveEngineState -eq 'loading' -and $null -eq $script:liveTranscriber) "state [$($script:liveEngine)/$($script:liveEngineState)]"
+  $ca.GetField('_totalSamples',$flags).SetValue($null,[long](48000+32000))
+  $v=Get-LiveLagSeconds;Require ($v -eq 2.0) "lag $v"
+  $ca.GetField('_totalSamples',$flags).SetValue($null,[long]16000)
+  $v=Get-LiveLagSeconds;Require ($v -eq 0) "lag before the resume point $v"
+ }finally{$ca.GetField('_totalSamples',$flags).SetValue($null,[long]0);Hide-Banner}
+}
+
+Check 'a lag banner hiding leaves the fallback notice up' {
+ try{
+  $c=Start-CloudStandIn
+  # The cloud was slow before it gave up: the lag warning is up when the switch comes.
+  $script:lagWarning=New-Object AudioEngine.LagWarning
+  $null=$script:lagWarning.Update(20,0);$null=$script:lagWarning.Update(20,20000)
+  Require ($script:lagWarning.Visible) 'setup: the lag warning is not up'
+  Step-LiveEngine
+  Step-LagWarning -Lag 1 -NowMs 30000;Step-LagWarning -Lag 1 -NowMs 40000
+  Require (-not $script:lagWarning.Visible) 'setup: the lag warning did not hide'
+  Require ($script:bannerMode -eq 'notice' -and $pnlBanner.Visible) "mode [$($script:bannerMode)] visible $($pnlBanner.Visible)"
+  Require ($lblBanner.Text -ceq ('Cloud: connection lost'+$fallbackTail)) "banner [$($lblBanner.Text)]"
+  Close-Banner -Lag 0 -NowMs 0
+  Require (-not $pnlBanner.Visible -and $script:bannerMode -eq '') 'x does not close the notice'
+ }finally{$script:lagWarning=$null;Hide-Banner}
+}
+
+Check 'the next recording after a fallback starts at sample 0' {
+ $srv=New-Object FakeWhisperServer
+ try{
+  Use-FakePort $srv.Port
+  $c=Start-CloudStandIn
+  Step-LiveEngine
+  if($script:liveEngineState -eq 'loading'){Step-LiveEngine}
+  Require ($script:liveTranscriber.StartSample -eq 48000) "fallback StartSample $($script:liveTranscriber.StartSample)"
+  $null=Stop-LiveEngine -DrainMs 0
+  try{$script:liveStore.Dispose()}catch{}
+  $r=Start-LiveEngine -Model $model -Language 'auto' -Vocabulary '' -SessionDir (New-SessionDir)
+  Require ($r -eq $true -and $script:liveEngineState -eq 'ready') "start [$r] state [$($script:liveEngineState)]"
+  Require ($script:liveResumeSample -eq 0) "resume sample $($script:liveResumeSample)"
+  Require ($script:cloudStreamedSeconds -eq 0) "cloud seconds $($script:cloudStreamedSeconds)"
+  Require ($script:liveTranscriber.StartSample -eq 0) "StartSample $($script:liveTranscriber.StartSample)"
+ }finally{$srv.Dispose();Hide-Banner}
 }
 
 Check 'undrained note names the last live line' {
