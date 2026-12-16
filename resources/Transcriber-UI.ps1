@@ -6771,6 +6771,61 @@ function Set-FitText {
     }
 }
 
+# Ruling 32 F3: the Speakers and Mic combos hold device names of any length. The combo is owner
+# drawn: the closed box shows the name cut at a word by Get-FitText (no glyph) with the whole name
+# in $ToolTip, and the open list is as wide as its longest name (up to the screen's working area),
+# so every row is whole. DrawItem, DropDown and SizeChanged are raised on the UI thread.
+function Initialize-DeviceCombo {
+    param($Combo, $ToolTip)
+    $Combo.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+    $Combo | Add-Member -NotePropertyName ClosedText -NotePropertyValue '' -Force
+    $Combo | Add-Member -NotePropertyName FitTip -NotePropertyValue $ToolTip -Force
+    $Combo.Add_DrawItem({ param($s, $e) try { Invoke-DeviceComboDraw $s $e } catch { } })
+    $Combo.Add_DropDown({ param($s, $e) try { Update-DeviceComboFit $s } catch { } })
+    $Combo.Add_SizeChanged({ param($s, $e) try { Update-DeviceComboFit $s } catch { } })
+}
+
+function Invoke-DeviceComboDraw {
+    param($Combo, [System.Windows.Forms.DrawItemEventArgs]$E)
+    $E.DrawBackground()
+    if ($E.Index -lt 0 -or $E.Index -ge $Combo.Items.Count) { return }
+    $full = [string]$Combo.GetItemText($Combo.Items[$E.Index])
+    $text = $full
+    $S = [System.Windows.Forms.DrawItemState]
+    if (($E.State -band $S::ComboBoxEdit) -eq $S::ComboBoxEdit) {
+        $text = Get-FitText $full $E.Font $E.Bounds.Width
+        if ($null -ne $Combo.PSObject.Properties['ClosedText']) { $Combo.ClosedText = $text }
+        $tipper = if ($null -ne $Combo.PSObject.Properties['FitTip']) { $Combo.FitTip } else { $null }
+        if ($null -ne $tipper) {
+            $tip = if ($text -cne $full) { $full } else { '' }
+            if ($tipper.GetToolTip($Combo) -cne $tip) { $tipper.SetToolTip($Combo, $tip) }
+        }
+    }
+    $fore = if (($E.State -band $S::Disabled) -eq $S::Disabled) { [System.Drawing.SystemColors]::GrayText }
+            elseif (($E.State -band $S::Selected) -eq $S::Selected) { [System.Drawing.SystemColors]::HighlightText }
+            else { $Combo.ForeColor }
+    $flags = [System.Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine, VerticalCenter, Left'
+    [System.Windows.Forms.TextRenderer]::DrawText($E.Graphics, $text, $E.Font, $E.Bounds, $fore, $flags)
+}
+
+# The open list's width: the longest name and the list's scroll bar, at least the combo's width,
+# at most the working area of the combo's screen.
+function Update-DeviceComboFit {
+    param($Combo)
+    if ($null -eq $Combo -or $Combo.IsDisposed) { return }
+    $flags = [System.Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine'
+    $big = [System.Drawing.Size]::new([int]::MaxValue, [int]::MaxValue)
+    $need = 0
+    foreach ($it in $Combo.Items) {
+        $tw = [System.Windows.Forms.TextRenderer]::MeasureText([string]$Combo.GetItemText($it), $Combo.Font, $big, $flags).Width
+        if ($tw -gt $need) { $need = $tw }
+    }
+    $need += [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth + 4
+    $cap = [System.Windows.Forms.Screen]::FromControl($Combo).WorkingArea.Width
+    $w = [Math]::Max(1, [Math]::Min([Math]::Max($Combo.Width, $need), [Math]::Max($cap, $Combo.Width)))
+    if ($Combo.DropDownWidth -ne $w) { $Combo.DropDownWidth = $w }
+}
+
 # Split-button arrow zone (right edge of a button with SplitArrow set), in
 # physical pixels; the paint code draws the glyph centred in the same zone and
 # the click handler uses it as the hit region.
@@ -8522,6 +8577,7 @@ $chkSys = New-AppCheck -Text 'Speakers (System Audio)' -X 20 -Y 58 -Checked ([bo
 $secAudio.Controls.Add($chkSys)
 $cmbOutputDev = New-AppCombo -X 20 -Y 84 -W ($SettingsSecW - 143)
 $cmbOutputDev.Anchor = 'Top,Left,Right'
+Initialize-DeviceCombo $cmbOutputDev $tipControlBar
 $secAudio.Controls.Add($cmbOutputDev)
 $btnRefreshDev = New-AppButton -Text 'Refresh' -X ($SettingsSecW - 115) -Y 83 -W 90 -H 28 -Kind 'Subtle'
 $btnRefreshDev.Anchor = 'Top,Right'
@@ -8534,6 +8590,7 @@ $secAudio.Controls.Add($chkMic)
 Update-SourceSummary
 $cmbInputDev = New-AppCombo -X 20 -Y 186 -W ($SettingsSecW - 45)
 $cmbInputDev.Anchor = 'Top,Left,Right'
+Initialize-DeviceCombo $cmbInputDev $tipControlBar
 $secAudio.Controls.Add($cmbInputDev)
 $vuMic = New-VuMeter -X 20 -Y 222 -W ($SettingsSecW - 45)
 $vuMic.Anchor = 'Top,Left,Right'
@@ -12050,6 +12107,8 @@ function Update-DeviceLists {
     }
     Select-Best $cmbOutputDev $prevOut
     Select-Best $cmbInputDev  $prevIn
+    Update-DeviceComboFit $cmbOutputDev
+    Update-DeviceComboFit $cmbInputDev
 
     $err = [AudioEngine.CoreAudio]::LastError
     if ($outs.Count -eq 0 -and $ins.Count -eq 0) {

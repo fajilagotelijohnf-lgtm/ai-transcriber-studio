@@ -1036,6 +1036,46 @@ foreach ($targetDpi in @(96,120,144,192)) {
                         Require-Layout (-not $script:settingsOn) 'Hide-SettingsPanel did not hide the panel'
                     } finally { Hide-SettingsPanel; $pnlSettings.AutoScrollPosition = [Drawing.Point]::Empty; Update-AppLayout -WorkingArea $area }
                 }
+                Check-Layout ($sizeLabel + ' a long device name: the closed box cuts it at a word, the list shows it whole (Ruling 32 F3)') {
+                    # Device names are unbounded ('Realtek HD Audio 2nd output (Realtek(R) Auc' was cut mid-word).
+                    $long = 'Realtek HD Audio 2nd output (Realtek(R) Audio) with a Very Long Fake Device Name for the Layout Test, Plugged into a Docking Station Behind a USB Hub in Meeting Room Two of the Third Floor'
+                    $big = [Drawing.Size]::new([int]::MaxValue, [int]::MaxValue)
+                    $flags = [Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine'
+                    foreach ($c in @($cmbOutputDev, $cmbInputDev)) {
+                        $keep = @($c.Items); $keepIdx = $c.SelectedIndex
+                        try {
+                            Require-Layout ($c.DrawMode -eq [Windows.Forms.DrawMode]::OwnerDrawFixed) ('The device combo is not owner drawn: ' + $c.DrawMode)
+                            $c.Items.Clear(); [void]$c.Items.Add('Speakers (Short)'); [void]$c.Items.Add($long); $c.SelectedIndex = 1
+                            Update-DeviceComboFit $c
+                            $itemW = [LayoutTests.ComboItemArea]::Width($c.Handle)
+                            Require-Layout ($itemW -gt 0) ('GetComboBoxInfo failed for a device combo: ' + $itemW)
+                            $bmp = New-Object Drawing.Bitmap ([Math]::Max(1, $c.DropDownWidth)), ([Math]::Max(1, $c.ItemHeight))
+                            $g = [Drawing.Graphics]::FromImage($bmp)
+                            try {
+                                $editRect = [Drawing.Rectangle]::new(0, 0, $itemW, $c.ItemHeight)
+                                Invoke-DeviceComboDraw $c (New-Object Windows.Forms.DrawItemEventArgs($g, $c.Font, $editRect, 1, [Windows.Forms.DrawItemState]::ComboBoxEdit))
+                                $shown = [string]$c.ClosedText
+                                Require-Layout ($shown.Length -gt 0 -and $shown -cne $long) ('The closed box does not cut the long name: [' + $shown + ']')
+                                Require-Layout ($long.StartsWith($shown) -and $long.Substring($shown.Length) -match '^[\s,;:\-]') ('The closed box cuts the name mid-word: [' + $shown + ']')
+                                Require-Layout (-not $shown.Contains([string][char]0x2026) -and -not $shown.EndsWith('...')) ('The closed box shows an ellipsis: ' + $shown)
+                                $tw = [Windows.Forms.TextRenderer]::MeasureText($shown, $c.Font, $big, $flags).Width
+                                Require-Layout ($tw -le $itemW) ('The closed text does not fit: ' + $tw + ' px in ' + $itemW)
+                                Require-Layout ($tipControlBar.GetToolTip($c) -ceq $long) ('The tooltip is not the whole name: [' + $tipControlBar.GetToolTip($c) + ']')
+                                # The open list: whole names, as wide as the longest (capped to the screen's working area).
+                                $need = [Windows.Forms.TextRenderer]::MeasureText($long, $c.Font, $big, $flags).Width + [Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+                                $cap = [Windows.Forms.Screen]::FromControl($c).WorkingArea.Width
+                                Require-Layout ($c.DropDownWidth -ge [Math]::Min($need, $cap) -and $c.DropDownWidth -le [Math]::Max($cap, $c.Width)) ('The open list is ' + $c.DropDownWidth + ' px for a name of ' + $need + ' (cap ' + $cap + ')')
+                                # A short name is shown whole with no tooltip.
+                                $c.SelectedIndex = 0
+                                Invoke-DeviceComboDraw $c (New-Object Windows.Forms.DrawItemEventArgs($g, $c.Font, $editRect, 0, [Windows.Forms.DrawItemState]::ComboBoxEdit))
+                                Require-Layout ([string]$c.ClosedText -ceq 'Speakers (Short)' -and $tipControlBar.GetToolTip($c) -eq '') ('A short name: [' + $c.ClosedText + '] tip [' + $tipControlBar.GetToolTip($c) + ']')
+                                # A list row (not the closed box) is drawn whole and leaves the closed text alone.
+                                Invoke-DeviceComboDraw $c (New-Object Windows.Forms.DrawItemEventArgs($g, $c.Font, [Drawing.Rectangle]::new(0, 0, $c.DropDownWidth, $c.ItemHeight), 1, [Windows.Forms.DrawItemState]::None))
+                                Require-Layout ([string]$c.ClosedText -ceq 'Speakers (Short)') 'Drawing a list row changed the closed text'
+                            } finally { $g.Dispose(); $bmp.Dispose() }
+                        } finally { $c.Items.Clear(); foreach ($i in $keep) { [void]$c.Items.Add($i) }; if ($keepIdx -lt $c.Items.Count) { $c.SelectedIndex = $keepIdx }; $tipControlBar.SetToolTip($c, '') }
+                    }
+                }
                 Check-Layout ($sizeLabel + ' the wheel over a closed Settings combo scrolls Settings, not the value (Ruling 32 F1)') {
                     $oldLang = $cmbDefaultLang.SelectedIndex
                     try {
