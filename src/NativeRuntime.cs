@@ -55,7 +55,7 @@ namespace AITranscriberInstaller {
    var check=new ProcessStartInfo(ps,"-NoProfile -NonInteractive -EncodedCommand "+Convert.ToBase64String(Encoding.Unicode.GetBytes(command))){UseShellExecute=false,CreateNoWindow=true}; check.EnvironmentVariables["ATS_PREREQUISITE"]=exe;
    using(var p=Process.Start(check)) { if(!p.WaitForExit(60000)) {p.Kill();throw new IOException("Microsoft signature verification timed out.");} if(p.ExitCode!=0) throw new IOException("Microsoft runtime publisher verification failed."); }
    token.ThrowIfCancellationRequested();
-   if(progress!=null) progress.Report(new TransferProgress{ArtifactId=c.VcRuntime.Id,Phase="Installing Microsoft runtime. Approve Windows permission prompt if shown."});
+   if(progress!=null) progress.Report(new TransferProgress{ArtifactId=c.VcRuntime.Id,Phase="Installing the Microsoft runtime. Approve the Windows permission prompt if it is shown."});
    using(var p=Process.Start(new ProcessStartInfo(exe,"/install /passive /norestart"){UseShellExecute=true,Verb="runas"})) {
     try{await WaitForPrerequisiteAsync(()=>p.HasExited,token,TimeSpan.FromMinutes(10)).ConfigureAwait(false);}
     catch(OperationCanceledException){throw new IOException("Setup cancelled. If Microsoft runtime setup is still open, finish or close it before retrying.");}

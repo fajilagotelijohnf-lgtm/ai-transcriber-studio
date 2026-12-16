@@ -102,7 +102,7 @@ namespace AITranscriberInstaller {
      log=SafePath(directory,".ats-install.log"); Log(log,"Starting "+(setup?"setup":"model installation"));
      Log(log,"Version "+c.Version+"; destination: "+directory+"; setup executable: "+executable);
      bool runtimeValid=setup&&RuntimeVerified(directory,record,c);
-     Report(progress,"Checking replacement access before downloads");
+     Report(progress,"Checking Replacement Access Before Downloads");
      if(setup){int ended=WindowsIntegration.EndMcpProcesses(directory)+WindowsIntegration.EndRuntimeOrphans(directory);if(ended>0)Log(log,"Ended "+ended+" running AI Transcriber process(es) in the install directory");}
      Preflight(directory,record,c,selected,setup,runtimeValid,executable,log,token);
      string stageName=".ats-stage-"+Guid.NewGuid().ToString("N"); stage=SafePath(directory,stageName); System.IO.Directory.CreateDirectory(stage);
@@ -125,7 +125,7 @@ namespace AITranscriberInstaller {
       if(!runtimeValid) {
        string whisper=await transfers.FetchAsync(c.Whisper,SafePath(stage,"whisper.part"),progress,token).ConfigureAwait(false);
        string ffmpeg=await transfers.FetchAsync(c.Ffmpeg,SafePath(stage,"ffmpeg.part"),progress,token).ConfigureAwait(false);
-       Report(progress,"Extracting verified runtime packages");
+       Report(progress,"Extracting Verified Runtime Packages");
        ExtractRuntime(whisper,stage,false,token); ExtractRuntime(ffmpeg,stage,true,token);
        if(probe==null){RuntimeManifest.EnsureUtf8(SafePath(stage,"whisper-cli.exe"));RuntimeManifest.EnsureUtf8(SafePath(stage,"whisper-server.exe"));}
        if(probe!=null) probe(stage); else await NativeRuntime.EnsureAsync(stage,c,transfers,progress,token).ConfigureAwait(false);
