@@ -6,8 +6,8 @@ using System.Reflection;
 using System.Windows.Forms;
 [assembly:AssemblyTitle("AI Transcriber Studio Setup")]
 [assembly:AssemblyProduct("AI Transcriber Studio")]
-[assembly:AssemblyVersion("1.4.0.0")]
-[assembly:AssemblyFileVersion("1.4.0.0")]
+[assembly:AssemblyVersion("1.4.1.0")]
+[assembly:AssemblyFileVersion("1.4.1.0")]
 namespace AITranscriberInstaller {
  internal static class Program {
   [STAThread] public static int Main(string[] args) {

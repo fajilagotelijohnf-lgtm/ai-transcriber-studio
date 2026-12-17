@@ -10761,9 +10761,31 @@ function New-AudioRangeDialog {
     $dlg.Add_Disposed({ param($s, $e) try { $s.RangeTip.Dispose() } catch { } })
     $dlg.FormBorderStyle = 'Sizable'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
-    $dlg.ClientSize = [System.Drawing.Size]::new(640, 300)
-    $dlg.MinimumSize = $dlg.Size   # scaled with the dialog: never smaller than its starting layout
     if ($FontUI) { $dlg.Font = $FontUI }
+    $ui = $dlg.Font
+    # Every label gets its font itself: a label that inherits the dialog's font is scaled when it is
+    # added and again when the dialog scales (at 120 DPI the From label was 78 px wide and covered
+    # 14 px of the From field). Text is measured in device pixels; the bounds below are logical
+    # (96 dpi) and the dialog scales them once, by $k.
+    $k = [double]$dlg.CurrentAutoScaleDimensions.Height / [double]$dlg.AutoScaleDimensions.Height
+    if (-not ($k -gt 0)) { $k = 1.0 }
+    $big = [System.Drawing.Size]::new([int]::MaxValue, [int]::MaxValue)
+    $oneLine = [System.Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine'
+    $newLabel = {
+        param([string]$Text, [int]$X, [int]$Y, [int]$MinWidth, [int]$MinHeight)
+        $l = New-Object System.Windows.Forms.Label
+        $l.AutoSize = $false; $l.UseMnemonic = $false
+        $l.Font = $ui
+        $l.Text = $Text
+        $w = $MinWidth; $h = $MinHeight
+        if ($Text) {
+            $sz = [System.Windows.Forms.TextRenderer]::MeasureText($Text, $ui, $big, $oneLine)
+            $w = [Math]::Max($MinWidth, [int][Math]::Ceiling($sz.Width / $k) + 2)
+            $h = [Math]::Max($MinHeight, [int][Math]::Ceiling($sz.Height / $k) + 2)
+        }
+        $l.Bounds = [System.Drawing.Rectangle]::new($X, $Y, $w, $h)
+        return $l
+    }
     $state = @{
         StartLocal = $StartLocal; Total = $total; Recording = $Recording; Lines = $Lines
         From = [long]0; To = $total; Now = $Recording; Drag = $null; Syncing = $false; TextError = $null
@@ -10771,69 +10793,84 @@ function New-AudioRangeDialog {
 
     $rangeBar = New-Object System.Windows.Forms.Panel
     $rangeBar.Name = 'rangeBar'
-    $rangeBar.Bounds = [System.Drawing.Rectangle]::new(14, 12, 612, 60)
-    $rangeBar.Anchor = 'Top, Left, Right'
     $rangeBar.Cursor = [System.Windows.Forms.Cursors]::SizeWE
     $rangeBar.Tag = $state
     try { [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($rangeBar, $true, $null) } catch { }
 
-    $caps = @()
-    foreach ($cap in @(@('From', 14, 50), @('To', 172, 72), @('Length', 452, 44))) {
-        $l = New-Object System.Windows.Forms.Label
-        $l.Text = $cap[0]; $l.TextAlign = 'MiddleLeft'
-        $l.Bounds = [System.Drawing.Rectangle]::new($cap[1], 86, $cap[2], 24)
-        $caps += $l
-    }
+    # The From / To / Now / Length row: each caption is as wide as its text (at least its 96 dpi width)
+    # and the next control starts after it, so nothing overlaps at any DPI.
+    $rowY = 86
     $txtRangeFrom = New-Object System.Windows.Forms.TextBox
     $txtRangeFrom.Name = 'txtRangeFrom'
-    $txtRangeFrom.Bounds = [System.Drawing.Rectangle]::new(66, 86, 90, 24)
     $txtRangeTo = New-Object System.Windows.Forms.TextBox
     $txtRangeTo.Name = 'txtRangeTo'
-    $txtRangeTo.Bounds = [System.Drawing.Rectangle]::new(246, 86, 90, 24)
+    $fieldW = [Math]::Max(90, [int][Math]::Ceiling(([System.Windows.Forms.TextRenderer]::MeasureText('00:00:00', $ui, $big, $oneLine).Width + 12) / $k))
+    # A one-line text box is its font's line height and its border tall.
+    $lineH = [System.Windows.Forms.TextRenderer]::MeasureText('Xy', $ui, $big, $oneLine).Height
+    $rowH = [Math]::Max(24, [int][Math]::Ceiling(($lineH + 8) / $k))
+    $capFrom = & $newLabel 'From' 14 $rowY 50 $rowH
+    $txtRangeFrom.Bounds = [System.Drawing.Rectangle]::new([Math]::Max(66, $capFrom.Right + 2), $rowY, $fieldW, 24)
+    $capTo = & $newLabel 'To' ([Math]::Max(172, $txtRangeFrom.Right + 16)) $rowY 72 $rowH
+    $txtRangeTo.Bounds = [System.Drawing.Rectangle]::new([Math]::Max(246, $capTo.Right + 2), $rowY, $fieldW, 24)
     $chkRangeNow = New-Object System.Windows.Forms.CheckBox
     $chkRangeNow.Name = 'chkRangeNow'
     $chkRangeNow.Text = 'Now'
-    $chkRangeNow.Bounds = [System.Drawing.Rectangle]::new(346, 86, 90, 24)
+    $chkRangeNow.Font = $ui
+    $nowW = [Math]::Max($chkRangeNow.GetPreferredSize($big).Width, [System.Windows.Forms.TextRenderer]::MeasureText('Now', $ui, $big, $oneLine).Width + 24)
+    $nowW = [Math]::Max(90, [int][Math]::Ceiling($nowW / $k) + 4)
+    $chkRangeNow.Bounds = [System.Drawing.Rectangle]::new([Math]::Max(346, $txtRangeTo.Right + 10), $rowY, $nowW, $rowH)
     $chkRangeNow.Visible = $Recording
     $chkRangeNow.Checked = $Recording
     $txtRangeTo.Enabled = -not $Recording
-    $lblRangeDur = New-Object System.Windows.Forms.Label
-    $lblRangeDur.Name = 'lblRangeDur'; $lblRangeDur.TextAlign = 'MiddleLeft'
-    $lblRangeDur.Bounds = [System.Drawing.Rectangle]::new(498, 86, 90, 24)
+    $capLength = & $newLabel 'Length' ([Math]::Max(452, $chkRangeNow.Right + 16)) $rowY 44 $rowH
+    $lblRangeDur = & $newLabel '000:00:00' ([Math]::Max(498, $capLength.Right + 2)) $rowY 90 $rowH
+    $lblRangeDur.Text = ''
+    $lblRangeDur.Name = 'lblRangeDur'
+    $caps = @($capFrom, $capTo, $capLength)
+    foreach ($l in @($caps + $lblRangeDur)) { $l.TextAlign = 'MiddleLeft' }
+    $clientW = [Math]::Max(640, $lblRangeDur.Right + 14)
+    $innerW = $clientW - 28
+    $rangeBar.Bounds = [System.Drawing.Rectangle]::new(14, 12, $innerW, 60)
+    $rangeBar.Anchor = 'Top, Left, Right'
 
     $previews = @()
-    foreach ($p in @(@('lblRangeFirst', 124), @('lblRangeLast', 148))) {
-        $l = New-Object System.Windows.Forms.Label
-        $l.Name = $p[0]
-        $l.UseMnemonic = $false
-        $l.Bounds = [System.Drawing.Rectangle]::new(14, $p[1], 612, 22)
+    $top = $rowY + $rowH + 14
+    foreach ($name in @('lblRangeFirst', 'lblRangeLast')) {
+        $l = & $newLabel '[00:00:00] Xy' 14 $top 0 22
+        $l.Width = $innerW
+        $l.Text = ''
+        $l.Name = $name
         $l.Anchor = 'Top, Left, Right'
         if ($Theme) { $l.ForeColor = $Theme.InkSoft }
         $previews += $l
+        $top = $l.Bottom + 2
     }
-    $lblRangeError = New-Object System.Windows.Forms.Label
+    # Two lines of error text (the longest one is a single line at every DPI).
+    $lblRangeError = & $newLabel '' 14 ($previews[1].Bottom + 10) $innerW ([Math]::Max(44, [int][Math]::Ceiling(2 * $lineH / $k) + 4))
     $lblRangeError.Name = 'lblRangeError'
-    $lblRangeError.Bounds = [System.Drawing.Rectangle]::new(14, 180, 612, 44)
     $lblRangeError.Anchor = 'Top, Left, Right'
     if ($Theme) { $lblRangeError.ForeColor = $Theme.Danger }
 
+    $btnY = $lblRangeError.Bottom + 30
     $btnRangeAll = New-Object System.Windows.Forms.Button
     $btnRangeAll.Name = 'btnRangeAll'
     $btnRangeAll.Text = 'Whole Meeting'
-    $btnRangeAll.Bounds = [System.Drawing.Rectangle]::new(14, 254, 150, 32)
+    $btnRangeAll.Bounds = [System.Drawing.Rectangle]::new(14, $btnY, 150, 32)
     $btnRangeAll.Anchor = 'Bottom, Left'
     $btnRangeCopy = New-Object System.Windows.Forms.Button
     $btnRangeCopy.Name = 'btnRangeCopy'
     $btnRangeCopy.Text = 'Copy'
     $btnRangeCopy.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $btnRangeCopy.Bounds = [System.Drawing.Rectangle]::new(426, 254, 96, 32)
+    $btnRangeCopy.Bounds = [System.Drawing.Rectangle]::new($clientW - 214, $btnY, 96, 32)
     $btnRangeCopy.Anchor = 'Bottom, Right'
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Name = 'btnRangeCancel'
     $btnCancel.Text = 'Cancel'
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $btnCancel.Bounds = [System.Drawing.Rectangle]::new(530, 254, 96, 32)
+    $btnCancel.Bounds = [System.Drawing.Rectangle]::new($clientW - 110, $btnY, 96, 32)
     $btnCancel.Anchor = 'Bottom, Right'
+    $dlg.ClientSize = [System.Drawing.Size]::new($clientW, $btnY + 46)
+    $dlg.MinimumSize = $dlg.Size   # scaled with the dialog: never smaller than its starting layout
 
     $dlg.Controls.AddRange([System.Windows.Forms.Control[]]@($rangeBar, $caps[0], $txtRangeFrom, $caps[1], $txtRangeTo, $chkRangeNow, $caps[2], $lblRangeDur,
         $previews[0], $previews[1], $lblRangeError, $btnRangeAll, $btnRangeCopy, $btnCancel))

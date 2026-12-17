@@ -1773,6 +1773,62 @@ Check 'Connect AI agent dialog scales once and shows every text whole at 96, 120
   }
  }
 }
+Check 'Choose a time range dialog scales once and nothing overlaps or is cut at 96, 120, 144 and 192 DPI' {
+ # The same DPI simulation as the Connect AI agent check above. At 120 DPI the From, To and Length
+ # captions once inherited the dialog's font and were scaled twice (the From caption covered 14 px of
+ # the From field).
+ $g=[Drawing.Graphics]::FromHwnd([IntPtr]::Zero);try{$hostDpi=[double]$g.DpiY}finally{$g.Dispose()}
+ $fnText=($functions|Where-Object Name -eq 'New-AudioRangeDialog'|Select-Object -First 1).Extent.Text
+ Require ($fnText.Contains('[System.Drawing.SizeF]::new(96, 96)')) 'the dialog no longer declares its 96 dpi layout'
+ $ownVisible=[Windows.Forms.Control].GetMethod('GetState',[Reflection.BindingFlags]'Instance,NonPublic')
+ $st=[datetime]'2026-12-11 14:21:00'
+ $errTexts=@('From must be earlier than To.','The chosen time is outside the recording.','Type the time as HH:mm:ss.')
+ $savedScale=$script:UiScale
+ try{
+  foreach($dpi in @(96,120,144,192)){
+   foreach($rec in @($true,$false)){
+    $base=($hostDpi*96/$dpi).ToString('R',[Globalization.CultureInfo]::InvariantCulture)
+    $tag="$dpi DPI, $(if($rec){'recording'}else{'stopped'})"
+    & {
+     $script:UiScale=$dpi/96.0
+     $FontUI=New-Object Drawing.Font('Segoe UI',[single](9*$dpi/$hostDpi))
+     . ([scriptblock]::Create($fnText.Replace('[System.Drawing.SizeF]::new(96, 96)','[System.Drawing.SizeF]::new('+$base+', '+$base+')')))
+     $lines=foreach($p in @(@((16000*12),'We agreed to move the release to Friday so the last test run can finish first.'),@((16000*540),'Then the notes go to the whole team before noon, with the open questions at the end.'))){
+      $l=New-Object AudioEngine.LiveLine;$l.StartSample=$p[0];$l.WallClock=$st.AddTicks([long]$p[0]*625);$l.Text=$p[1];$l}
+     $d=New-AudioRangeDialog -StartLocal $st -TotalSamples ([long]16000*600) -Recording $rec -Lines @($lines)
+     try{
+      $d.StartPosition='Manual';$d.Location=New-Object Drawing.Point(-3000,-3000);$d.ShowInTaskbar=$false;$d.Show();[Windows.Forms.Application]::DoEvents()
+      $cs=$d.ClientSize
+      $max=[Windows.Forms.SystemInformation]::MaxWindowTrackSize
+      if($d.Width -ge $max.Width -or $d.Height -ge $max.Height){Write-Output "INFO $tag is bigger than this screen ($($d.Size), track size $max)"}
+      Require ([Math]::Abs($cs.Width-[int](640*$dpi/96)) -le 2) "$tag client $cs is not scaled once"
+      Require ($d.Controls['lblRangeFirst'].Text.Length -gt 0 -and $d.Controls['lblRangeLast'].Text.Length -gt 0) "$tag the line previews are empty"
+      foreach($text in @($errTexts+'')){
+       $err=$d.Controls['lblRangeError'];$err.Text=$text
+       $ctls=@($d.Controls|Where-Object{[bool]$ownVisible.Invoke($_,@(2))})
+       Require ((@($ctls|Where-Object Name -eq 'chkRangeNow').Count -eq 1) -eq $rec) "$tag Now check box visibility"
+       foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("$tag outside the dialog: "+$c.Name+' '+$c.Text+' '+$c.Bounds+' in '+$cs)}
+       for($i=0;$i -lt $ctls.Count;$i++){for($j=$i+1;$j -lt $ctls.Count;$j++){Require (-not $ctls[$i].Bounds.IntersectsWith($ctls[$j].Bounds)) ("$tag overlap: "+$ctls[$i].Name+' ['+$ctls[$i].Text+'] '+$ctls[$i].Bounds+' / '+$ctls[$j].Name+' ['+$ctls[$j].Text+'] '+$ctls[$j].Bounds)}}
+       foreach($l in @($ctls|Where-Object{$_ -is [Windows.Forms.Label] -and $_.Text})){
+        if($l.Name -eq 'lblRangeError'){$sz=[Drawing.Size]::new(0,(Get-WrapTextHeight $l.Text $l.Font $l.ClientSize.Width))}
+        else{$sz=[Windows.Forms.TextRenderer]::MeasureText($l.Text,$l.Font,[Drawing.Size]::new([int]::MaxValue,[int]::MaxValue),[Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine')}
+        Require ($sz.Width -le $l.ClientSize.Width -and $sz.Height -le $l.ClientSize.Height) ("$tag label cut: '"+$l.Text+"' needs $sz in "+$l.ClientSize)
+       }
+      }
+      foreach($n in @('txtRangeFrom','txtRangeTo')){$c=$d.Controls[$n];$w=[Windows.Forms.TextRenderer]::MeasureText('00:00:00',$c.Font).Width;Require ($w+8 -le $c.ClientSize.Width) "$tag $n needs $w px in $($c.ClientSize)"}
+      $chk=$d.Controls['chkRangeNow'];$w=[Windows.Forms.TextRenderer]::MeasureText($chk.Text,$chk.Font).Width;Require ($w+24 -le $chk.Width) "$tag Now needs $w px in $($chk.Width)"
+      foreach($b in @($d.Controls|Where-Object{$_ -is [Windows.Forms.Button]})){$w=[Windows.Forms.TextRenderer]::MeasureText($b.Text,$b.Font).Width;Require ($w+16 -le $b.Width) ("$tag button '"+$b.Text+"' needs $w px in "+$b.Width)}
+      # The captions sit on the fields' row: each caption ends before its field starts.
+      $from=$d.Controls['txtRangeFrom'];$to=$d.Controls['txtRangeTo'];$dur=$d.Controls['lblRangeDur']
+      $caps=@($d.Controls|Where-Object{$_ -is [Windows.Forms.Label] -and -not $_.Name}|Sort-Object Left)
+      Require ($caps.Count -eq 3 -and ((($caps|ForEach-Object Text) -join '|') -ceq 'From|To|Length')) "$tag captions [$(($caps|ForEach-Object Text) -join '|')]"
+      Require ($caps[0].Right -le $from.Left -and $caps[1].Right -le $to.Left -and $caps[2].Right -le $dur.Left) "$tag a caption runs into its field"
+     }finally{$d.Dispose();$FontUI.Dispose()}
+    }
+   }
+  }
+ }finally{$script:UiScale=$savedScale}
+}
 Check 'Connect AI agent button opens the dialog with the app install folder' {
  Require ($source.Contains("New-AppButton -Text 'Connect AI Agent'")) 'Connect AI agent button missing'
  Require ($source -match '\$btnConnectAgent\.Add_Click\(\{\s*Show-ConnectAgentDialog\s*\}\)') 'click handler missing'
