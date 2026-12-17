@@ -10599,47 +10599,88 @@ function New-ConnectAgentDialog {
     $dlg.Text = 'Connect AI Agent'
     $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
-    $dlg.ClientSize = [System.Drawing.Size]::new(800, 332)
     if ($FontUI) { $dlg.Font = $FontUI }
+    $ui = $dlg.Font
     $mono = if ($FontMono) { $FontMono } else { New-Object System.Drawing.Font('Consolas', 9.5) }
-    $intro = New-Object System.Windows.Forms.Label
-    $intro.Text = 'Let Claude Code or Codex read the live transcript, snapshot and audio of your recording. The agent starts AITranscriber.exe --mcp, which reads the session files on this PC and saves the audio clips the agent asks for in the session folder.'
-    $intro.Bounds = [System.Drawing.Rectangle]::new(14, 12, 772, 36)
+    # Every label gets its font itself: a label that inherits the dialog's font is scaled twice when the
+    # dialog scales (at 120 DPI the labels were 1206 px wide in a 1000 px dialog). Text is measured in
+    # device pixels; the bounds below are logical (96 dpi) and the dialog scales them once, by $k.
+    $k = [double]$dlg.CurrentAutoScaleDimensions.Height / [double]$dlg.AutoScaleDimensions.Height
+    if (-not ($k -gt 0)) { $k = 1.0 }
+    $pad = 14; $textW = 772; $boxW = 678
+    $lineH = [Math]::Max([int]$mono.Height, [System.Windows.Forms.TextRenderer]::MeasureText('X', $mono).Height)
+    $newLabel = {
+        param([string]$Text, [int]$Top, [int]$MinHeight)
+        $l = New-Object System.Windows.Forms.Label
+        $l.AutoSize = $false; $l.UseMnemonic = $false
+        $l.Font = $ui
+        $l.Text = $Text
+        $h = $MinHeight
+        if ($Text) {
+            $pref = $l.GetPreferredSize([System.Drawing.Size]::new([int][Math]::Floor($textW * $k), 0))
+            $h = [Math]::Max($MinHeight, [int][Math]::Ceiling($pref.Height / $k) + 4)
+        }
+        $l.Bounds = [System.Drawing.Rectangle]::new($pad, $Top, $textW, $h)
+        return $l
+    }
+    $intro = & $newLabel 'Let Claude Code or Codex read the live transcript, snapshot and audio of your recording. The agent starts AITranscriber.exe --mcp, which reads the session files on this PC and saves the audio clips the agent asks for in the session folder.' 12 36
+    $top = $intro.Bottom + 8
     $lblStatus = New-Object System.Windows.Forms.Label
-    $lblStatus.Bounds = [System.Drawing.Rectangle]::new(14, 262, 600, 22)
+    $lblStatus.Font = $ui; $lblStatus.UseMnemonic = $false
     $lblStatus.Text = ''
+    # The Claude Code command is one line that is often wider than its box: it wraps (the wrap is only on
+    # screen; the text and Copy keep it one line), up to 4 lines, then it scrolls. The Codex block keeps
+    # its own lines and scrolls sideways.
+    $claudeW = [int][Math]::Floor($boxW * $k) - 4 - 2 * [Math]::Ceiling($lineH / 2.0)
+    $claudeLines = [int][Math]::Ceiling((Get-WrapTextHeight $t.Claude $mono $claudeW) / [double]$lineH)
+    $claudeLines = [Math]::Max(1, [Math]::Min(4, $claudeLines))
+    $codexLines = @($t.Codex -split "`r`n").Count
     $rows = @(
-        @{ Label = 'Claude Code: Run This Once in a Terminal'; Text = $t.Claude; Top = 56; Height = 26 },
-        @{ Label = 'Codex: Add This to %USERPROFILE%\.codex\config.toml'; Text = $t.Codex; Top = 122; Height = 78 }
+        @{ Label = 'Claude Code: Run This Once in a Terminal'; Text = $t.Claude; Wrap = $true
+           Height = [Math]::Max(26, [int][Math]::Ceiling(($claudeLines * $lineH + 8) / $k)) },
+        @{ Label = 'Codex: Add This to %USERPROFILE%\.codex\config.toml'; Text = $t.Codex; Wrap = $false
+           Height = [Math]::Max(78, [int][Math]::Ceiling(($codexLines * $lineH + [System.Windows.Forms.SystemInformation]::HorizontalScrollBarHeight + 8) / $k)) }
     )
+    $boxes = @()
     foreach ($row in $rows) {
-        $lbl = New-Object System.Windows.Forms.Label
-        $lbl.Text = $row.Label
-        $lbl.Bounds = [System.Drawing.Rectangle]::new(14, $row.Top, 772, 20)
+        $lbl = & $newLabel $row.Label $top 20
         $box = New-Object System.Windows.Forms.TextBox
         $box.ReadOnly = $true
-        $box.Multiline = $row.Height -gt 30
-        $box.WordWrap = $false
-        if ($box.Multiline) { $box.ScrollBars = 'Horizontal' }
+        $box.Multiline = $true
+        $box.WordWrap = $row.Wrap
+        $box.ScrollBars = if ($row.Wrap) { 'None' } else { 'Horizontal' }
         $box.Font = $mono
-        $box.Bounds = [System.Drawing.Rectangle]::new(14, $row.Top + 22, 678, $row.Height)
+        $box.Bounds = [System.Drawing.Rectangle]::new($pad, $lbl.Bottom + 2, $boxW, $row.Height)
         $box.Text = $row.Text
         $copy = New-Object System.Windows.Forms.Button
         $copy.Text = 'Copy'
-        $copy.Bounds = [System.Drawing.Rectangle]::new(700, $row.Top + 20, 86, 30)
+        $copy.Bounds = [System.Drawing.Rectangle]::new(700, $box.Top - 2, 86, 30)
         $copy.Tag = @{ Box = $box; Status = $lblStatus }
         $copy.Add_Click({ $this.Tag.Status.Text = Copy-AgentConnectText $this.Tag.Box.Text })
         $dlg.Controls.AddRange(@($lbl, $box, $copy))
+        $boxes += $box
+        $top = $box.Bottom + 18
     }
-    $note = New-Object System.Windows.Forms.Label
-    $note.Text = 'Restart the agent afterwards. Repair, upgrade and uninstall stop a running AI Transcriber MCP server.'
-    $note.Bounds = [System.Drawing.Rectangle]::new(14, 232, 772, 22)
+    $note = & $newLabel 'Restart the agent afterwards. Repair, upgrade and uninstall stop a running AI Transcriber MCP server.' ($boxes[-1].Bottom + 10) 22
+    $lblStatus.Bounds = [System.Drawing.Rectangle]::new($pad, $note.Bottom + 8, 600, 22)
     $close = New-Object System.Windows.Forms.Button
     $close.Text = 'Close'
     $close.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $close.Bounds = [System.Drawing.Rectangle]::new(700, 290, 86, 32)
+    $close.Bounds = [System.Drawing.Rectangle]::new(700, $lblStatus.Top + 28, 86, 32)
+    $dlg.ClientSize = [System.Drawing.Size]::new(800, $close.Bottom + 10)
     $dlg.Controls.AddRange(@($intro, $note, $lblStatus, $close))
     $dlg.AcceptButton = $close; $dlg.CancelButton = $close; $dlg.ActiveControl = $close
+    # The Claude Code box's own line count, once it has a handle: if its wrap needs more lines than the
+    # box shows (a long install folder, or a wrap that differs from the measure), it gets a scroll bar.
+    $dlg.Tag = @{ ClaudeBox = $boxes[0] }
+    $dlg.Add_Load({
+        $b = $this.Tag.ClaudeBox
+        try {
+            $lines = $b.GetLineFromCharIndex([Math]::Max(0, $b.TextLength - 1)) + 1
+            $h = [Math]::Max([int]$b.Font.Height, [System.Windows.Forms.TextRenderer]::MeasureText('X', $b.Font).Height)
+            if ($lines * $h -gt $b.ClientSize.Height) { $b.ScrollBars = 'Vertical' }
+        } catch { $b.ScrollBars = 'Vertical' }
+    })
     $dlg.ResumeLayout($false)
     return $dlg
 }
@@ -10720,9 +10761,31 @@ function New-AudioRangeDialog {
     $dlg.Add_Disposed({ param($s, $e) try { $s.RangeTip.Dispose() } catch { } })
     $dlg.FormBorderStyle = 'Sizable'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
-    $dlg.ClientSize = [System.Drawing.Size]::new(640, 300)
-    $dlg.MinimumSize = $dlg.Size   # scaled with the dialog: never smaller than its starting layout
     if ($FontUI) { $dlg.Font = $FontUI }
+    $ui = $dlg.Font
+    # Every label gets its font itself: a label that inherits the dialog's font is scaled when it is
+    # added and again when the dialog scales (at 120 DPI the From label was 78 px wide and covered
+    # 14 px of the From field). Text is measured in device pixels; the bounds below are logical
+    # (96 dpi) and the dialog scales them once, by $k.
+    $k = [double]$dlg.CurrentAutoScaleDimensions.Height / [double]$dlg.AutoScaleDimensions.Height
+    if (-not ($k -gt 0)) { $k = 1.0 }
+    $big = [System.Drawing.Size]::new([int]::MaxValue, [int]::MaxValue)
+    $oneLine = [System.Windows.Forms.TextFormatFlags]'NoPrefix, SingleLine'
+    $newLabel = {
+        param([string]$Text, [int]$X, [int]$Y, [int]$MinWidth, [int]$MinHeight)
+        $l = New-Object System.Windows.Forms.Label
+        $l.AutoSize = $false; $l.UseMnemonic = $false
+        $l.Font = $ui
+        $l.Text = $Text
+        $w = $MinWidth; $h = $MinHeight
+        if ($Text) {
+            $sz = [System.Windows.Forms.TextRenderer]::MeasureText($Text, $ui, $big, $oneLine)
+            $w = [Math]::Max($MinWidth, [int][Math]::Ceiling($sz.Width / $k) + 2)
+            $h = [Math]::Max($MinHeight, [int][Math]::Ceiling($sz.Height / $k) + 2)
+        }
+        $l.Bounds = [System.Drawing.Rectangle]::new($X, $Y, $w, $h)
+        return $l
+    }
     $state = @{
         StartLocal = $StartLocal; Total = $total; Recording = $Recording; Lines = $Lines
         From = [long]0; To = $total; Now = $Recording; Drag = $null; Syncing = $false; TextError = $null
@@ -10730,69 +10793,84 @@ function New-AudioRangeDialog {
 
     $rangeBar = New-Object System.Windows.Forms.Panel
     $rangeBar.Name = 'rangeBar'
-    $rangeBar.Bounds = [System.Drawing.Rectangle]::new(14, 12, 612, 60)
-    $rangeBar.Anchor = 'Top, Left, Right'
     $rangeBar.Cursor = [System.Windows.Forms.Cursors]::SizeWE
     $rangeBar.Tag = $state
     try { [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($rangeBar, $true, $null) } catch { }
 
-    $caps = @()
-    foreach ($cap in @(@('From', 14, 50), @('To', 172, 72), @('Length', 452, 44))) {
-        $l = New-Object System.Windows.Forms.Label
-        $l.Text = $cap[0]; $l.TextAlign = 'MiddleLeft'
-        $l.Bounds = [System.Drawing.Rectangle]::new($cap[1], 86, $cap[2], 24)
-        $caps += $l
-    }
+    # The From / To / Now / Length row: each caption is as wide as its text (at least its 96 dpi width)
+    # and the next control starts after it, so nothing overlaps at any DPI.
+    $rowY = 86
     $txtRangeFrom = New-Object System.Windows.Forms.TextBox
     $txtRangeFrom.Name = 'txtRangeFrom'
-    $txtRangeFrom.Bounds = [System.Drawing.Rectangle]::new(66, 86, 90, 24)
     $txtRangeTo = New-Object System.Windows.Forms.TextBox
     $txtRangeTo.Name = 'txtRangeTo'
-    $txtRangeTo.Bounds = [System.Drawing.Rectangle]::new(246, 86, 90, 24)
+    $fieldW = [Math]::Max(90, [int][Math]::Ceiling(([System.Windows.Forms.TextRenderer]::MeasureText('00:00:00', $ui, $big, $oneLine).Width + 12) / $k))
+    # A one-line text box is its font's line height and its border tall.
+    $lineH = [System.Windows.Forms.TextRenderer]::MeasureText('Xy', $ui, $big, $oneLine).Height
+    $rowH = [Math]::Max(24, [int][Math]::Ceiling(($lineH + 8) / $k))
+    $capFrom = & $newLabel 'From' 14 $rowY 50 $rowH
+    $txtRangeFrom.Bounds = [System.Drawing.Rectangle]::new([Math]::Max(66, $capFrom.Right + 2), $rowY, $fieldW, 24)
+    $capTo = & $newLabel 'To' ([Math]::Max(172, $txtRangeFrom.Right + 16)) $rowY 72 $rowH
+    $txtRangeTo.Bounds = [System.Drawing.Rectangle]::new([Math]::Max(246, $capTo.Right + 2), $rowY, $fieldW, 24)
     $chkRangeNow = New-Object System.Windows.Forms.CheckBox
     $chkRangeNow.Name = 'chkRangeNow'
     $chkRangeNow.Text = 'Now'
-    $chkRangeNow.Bounds = [System.Drawing.Rectangle]::new(346, 86, 90, 24)
+    $chkRangeNow.Font = $ui
+    $nowW = [Math]::Max($chkRangeNow.GetPreferredSize($big).Width, [System.Windows.Forms.TextRenderer]::MeasureText('Now', $ui, $big, $oneLine).Width + 24)
+    $nowW = [Math]::Max(90, [int][Math]::Ceiling($nowW / $k) + 4)
+    $chkRangeNow.Bounds = [System.Drawing.Rectangle]::new([Math]::Max(346, $txtRangeTo.Right + 10), $rowY, $nowW, $rowH)
     $chkRangeNow.Visible = $Recording
     $chkRangeNow.Checked = $Recording
     $txtRangeTo.Enabled = -not $Recording
-    $lblRangeDur = New-Object System.Windows.Forms.Label
-    $lblRangeDur.Name = 'lblRangeDur'; $lblRangeDur.TextAlign = 'MiddleLeft'
-    $lblRangeDur.Bounds = [System.Drawing.Rectangle]::new(498, 86, 90, 24)
+    $capLength = & $newLabel 'Length' ([Math]::Max(452, $chkRangeNow.Right + 16)) $rowY 44 $rowH
+    $lblRangeDur = & $newLabel '000:00:00' ([Math]::Max(498, $capLength.Right + 2)) $rowY 90 $rowH
+    $lblRangeDur.Text = ''
+    $lblRangeDur.Name = 'lblRangeDur'
+    $caps = @($capFrom, $capTo, $capLength)
+    foreach ($l in @($caps + $lblRangeDur)) { $l.TextAlign = 'MiddleLeft' }
+    $clientW = [Math]::Max(640, $lblRangeDur.Right + 14)
+    $innerW = $clientW - 28
+    $rangeBar.Bounds = [System.Drawing.Rectangle]::new(14, 12, $innerW, 60)
+    $rangeBar.Anchor = 'Top, Left, Right'
 
     $previews = @()
-    foreach ($p in @(@('lblRangeFirst', 124), @('lblRangeLast', 148))) {
-        $l = New-Object System.Windows.Forms.Label
-        $l.Name = $p[0]
-        $l.UseMnemonic = $false
-        $l.Bounds = [System.Drawing.Rectangle]::new(14, $p[1], 612, 22)
+    $top = $rowY + $rowH + 14
+    foreach ($name in @('lblRangeFirst', 'lblRangeLast')) {
+        $l = & $newLabel '[00:00:00] Xy' 14 $top 0 22
+        $l.Width = $innerW
+        $l.Text = ''
+        $l.Name = $name
         $l.Anchor = 'Top, Left, Right'
         if ($Theme) { $l.ForeColor = $Theme.InkSoft }
         $previews += $l
+        $top = $l.Bottom + 2
     }
-    $lblRangeError = New-Object System.Windows.Forms.Label
+    # Two lines of error text (the longest one is a single line at every DPI).
+    $lblRangeError = & $newLabel '' 14 ($previews[1].Bottom + 10) $innerW ([Math]::Max(44, [int][Math]::Ceiling(2 * $lineH / $k) + 4))
     $lblRangeError.Name = 'lblRangeError'
-    $lblRangeError.Bounds = [System.Drawing.Rectangle]::new(14, 180, 612, 44)
     $lblRangeError.Anchor = 'Top, Left, Right'
     if ($Theme) { $lblRangeError.ForeColor = $Theme.Danger }
 
+    $btnY = $lblRangeError.Bottom + 30
     $btnRangeAll = New-Object System.Windows.Forms.Button
     $btnRangeAll.Name = 'btnRangeAll'
     $btnRangeAll.Text = 'Whole Meeting'
-    $btnRangeAll.Bounds = [System.Drawing.Rectangle]::new(14, 254, 150, 32)
+    $btnRangeAll.Bounds = [System.Drawing.Rectangle]::new(14, $btnY, 150, 32)
     $btnRangeAll.Anchor = 'Bottom, Left'
     $btnRangeCopy = New-Object System.Windows.Forms.Button
     $btnRangeCopy.Name = 'btnRangeCopy'
     $btnRangeCopy.Text = 'Copy'
     $btnRangeCopy.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $btnRangeCopy.Bounds = [System.Drawing.Rectangle]::new(426, 254, 96, 32)
+    $btnRangeCopy.Bounds = [System.Drawing.Rectangle]::new($clientW - 214, $btnY, 96, 32)
     $btnRangeCopy.Anchor = 'Bottom, Right'
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Name = 'btnRangeCancel'
     $btnCancel.Text = 'Cancel'
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $btnCancel.Bounds = [System.Drawing.Rectangle]::new(530, 254, 96, 32)
+    $btnCancel.Bounds = [System.Drawing.Rectangle]::new($clientW - 110, $btnY, 96, 32)
     $btnCancel.Anchor = 'Bottom, Right'
+    $dlg.ClientSize = [System.Drawing.Size]::new($clientW, $btnY + 46)
+    $dlg.MinimumSize = $dlg.Size   # scaled with the dialog: never smaller than its starting layout
 
     $dlg.Controls.AddRange([System.Windows.Forms.Control[]]@($rangeBar, $caps[0], $txtRangeFrom, $caps[1], $txtRangeTo, $chkRangeNow, $caps[2], $lblRangeDur,
         $previews[0], $previews[1], $lblRangeError, $btnRangeAll, $btnRangeCopy, $btnCancel))
