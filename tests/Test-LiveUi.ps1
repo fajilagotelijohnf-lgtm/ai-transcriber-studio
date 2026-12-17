@@ -1708,6 +1708,71 @@ Check 'Connect AI agent dialog shows both snippets read-only with Copy buttons' 
   }finally{$d.Dispose()}
  }
 }
+Check 'Connect AI agent dialog scales once and shows every text whole at 96, 120, 144 and 192 DPI' {
+ # The DPI is simulated the way Test-Layout.ps1 does it (the dialog's 96 dpi baseline becomes host/scale),
+ # and the fonts are sized so they render at the target DPI's pixel size. At 120 DPI the labels once
+ # inherited the dialog's font and were scaled twice (1206 px wide in a 1000 px dialog).
+ $g=[Drawing.Graphics]::FromHwnd([IntPtr]::Zero);try{$hostDpi=[double]$g.DpiY}finally{$g.Dispose()}
+ $fnText=($functions|Where-Object Name -eq 'New-ConnectAgentDialog'|Select-Object -First 1).Extent.Text
+ Require ($fnText.Contains('[System.Drawing.SizeF]::new(96, 96)')) 'the dialog no longer declares its 96 dpi layout'
+ $longDir='C:\Program Files\A Much Longer Install Folder Name for the Layout Check\Another Folder Level\AI Transcriber Studio'
+ $copied=@{Done=$false}   # the child scopes below set it, so it is a table
+ foreach($dpi in @(96,120,144,192)){
+  foreach($dir in @('C:\Program Files\AI Transcriber Studio',$longDir)){
+   $base=($hostDpi*96/$dpi).ToString('R',[Globalization.CultureInfo]::InvariantCulture)
+   $tag="$dpi DPI, $(if($dir -eq $longDir){'long'}else{'default'}) folder"
+   & {
+    $FontUI=New-Object Drawing.Font('Segoe UI',[single](9*$dpi/$hostDpi))
+    $FontMono=New-Object Drawing.Font('Cascadia Mono',[single](9.5*$dpi/$hostDpi))
+    if($FontMono.Name -ne 'Cascadia Mono'){$FontMono.Dispose();$FontMono=New-Object Drawing.Font('Consolas',[single](9.5*$dpi/$hostDpi))}
+    . ([scriptblock]::Create($fnText.Replace('[System.Drawing.SizeF]::new(96, 96)','[System.Drawing.SizeF]::new('+$base+', '+$base+')')))
+    $d=New-ConnectAgentDialog $dir
+    try{
+     $d.StartPosition='Manual';$d.Location=New-Object Drawing.Point(-3000,-3000);$d.ShowInTaskbar=$false;$d.Show();[Windows.Forms.Application]::DoEvents()
+     $cs=$d.ClientSize
+     # Windows keeps a window within the screen's track size: a dialog bigger than this PC's screen
+     # (192 DPI on a small screen) is checked against the size it asked for.
+     $max=[Windows.Forms.SystemInformation]::MaxWindowTrackSize
+     if($d.Width -ge $max.Width -or $d.Height -ge $max.Height){
+      $close=@($d.Controls|Where-Object{$_ -is [Windows.Forms.Button] -and $_.Text -eq 'Close'})[0]
+      $cs=[Drawing.Size]::new([int](800*$dpi/96),$close.Bottom+[int](10*$dpi/96))
+      Write-Output "INFO $tag is bigger than this screen ($($d.Size), track size $max); checked in $cs"
+     }
+     Require ([Math]::Abs($cs.Width-[int](800*$dpi/96)) -le 2) "$tag client $cs is not scaled once"
+     $ctls=@($d.Controls)
+     foreach($c in $ctls){Require ($c.Left -ge 0 -and $c.Top -ge 0 -and $c.Right -le $cs.Width -and $c.Bottom -le $cs.Height) ("$tag outside the dialog: "+$c.GetType().Name+' '+$c.Text+' '+$c.Bounds+' in '+$cs)}
+     for($i=0;$i -lt $ctls.Count;$i++){for($j=$i+1;$j -lt $ctls.Count;$j++){Require (-not $ctls[$i].Bounds.IntersectsWith($ctls[$j].Bounds)) ("$tag overlap: "+$ctls[$i].Text+' / '+$ctls[$j].Text)}}
+     foreach($l in @($ctls|Where-Object{$_ -is [Windows.Forms.Label] -and $_.Text})){
+      $h=Get-WrapTextHeight $l.Text $l.Font $l.ClientSize.Width
+      Require ($h -le $l.ClientSize.Height) ("$tag label cut: '"+$l.Text+"' needs $h px in "+$l.ClientSize)
+     }
+     foreach($b in @($ctls|Where-Object{$_ -is [Windows.Forms.Button]})){$w=[Windows.Forms.TextRenderer]::MeasureText($b.Text,$b.Font).Width;Require ($w+16 -le $b.Width) ("$tag button '"+$b.Text+"' needs $w px in "+$b.Width)}
+     $t=Get-AgentConnectText $dir
+     $boxes=@($ctls|Where-Object{$_ -is [Windows.Forms.TextBox]}|Sort-Object Top)
+     Require ($boxes.Count -eq 2 -and $boxes[0].Text -ceq $t.Claude -and $boxes[1].Text -ceq $t.Codex) "$tag box texts"
+     # The Claude Code command wraps on screen and shows every line, or scrolls when it cannot.
+     $cb=$boxes[0]
+     Require ($cb.Multiline -and $cb.WordWrap -and $cb.ReadOnly) "$tag the Claude Code box does not wrap"
+     $lines=$cb.GetLineFromCharIndex($cb.TextLength-1)+1
+     $shown=$lines*$cb.Font.Height -le $cb.ClientSize.Height
+     Require ($shown -or $cb.ScrollBars -eq 'Vertical') "$tag the Claude Code command needs $lines lines in $($cb.ClientSize) with no scroll bar"
+     if($dir -ne $longDir){Require ($shown -and $lines -ge 2) "$tag the default command is not shown whole: $lines lines in $($cb.ClientSize)"}
+     # The Codex block keeps its lines and scrolls sideways; all three lines fit above the scroll bar.
+     $xb=$boxes[1]
+     Require ($xb.Multiline -and -not $xb.WordWrap -and $xb.ScrollBars -eq 'Horizontal') "$tag the Codex box does not scroll sideways"
+     Require (3*$xb.Font.Height -le $xb.ClientSize.Height) "$tag the Codex lines need $(3*$xb.Font.Height) px in $($xb.ClientSize)"
+     if(-not $copied.Done -and $dpi -eq 120){
+      Use-ClipboardGuard {
+       $copy=@($ctls|Where-Object{$_ -is [Windows.Forms.Button] -and $_.Text -eq 'Copy'}|Sort-Object Top)[0]
+       $copy.PerformClick();Require ([Windows.Forms.Clipboard]::GetText() -ceq $t.Claude) "$tag Copy is not the exact one-line command"
+      }
+      $copied.Done=$true
+     }
+    }finally{$d.Dispose();$FontUI.Dispose();$FontMono.Dispose()}
+   }
+  }
+ }
+}
 Check 'Connect AI agent button opens the dialog with the app install folder' {
  Require ($source.Contains("New-AppButton -Text 'Connect AI Agent'")) 'Connect AI agent button missing'
  Require ($source -match '\$btnConnectAgent\.Add_Click\(\{\s*Show-ConnectAgentDialog\s*\}\)') 'click handler missing'
